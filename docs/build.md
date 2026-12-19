@@ -1,7 +1,8 @@
 # Compiler and inference
 
 Run commands from the checkout root after initializing submodules. The
-[Makefile](../Makefile) uses FP32 for local and cross builds by default.
+[Makefile](../Makefile) uses FP32 for `make all` and INT8 for the
+[KV260 workflow](kv260.md) with `make runtime`.
 The two checked-in models serve different purposes.
 
 | Input | Use |
@@ -77,7 +78,8 @@ using the same FP32 sample and writes the runs to `build/profile/`.
 
 ## AArch64 builds
 
-Use Clang and LLD with an Ubuntu 22.04 arm64 sysroot. The fetcher uses
+For the KV260, use [the SSH workflow](kv260.md). To build a standalone CPU
+archive, use Clang and LLD with an Ubuntu 22.04 arm64 sysroot. The fetcher uses
 Python, `ar` and `tar` with support for the compression used by Ubuntu packages.
 
 ```sh

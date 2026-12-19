@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Runs on the Mac. Only the files named below cross the SSH connections.
+set -eo pipefail
+cd "$(dirname "$0")/.."
+if [[ -f .env ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source ./.env
+  set +a
+fi
+set -u
+
+require() {
+  local name missing=""
+  for name in "$@"; do
+    [[ ${!name:-} =~ [^[:space:]] ]] || missing+=" $name"
+  done
+  if [[ -n $missing ]]; then
+    echo "Set$missing in .env or the environment (see .env.example)." >&2
+    exit 2
+  fi
+}
+
+action=$1
+case "$action" in
+  sysroot-jammy) exec ./scripts/mac/fetch_sysroot.sh ;;
+  hls-build|hls-mixed)
+    require VITIS_HOST VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO
+    for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO; do
+      [[ ${!name} == /* ]] || { echo "$name must be an absolute path on the Vitis server." >&2; exit 2; }
+    done
+    ;;
+  hls-logs|hls-fetch) require VITIS_HOST ;;
+  runtime) ;;
+  hls-flash|deploy|probe|run|profile) require KV260_HOST ;;
+  *) echo "Unknown action: $action. See make help." >&2; exit 2 ;;
+esac
+
+export COPYFILE_DISABLE=1
+mkdir -p build
+tmp=$(mktemp -d "$PWD/build/.flint.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+case "$action" in
+  hls-build|hls-mixed)
+    sources=(hw/hls/Conv{1x1,3x3,6x6Stem}Int8Kernel.{cpp,h} hw/hls/Int8Requantize.h
+             scripts/vitis/*.sh scripts/vitis/*.tcl)
+    if [[ "$action" == hls-mixed ]]; then
+      fp32=third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime
+      sources+=("$fp32"/Conv{1x1,3x3}Kernel.{cpp,h})
+    fi
+    # Send only the server settings, never the Mac's .env.
+    for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
+                VITIS_PROFILE VITIS_INCLUDE_6X6_STEM; do
+      printf 'export %s=%q\n' "$name" "${!name:-}"
+    done > "$tmp/vitis.env"
+
+    tar -czf "$tmp/sources.tar.gz" "${sources[@]}" -C "$tmp" vitis.env
+    # The detached process inherits the lock until the build exits.
+    ssh -- "$VITIS_HOST" 'set -e
+      mkdir -p flint/hls
+      cd flint/hls
+      exec 9>lock
+      flock -n 9 || { echo "HLS is busy. See make hls-logs." >&2; exit 1; }
+      stage=$(mktemp -d upload.XXXXXX)
+      trap "rm -rf \"$stage\"" EXIT
+      tar -xzf - -C "$stage"
+      if [ -f job/pid ]; then rm -rf job; fi
+      mv -T "$stage" job
+      trap - EXIT
+      cd job
+      nohup bash scripts/vitis/build.sh '"$action"' </dev/null >build.log 2>&1 &
+      echo $! >pid' < "$tmp/sources.tar.gz"
+    touch build/.hls-pending
+    echo "HLS started. Use make hls-logs to follow it and make hls-fetch when done."
+    ;;
+  hls-logs)
+    ssh -- "$VITIS_HOST" 'set -e
+      test -f flint/hls/job/pid || { echo "Run make hls-build first." >&2; exit 1; }
+      cd flint/hls/job
+      tail -n 80 -f --pid="$(cat pid)" build.log
+      test -f complete || { echo "HLS build failed." >&2; exit 1; }'
+    ;;
+  hls-fetch)
+    ssh -- "$VITIS_HOST" 'set -e
+      test -f flint/hls/job/pid || { echo "Run make hls-build first." >&2; exit 1; }
+      cd flint/hls
+      exec 9>lock
+      flock -n 9 || { echo "HLS is still running. See make hls-logs." >&2; exit 1; }
+      cd job
+      test -f complete || { echo "HLS build failed. See make hls-logs." >&2; exit 1; }
+      tar -czf - -C result .' > "$tmp/result.tar.gz"
+    tar -xzf "$tmp/result.tar.gz" -C "$tmp"
+    cp scripts/kv260/install.sh "$tmp/firmware/"
+    tar -czf "$tmp/firmware.tar.gz" -C "$tmp/firmware" .
+    if [[ -d build/reports ]]; then mv build/reports "$tmp/previous-reports"; fi
+    mv "$tmp/reports" build/reports
+    mv "$tmp/firmware.tar.gz" build/firmware.tar.gz
+    rm -f build/.hls-pending
+    echo "Firmware ready in build/firmware.tar.gz. Use make hls-flash to activate it."
+    ;;
+  runtime)
+    export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
+    export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
+    export ONNX_MLIR_BIN=${ONNX_MLIR_BIN:-third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir}
+    export AARCH64_MODEL=${AARCH64_MODEL:-models/yolov5n-int8.onnx}
+    export MYACCEL_USE_XRT=1 ONNX_MLIR_DISABLE_RECOMPOSE=1
+    AARCH64_OUT_DIR="$tmp" ./scripts/mac/cross_compile.sh
+    cp scripts/kv260/run.sh scripts/kv260/xrt-*.ini "$tmp/"
+    tar -czf "$tmp/runtime.tar.gz" -C "$tmp" yolo-myaccel-driver-aarch64 \
+      yolov5n-myaccel-aarch64.so host_xrt_conv_test runtime-libs run.sh \
+      xrt-host-profile.ini xrt-counters.ini xrt-profile.ini
+    mv "$tmp/runtime.tar.gz" build/runtime.tar.gz
+    echo "Runtime ready in build/runtime.tar.gz. Use make deploy to upload it."
+    ;;
+  hls-flash|deploy)
+    if [[ "$action" == hls-flash ]]; then
+      [[ ! -e build/.hls-pending ]] || { echo "Run make hls-fetch before flashing." >&2; exit 2; }
+      bundle=firmware
+      producer=hls-fetch
+    else
+      bundle=runtime
+      producer=runtime
+    fi
+    [[ -s build/$bundle.tar.gz ]] || { echo "Run make $producer first." >&2; exit 2; }
+    ssh -- "$KV260_HOST" "dest=$bundle"'; set -e
+      mkdir -p flint
+      cd flint
+      stage=$(mktemp -d "$dest.XXXXXX")
+      trap "rm -rf \"$stage\"" EXIT
+      tar -xzf - -C "$stage"
+      if [ -d "$dest" ]; then
+        rm -rf "$dest.previous"
+        mv "$dest" "$dest.previous"
+      fi
+      mv "$stage" "$dest"' < "build/$bundle.tar.gz"
+    if [[ "$action" == hls-flash ]]; then
+      ssh -t -- "$KV260_HOST" 'cd flint/firmware && bash install.sh'
+    fi
+    ;;
+  probe|run|profile)
+    input=/dev/null
+    if [[ $action != probe ]]; then
+      make -s .venv/.requirements
+      image=${IMAGE:-samples/bus.jpg}
+      input="$tmp/input.bin"
+      .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$input"
+    fi
+    if [[ "$action" == run && "${CPU:-0}" == 1 ]]; then action=cpu; fi
+    ssh -- "$KV260_HOST" "cd flint/runtime && bash run.sh $action" < "$input" |
+      tar -xzf - -C "$tmp"
+    if [[ $action != probe ]]; then
+      .venv/bin/python scripts/yolo/postprocess_yolo.py "$image" "$tmp/output.bin"
+    fi
+    result=$(mktemp -d build/run.XXXXXX)
+    mv "$tmp"/* "$result/"
+    echo "Results saved to $result"
+    ;;
+esac

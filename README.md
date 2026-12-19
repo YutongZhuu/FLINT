@@ -19,6 +19,22 @@ make help
 `make test` checks the convolution runtime and C++ kernels locally.
 It runs without an ONNX-MLIR build, Vitis or a board.
 
+## KV260 from the Mac
+
+Follow the [one-time setup](docs/kv260.md) and fill in `.env` from
+[.env.example](.env.example). Run every step here.
+
+```sh
+make hls-build           # Start the remote build and disconnect
+make hls-logs            # Follow progress, Ctrl-C to leave
+make hls-fetch           # Download the finished firmware and reports
+make hls-flash           # Switch the KV260's active FPGA image
+make runtime deploy run  # Cross-compile on the Mac, upload and run on the KV260
+```
+
+For another image, use `make run IMAGE=path/to/photo.jpg`. Only hardware changes
+need a new HLS build and flash.
+
 | Goal | Guide |
 | --- | --- |
 | Run the sample, build MyAccel or check INT8 fusion | [Compiler and inference](docs/build.md) |
@@ -32,15 +48,12 @@ It runs without an ONNX-MLIR build, Vitis or a board.
 | [models/](models/) | YOLOv5n source weights and the calibrated `yolov5n-int8.onnx` graph |
 | [samples/](samples/) | Sample image for inference and output comparisons |
 | [driver/](driver/) | C++ entry point for the compiled model |
-| [hw/](hw/) | INT8 HLS kernels and standalone Vitis build scripts |
+| [hw/hls/](hw/hls/) | INT8 HLS kernels |
 | [third_party/onnx-mlir](third_party/onnx-mlir) | Pinned compiler fork, MyAccel runtime and FP32 kernels |
-| [scripts/](scripts/) | FPGA entry points and helpers for [YOLO](scripts/yolo/), [AArch64](scripts/aarch64/) and [KV260](scripts/kv260/) |
+| [scripts/flint.sh](scripts/flint.sh) | Orchestrates [Mac](scripts/mac/), [Vitis](scripts/vitis/) and [KV260](scripts/kv260/) scripts over SSH |
 | [tests/](tests/) | Convolution, compiler fusion and model output checks |
 
-Use `make all` for the combined local and arm64 build previously launched by
-`./compile.sh`. The two FPGA build targets are `make fpga-int8` and `make fpga-mixed`.
-
-`make clean` removes `build/`, `hw/build/` and `hw/report/`, including any
-sysroot or firmware stored there. `make distclean` also removes `.venv/` and
+`make clean` removes `build/`, including local results, bundles and the default
+sysroot. `make distclean` also removes `.venv/` and
 the local ONNX-MLIR compiler builds listed in the [Makefile](Makefile).
 Both keep the tracked models, sample and submodule sources.
