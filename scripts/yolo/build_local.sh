@@ -17,11 +17,7 @@ EOF
   exit 2
 fi
 
-if [ ! -f "$model" ]; then
-  echo "error: missing model: $model" >&2
-  echo "hint: run make build/yolov5n-fp32.onnx" >&2
-  exit 2
-fi
+[[ -f "$model" ]] || { echo "Missing model $model" >&2; exit 2; }
 
 mkdir -p build
 
@@ -31,7 +27,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
   export LIBRARY_PATH="$sdk/usr/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
   rpath='@loader_path'
 else
-  rpath='$ORIGIN'
+  rpath="\$ORIGIN"
 fi
 
 "$onnx_mlir" \
@@ -41,6 +37,11 @@ fi
   -o "$out_base" \
   "$model"
 
+if [[ ! -s "$out_base.so" ]] || ! grep -q 'my_conv_f32' "$out_base.ll"; then
+  echo "Expected a compiled model and MyAccel FP32 convolutions in $out_base.ll" >&2
+  exit 1
+fi
+
 c++ -std=c++17 -O2 -Wall -Wextra \
   -Ithird_party/onnx-mlir/include \
   -Ithird_party/onnx-mlir \
@@ -48,4 +49,5 @@ c++ -std=c++17 -O2 -Wall -Wextra \
   -Wl,-rpath,"$rpath" \
   -o "$driver_out"
 
+test -x "$driver_out"
 file "${out_base}.so" "$driver_out"

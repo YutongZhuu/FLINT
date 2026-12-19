@@ -100,4 +100,4 @@ done
 
 echo
 echo "sysroot ready: $sysroot"
-echo "Use make runtime to cross-compile for the KV260."
+echo "Use make mlir-build to cross-compile for the KV260."

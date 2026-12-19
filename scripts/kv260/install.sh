@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Only make hls-flash switches the active application.
+# Only make hls-deploy switches the active application.
 set -euo pipefail
 cd "$(dirname "$0")"
 sha256sum -c SHA256SUMS

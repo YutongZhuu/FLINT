@@ -12,34 +12,17 @@ from the repository root.
 
 ```sh
 git submodule update --init --recursive
+make
 make test
-make help
 ```
 
-`make test` checks the convolution runtime and C++ kernels locally.
+`make` shows the command list. `make test` checks the convolution runtime and C++ kernels locally.
 It runs without an ONNX-MLIR build, Vitis or a board.
-
-## KV260 from the Mac
-
-Follow the [one-time setup](docs/kv260.md) and fill in `.env` from
-[.env.example](.env.example). Run every step here.
-
-```sh
-make hls-build           # Start the remote build and disconnect
-make hls-logs            # Follow progress, Ctrl-C to leave
-make hls-fetch           # Download the finished firmware and reports
-make hls-flash           # Switch the KV260's active FPGA image
-make runtime deploy run  # Cross-compile on the Mac, upload and run on the KV260
-```
-
-For another image, use `make run IMAGE=path/to/photo.jpg`. Only hardware changes
-need a new HLS build and flash.
 
 | Goal | Guide |
 | --- | --- |
-| Run the sample, build MyAccel or check INT8 fusion | [Compiler and inference](docs/build.md) |
-| Cross-compile and package for Ubuntu arm64 | [AArch64 builds](docs/build.md#aarch64-builds) |
-| Build an FPGA image, install firmware or profile on the board | [KV260 workflow](docs/kv260.md) |
+| Build, deploy and run on the KV260 from the Mac | [FLINT workflow](docs/workflow.md) |
+| Build MyAccel, run the FP32 sample locally or check INT8 fusion | [Compiler and inference](docs/build.md) |
 
 ## Repository layout
 
@@ -53,7 +36,5 @@ need a new HLS build and flash.
 | [scripts/flint.sh](scripts/flint.sh) | Orchestrates [Mac](scripts/mac/), [Vitis](scripts/vitis/) and [KV260](scripts/kv260/) scripts over SSH |
 | [tests/](tests/) | Convolution, compiler fusion and model output checks |
 
-`make clean` removes `build/`, including local results, bundles and the default
-sysroot. `make distclean` also removes `.venv/` and
-the local ONNX-MLIR compiler builds listed in the [Makefile](Makefile).
-Both keep the tracked models, sample and submodule sources.
+`make clean` removes local build outputs, bundles and results. It keeps the
+arm64 sysroot, downloaded Ubuntu packages, Python environment and compiler builds.

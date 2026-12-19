@@ -23,16 +23,45 @@ require() {
 
 action=$1
 case "$action" in
+  clean)
+    rm -rf hw/build hw/report
+    [[ -d build && ! -L build ]] || exit 0
+    shopt -s nullglob dotglob
+    for path in build/*; do
+      case "$path" in
+        build/aarch64-linux-*-sysroot|build/aarch64-sysroot-*-debs) continue ;;
+      esac
+      # A custom sysroot or package cache can be nested inside build/.
+      for keep in "${AARCH64_SYSROOT:-}" "${AARCH64_SYSROOT_DEB_DIR:-}"; do
+        [[ -d "$keep" ]] || continue
+        [[ "$path" -ef "$keep" || "$(cd "$keep" && pwd -P)/" == "$PWD/$path/"* ]] && continue 2
+      done
+      rm -rf "$path"
+    done
+    exit 0
+    ;;
   sysroot-jammy) exec ./scripts/mac/fetch_sysroot.sh ;;
-  hls-build|hls-mixed)
+  health)
+    require KV260_HOST
+    exec ssh -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+      -- "$KV260_HOST" 'timeout -k 3s 30s python3 -u -' < scripts/kv260/health.py
+    ;;
+  test-fusion) exec ./tests/myaccel/test_qdq_fusion.sh ;;
+  run-local)
+    ./scripts/yolo/build_local.sh
+    "${LOCAL_DRIVER_OUT:-build/yolo-myaccel-driver}" build/bus-input.bin build/bus-myaccel.bin
+    exec .venv/bin/python scripts/yolo/postprocess_yolo.py samples/bus.jpg build/bus-myaccel.bin
+    ;;
+  hls-build)
+    [[ ${MIXED:-0} == 0 || $MIXED == 1 ]] || { echo "MIXED must be 0 or 1." >&2; exit 2; }
     require VITIS_HOST VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO
     for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO; do
       [[ ${!name} == /* ]] || { echo "$name must be an absolute path on the Vitis server." >&2; exit 2; }
     done
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
-  runtime) ;;
-  hls-flash|deploy|probe|run|profile) require KV260_HOST ;;
+  mlir-build) ;;
+  hls-deploy|mlir-deploy|probe|run|profile) require KV260_HOST ;;
   *) echo "Unknown action: $action. See make help." >&2; exit 2 ;;
 esac
 
@@ -42,15 +71,15 @@ tmp=$(mktemp -d "$PWD/build/.flint.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 case "$action" in
-  hls-build|hls-mixed)
+  hls-build)
     sources=(hw/hls/Conv{1x1,3x3,6x6Stem}Int8Kernel.{cpp,h} hw/hls/Int8Requantize.h
              scripts/vitis/*.sh scripts/vitis/*.tcl)
-    if [[ "$action" == hls-mixed ]]; then
+    if [[ ${MIXED:-0} == 1 ]]; then
       fp32=third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime
       sources+=("$fp32"/Conv{1x1,3x3}Kernel.{cpp,h})
     fi
     # Send only the server settings, never the Mac's .env.
-    for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
+    for name in MIXED VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
                 VITIS_PROFILE VITIS_INCLUDE_6X6_STEM; do
       printf 'export %s=%q\n' "$name" "${!name:-}"
     done > "$tmp/vitis.env"
@@ -69,7 +98,7 @@ case "$action" in
       mv -T "$stage" job
       trap - EXIT
       cd job
-      nohup bash scripts/vitis/build.sh '"$action"' </dev/null >build.log 2>&1 &
+      nohup bash scripts/vitis/build.sh </dev/null >build.log 2>&1 &
       echo $! >pid' < "$tmp/sources.tar.gz"
     touch build/.hls-pending
     echo "HLS started. Use make hls-logs to follow it and make hls-fetch when done."
@@ -97,9 +126,9 @@ case "$action" in
     mv "$tmp/reports" build/reports
     mv "$tmp/firmware.tar.gz" build/firmware.tar.gz
     rm -f build/.hls-pending
-    echo "Firmware ready in build/firmware.tar.gz. Use make hls-flash to activate it."
+    echo "Firmware ready in build/firmware.tar.gz. Use make hls-deploy to activate it."
     ;;
-  runtime)
+  mlir-build)
     export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
     export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
     export ONNX_MLIR_BIN=${ONNX_MLIR_BIN:-third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir}
@@ -111,16 +140,16 @@ case "$action" in
       yolov5n-myaccel-aarch64.so host_xrt_conv_test runtime-libs run.sh \
       xrt-host-profile.ini xrt-counters.ini xrt-profile.ini
     mv "$tmp/runtime.tar.gz" build/runtime.tar.gz
-    echo "Runtime ready in build/runtime.tar.gz. Use make deploy to upload it."
+    echo "Runtime ready in build/runtime.tar.gz. Use make mlir-deploy to upload it."
     ;;
-  hls-flash|deploy)
-    if [[ "$action" == hls-flash ]]; then
-      [[ ! -e build/.hls-pending ]] || { echo "Run make hls-fetch before flashing." >&2; exit 2; }
+  hls-deploy|mlir-deploy)
+    if [[ "$action" == hls-deploy ]]; then
+      [[ ! -e build/.hls-pending ]] || { echo "Run make hls-fetch before deploying firmware." >&2; exit 2; }
       bundle=firmware
       producer=hls-fetch
     else
       bundle=runtime
-      producer=runtime
+      producer=mlir-build
     fi
     [[ -s build/$bundle.tar.gz ]] || { echo "Run make $producer first." >&2; exit 2; }
     ssh -- "$KV260_HOST" "dest=$bundle"'; set -e
@@ -134,7 +163,7 @@ case "$action" in
         mv "$dest" "$dest.previous"
       fi
       mv "$stage" "$dest"' < "build/$bundle.tar.gz"
-    if [[ "$action" == hls-flash ]]; then
+    if [[ "$action" == hls-deploy ]]; then
       ssh -t -- "$KV260_HOST" 'cd flint/firmware && bash install.sh'
     fi
     ;;
