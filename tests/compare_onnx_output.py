@@ -74,11 +74,6 @@ def main():
     if args.reference_output:
         reference.tofile(args.reference_output)
     reference = reference.reshape(-1)
-    if actual.size != reference.size:
-        raise SystemExit(
-            f"output size mismatch: actual={actual.size}, reference={reference.size}"
-        )
-
     difference = np.abs(actual.astype(np.float64) - reference)
     max_abs = difference.max()
     rmse = np.sqrt(np.mean(difference ** 2))

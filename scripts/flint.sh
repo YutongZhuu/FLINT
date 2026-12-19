@@ -169,20 +169,20 @@ case "$action" in
     ;;
   probe|run|benchmark|profile)
     iterations=""
-    case "$action" in
-      benchmark|profile)
-        warmup=${WARMUP:-1}
-        runs=${RUNS:-10}
-        [[ $warmup =~ ^[0-9]+$ && $runs =~ ^[1-9][0-9]*$ ]] ||
-          { echo "Use integer WARMUP >= 0 and RUNS >= 1." >&2; exit 2; }
-        iterations=" $warmup $runs"
-        if [[ ${CPU:-0} == 1 ]]; then
-          [[ $action == benchmark ]] ||
-            { echo "Use make benchmark CPU=1 for CPU timings." >&2; exit 2; }
-          action=benchmark-cpu
-        fi
-        ;;
-    esac
+    if [[ $action == benchmark || $action == profile ]]; then
+      warmup=${WARMUP:-1}
+      runs=${RUNS:-10}
+      [[ $warmup =~ ^[0-9]+$ && $runs =~ ^[1-9][0-9]*$ ]] ||
+        { echo "Use integer WARMUP >= 0 and RUNS >= 1." >&2; exit 2; }
+      iterations=" $warmup $runs"
+    fi
+    if [[ ${CPU:-0} == 1 ]]; then
+      case "$action" in
+        run) action=cpu ;;
+        benchmark) action=benchmark-cpu ;;
+        profile) echo "Use make benchmark CPU=1 for CPU timings." >&2; exit 2 ;;
+      esac
+    fi
     input=/dev/null
     if [[ $action != probe ]]; then
       make -s .venv/.requirements
@@ -190,7 +190,6 @@ case "$action" in
       input="$tmp/input.bin"
       .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$input"
     fi
-    if [[ "$action" == run && "${CPU:-0}" == 1 ]]; then action=cpu; fi
     ssh -- "$KV260_HOST" "cd flint/runtime && bash run.sh $action$iterations" < "$input" |
       tar -xzf - -C "$tmp"
     if [[ -n $iterations ]] && ! grep -q '^YOLO_BENCHMARK ' "$tmp/run.log"; then

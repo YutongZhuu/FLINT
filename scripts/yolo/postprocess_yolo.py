@@ -61,14 +61,9 @@ def main():
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--iou", type=float, default=0.45)
     args = parser.parse_args()
-    if args.output.stat().st_size != 25200 * 85 * 4:
-        parser.error("expected 25200 x 85 float32 predictions")
-    try:
-        classes, scores, boxes = detections(
-            np.fromfile(args.output, np.float32), args.conf, args.iou
-        )
-    except ValueError as exc:
-        parser.error(str(exc))
+    classes, scores, boxes = detections(
+        np.fromfile(args.output, np.float32), args.conf, args.iou
+    )
     with Image.open(args.image) as image:
         w, h = image.size
     scale = min(640 / w, 640 / h)

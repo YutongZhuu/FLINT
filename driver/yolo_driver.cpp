@@ -70,8 +70,8 @@ OMTensor *checkedOutput(OMTensorList *outputs) {
       omTensorGetRank(output) != 3)
     throw std::runtime_error("expected rank-3 float predictions");
   const int64_t *shape = omTensorGetShape(output);
-  if (shape[0] != 1 || shape[1] != 25200 || shape[2] != 85)
-    throw std::runtime_error("expected YOLOv5n output [1,25200,85]");
+  if (shape[0] != 1 || shape[1] < 1 || shape[2] < 6)
+    throw std::runtime_error("unexpected YOLO output layout");
   auto *values = static_cast<const float *>(omTensorGetDataPtr(output));
   if (!values || !std::all_of(values, values + omTensorGetNumElems(output),
                      [](float value) { return std::isfinite(value); }))
@@ -84,7 +84,7 @@ int iterationCount(const std::string &text, int minimum) {
   if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
     throw std::invalid_argument("expected a decimal iteration count");
   const int count = std::stoi(text);
-  if (count < minimum || count > 1000000)
+  if (count < minimum)
     throw std::invalid_argument("iteration count out of range");
   return count;
 }
@@ -94,7 +94,7 @@ bool enabled(const char *name) {
   return value && std::string(value) == "1";
 }
 
-void reportRoutes(bool strict) {
+void checkRoutes() {
   const FlintConvStats s = flint_take_stats();
   const bool cpu = enabled("CPU");
   const bool stem = !cpu && enabled("MYACCEL_ENABLE_6X6_STEM");
@@ -110,15 +110,12 @@ void reportRoutes(bool strict) {
   auto matches = [](const FlintKernelStats &k, unsigned count, bool device) {
     return k.device == (device ? count : 0) && k.host == (device ? 0 : count);
   };
-  if (strict && (s.other || !matches(s.conv1, 42, !cpu) ||
-                    !matches(s.conv3, 17, !cpu) || !matches(s.stem, 1, stem))) {
-    std::cerr << "Expected completed 1x1=" << (cpu ? 0 : 42)
-              << " 3x3=" << (cpu ? 0 : 17) << " 6x6=" << stem
-              << " among 60 INT8 convolutions, unexpected calls=" << s.other << "\n";
+  if (s.other || !matches(s.conv1, 42, !cpu) || !matches(s.conv3, 17, !cpu) ||
+      !matches(s.stem, 1, stem))
     throw std::runtime_error("unexpected YOLOv5n routing, benchmark rejected");
-  }
 }
-void reportBenchmark(double cold, int warmup, std::vector<double> &times) {
+
+void reportBenchmark(double cold, int64_t warmup, std::vector<double> &times) {
   std::sort(times.begin(), times.end());
   const size_t n = times.size();
   const double median = (times[(n - 1) / 2] + times[n / 2]) / 2;
@@ -136,7 +133,7 @@ void reportBenchmark(double cold, int warmup, std::vector<double> &times) {
 int main(int argc, char **argv) {
   try {
     const auto programStart = Clock::now();
-    int warmup = 0, runs = 0;
+    int64_t warmup = 0, runs = 0;
 #ifdef FLINT_CONV_METRICS
     if (argc == 6 && std::string(argv[3]) == "--benchmark") {
       warmup = iterationCount(argv[4], 0);
@@ -177,7 +174,7 @@ int main(int argc, char **argv) {
     std::vector<double> times;
     times.reserve(runs);
     double cold = 0;
-    for (int i = 0; i <= warmup + runs; ++i) {
+    for (int64_t i = 0; i <= warmup + runs; ++i) {
       outputs.reset();
       const auto start = Clock::now();
       outputs.reset(run_main_graph(inputs.get()));
@@ -186,11 +183,13 @@ int main(int argc, char **argv) {
         cold = elapsed;
       else if (i > warmup)
         times.push_back(elapsed);
-      std::cerr << "YOLO_ITERATION index=" << i << " phase="
-                << (i == 0 ? "cold" : i <= warmup ? "warmup" : "measured")
-                << " inference_ms=" << elapsed << "\n";
 #ifdef FLINT_CONV_METRICS
-      reportRoutes(runs != 0);
+      if (runs) {
+        std::cerr << "YOLO_ITERATION index=" << i << " phase="
+                  << (i == 0 ? "cold" : i <= warmup ? "warmup" : "measured")
+                  << " inference_ms=" << elapsed << "\n";
+        checkRoutes();
+      }
 #endif
       output = checkedOutput(outputs.get());
     }

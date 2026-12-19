@@ -11,13 +11,12 @@ from the repository root.
 
 ```sh
 git submodule update --init --recursive
-make        # List commands
-make test   # Check the runtime and kernels locally
+make            # List commands
+make test       # Check the runtime and kernels locally
+make test-yolo  # Optional INT8 layer replay with ONNX Runtime
 ```
 
 The local tests run without an ONNX-MLIR build, Vitis or a board.
-For an additional check, `make test-yolo` installs Python dependencies in
-`.venv` and compares all 60 native INT8 convolutions with ONNX Runtime.
 
 - [KV260 workflow](docs/workflow.md) covers setup, builds, deployment and board checks from the Mac.
 - [Compiler and inference](docs/build.md) covers MyAccel, local inference and output comparisons.

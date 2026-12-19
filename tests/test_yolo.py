@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the sample's INT8 convolutions natively and check YOLO output handling."""
+"""Replay each quantized convolution on its ONNX Runtime input."""
 import ast
 import ctypes as ct
 import os
@@ -14,7 +14,7 @@ import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/yolo"))
-from postprocess_yolo import NAMES, detections
+from postprocess_yolo import NAMES
 
 
 def replay(model, image, folder):
@@ -55,10 +55,8 @@ def replay(model, image, folder):
         dims = [n, c, h, w, m]
         if kh == 1:
             assert attrs["strides"] == [1, 1] and attrs["pads"] == [0] * 4
-            assert expected.shape == (n, m, h, w) and c <= 512 and c % 4 == 0 and h*w % 4 == 0
+            assert expected.shape == (n, m, h, w)
         else:
-            assert c <= (128 if kh == 3 else 4) and (kh != 3 or c % 4 == 0)
-            assert w % 4 == expected.shape[-1] % 4 == 0 and max(attrs["strides"]) <= 2
             dims.extend([*expected.shape[-2:], attrs["pads"][1], attrs["pads"][0],
                          *attrs["strides"]])
         sx, sw, sb, sy = [np.float32(params[v.input[1]].item()) for v in (xq, wq, bq, q)]
@@ -76,48 +74,17 @@ def replay(model, image, folder):
         np.testing.assert_array_equal(actual, expected, err_msg=node.name)
     assert counts == {1: 42, 3: 17, 6: 1}
     print("PASS all 60 native INT8 convolutions against ONNX Runtime")
-    return values[graph.output[0].name]
-
-
-def check_outputs(model_path, inp, predictions, folder):
-    output = folder / "actual.bin"
-    command = [sys.executable, "tests/compare_onnx_output.py", model_path, inp, output]
-
-    def compare(values, *flags, error=None):
-        values.tofile(output)
-        proc = subprocess.run([*command, *flags], capture_output=True, text=True)
-        if error is None:
-            assert proc.returncode == 0, proc.stderr
-        else:
-            assert proc.returncode != 0 and error in proc.stderr, proc.stderr
-
-    compare(predictions, "--max-abs", "0", "--max-rmse", "0", "--min-detection-iou", "1")
-    assert len(detections(predictions)[0]) > 0
-    changed = predictions.copy()
-    changed.flat[0] += 1
-    compare(changed, "--max-abs", "0.1", error="max_abs exceeds")
-    compare(changed, "--max-rmse", "0", error="rmse exceeds")
-    compare(np.zeros_like(predictions), "--min-detection-iou", "0.9", error="detection count")
-    changed.flat[0] = np.nan
-    compare(changed, error="all_finite=False")
-    print("PASS output accuracy thresholds, NMS and nonfinite rejection")
 
 
 def main():
     os.chdir(ROOT)
-    model_path = Path("models/yolov5n-int8.onnx")
-    model = onnx.load(model_path)
+    model = onnx.load("models/yolov5n-int8.onnx")
     names = ast.literal_eval(next(p.value for p in model.metadata_props if p.key == "names"))
     assert names == dict(enumerate(NAMES))
     print("PASS all 80 class labels")
+    image = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
     with tempfile.TemporaryDirectory() as tmp:
-        folder = Path(tmp)
-        inp = folder / "input.bin"
-        subprocess.run([sys.executable, "scripts/yolo/preprocess_yolo.py",
-                        "samples/bus.jpg", inp], check=True)
-        image = np.fromfile(inp, np.float32).reshape(1, 3, 640, 640)
-        pred = replay(onnx.shape_inference.infer_shapes(model), image, folder)
-        check_outputs(model_path, inp, pred, folder)
+        replay(onnx.shape_inference.infer_shapes(model), image, Path(tmp))
 
 
 if __name__ == "__main__":

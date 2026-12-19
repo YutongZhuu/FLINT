@@ -1,18 +1,12 @@
 --- a/HlsInt8ConvKernelsTest.cpp
 +++ b/HlsInt8ConvKernelsTest.cpp
-@@ -332,6 +332,7 @@
-
- int main() {
+@@ -334,2 +334,3 @@
    const ConvCase tests[] = {
 +#include "int8_cases.inc"
        {"INT8 1x1 nonzero zero-points", 2, 8, 3, 4, 7, 1, 0, 1, 3, -5,
-           0x3dcccccdU, 11},
-       {"INT8 1x1 channel/output tails", 1, 20, 4, 5, 19, 1, 0, 1, -7,
 --- a/HostXrtConvTest.cpp
 +++ b/HostXrtConvTest.cpp
-@@ -514,6 +514,18 @@
-                    device, kernel, test, generator, runTimeoutMs) &&
-           passed;
+@@ -516,2 +516,14 @@
      }
 +    // Keep --int8-3x3-only small enough for the trace FIFO.
 +    if (runInt8_1x1 && runInt8_3x3) {
@@ -27,70 +21,38 @@
 +      }
 +    }
      if (runInt8_6x6) {
-       xrt::kernel kernel(device, uuid, "conv6x6_stem_i8_kernel");
-       const Int8ConvCase test = {
 --- a/MyConv.c
 +++ b/MyConv.c
-@@ -17,6 +17,7 @@
- #include "Conv3x3Int8Kernel.h"
- #include "Conv6x6StemInt8Kernel.h"
+@@ -19,2 +19,3 @@
  #include "MyAccelXrt.h"
 +#include "conv_metrics.h"
  #include "onnx-mlir/Runtime/OMTensor.h"
+@@ -475,2 +476,3 @@
 
- uint64_t OMInitCompatibleAccelMyAccel(uint64_t version) {
-@@ -473,6 +474,13 @@
-     fprintf(stderr, "MYACCEL_INT8 routing convolution to host: %s\n", reason);
-   }
-
-+  // Report unexpected routing even when verbose per-layer logs are off.
-+  if (!profile && !force_cpu_requested() &&
-+      !(khSize == 6 && kwSize == 6 && !env_flag_enabled("MYACCEL_ENABLE_6X6_STEM")))
-+    fprintf(stderr, "MYACCEL: host fallback for %lldx%lld: %s\n",
-+        (long long)khSize, (long long)kwSize,
-+        requantSupported ? "XRT execution failed" : reason);
 +  const double hostStart = now_seconds();
    int8_t *columns = 0;
-   if (!directOneByOne) {
-     const size_t columnBytes =
-@@ -564,6 +572,8 @@
-     }
-   }
+@@ -566,2 +568,4 @@
    free(columns);
 +  flint_record_host(khSize == kwSize ? (int)khSize : 0,
 +      (now_seconds() - hostStart) * 1000.0);
  }
-
- // NCHW, OIHW, float32 reference convolution. The OMTensor arguments are
-@@ -572,6 +582,8 @@
-     const OMTensor *wTensor, const OMTensor *bTensor,
-     int64_t dh, int64_t dw, int64_t group, int64_t padLeft, int64_t padTop,
+@@ -574,2 +578,4 @@
      int64_t sh, int64_t sw) {
 +  // An FP32 call is unexpected in the INT8 benchmark.
 +  flint_record_host(0, 0.0);
    const int64_t *xs = omTensorGetShape(xTensor);
-   const int64_t *ws = omTensorGetShape(wTensor);
-   const int64_t *ys = omTensorGetShape(yTensor);
 --- a/MyAccelXrt.cpp
 +++ b/MyAccelXrt.cpp
-@@ -1,4 +1,5 @@
+@@ -1,2 +1,3 @@
  #include "MyAccelXrt.h"
 +#include "conv_metrics.h"
  #include "Conv1x1Int8Kernel.h"
- #include "Conv3x3Int8Kernel.h"
- #include "Conv6x6StemInt8Kernel.h"
-@@ -30,7 +31,7 @@
- #include <memory>
- #include <mutex>
+@@ -32,3 +33,3 @@
  #include <stdexcept>
 -#include <vector>
 +#include <utility>
 
- #include "xrt/xrt_bo.h"
- #include "xrt/xrt_device.h"
-@@ -161,13 +162,47 @@
-   KernelBufferPool conv1x1I8Buffers;
-   KernelBufferPool conv3x3I8Buffers;
+@@ -163,5 +164,12 @@
    KernelBufferPool conv6x6StemI8Buffers;
 -  std::vector<KernelBufferPool> quarantinedInt8Buffers;
 -  bool int8ExecutionPoisoned = false;
@@ -105,8 +67,7 @@
 +    quarantinedBuffers = std::move(transient);
 +  }
 
-   explicit XrtContext(const char *xclbin)
-       : device(0), uuid(device.load_xclbin(xclbin)) {}
+@@ -170,2 +178,29 @@
  };
 +
 +// Both precisions must confirm completion before touching the output BO.
@@ -136,40 +97,24 @@
 +  return false;
 +}
 
- std::unique_ptr<XrtContext> g_ctx;
- std::mutex g_contextMutex;
-@@ -176,7 +211,7 @@
-   std::lock_guard<std::mutex> lock(g_contextMutex);
-   if (g_ctx) {
+@@ -178,3 +213,3 @@
      std::lock_guard<std::mutex> executionLock(g_ctx->executionMutex);
 -    if (g_ctx->int8ExecutionPoisoned) {
 +    if (g_ctx->executionPoisoned) {
        fprintf(stderr, "MYACCEL: retaining quarantined XRT buffers until "
-                       "process teardown\n");
-       (void)g_ctx.release();
-@@ -225,6 +260,8 @@
-     const bool profile = envFlagEnabled("MYACCEL_PROFILE");
-     const bool useBufferPool =
+@@ -227,2 +262,4 @@
          !envFlagEnabled("MYACCEL_DISABLE_BO_POOL");
 +    const unsigned int runTimeoutMs =
 +        envPositiveUInt("MYACCEL_XRT_RUN_TIMEOUT_MS", 30000);
      const auto totalStart = Clock::now();
-     const auto contextStart = Clock::now();
-     XrtContext *ctx = getContext();
-@@ -265,8 +302,8 @@
-     const auto queueStart = Clock::now();
-     std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
+@@ -267,4 +304,4 @@
      const auto queueEnd = Clock::now();
 -    if (ctx->int8ExecutionPoisoned) {
 -      fprintf(stderr, "MYACCEL: INT8 XRT context is quarantined after an "
 +    if (ctx->executionPoisoned) {
 +      fprintf(stderr, "MYACCEL: XRT context is quarantined after an "
                        "unconfirmed command termination; using host fallback\n");
-       return 0;
-     }
-@@ -333,22 +370,17 @@
-     Clock::time_point waitEnd;
-     const auto submitStart = Clock::now();
+@@ -335,18 +372,13 @@
      fprintf(stderr, "MYACCEL: XRT kernel launch start\n");
 -    if (kh_size == 1) {
 -      auto run = (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
@@ -197,22 +142,14 @@
 +            submitEnd, waitStart, waitEnd))
 +      return 0;
      fprintf(stderr, "MYACCEL: XRT kernel wait complete in %.3f ms\n",
-         milliseconds(submitStart, waitEnd));
-
-@@ -473,8 +505,8 @@
-     const auto queueStart = Clock::now();
-     std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
+@@ -475,4 +507,4 @@
      const auto queueEnd = Clock::now();
 -    if (ctx->int8ExecutionPoisoned) {
 -      fprintf(stderr, "MYACCEL: INT8 XRT context is quarantined after an "
 +    if (ctx->executionPoisoned) {
 +      fprintf(stderr, "MYACCEL: XRT context is quarantined after an "
                        "unconfirmed command termination; using host fallback\n");
-       return 0;
-     }
-@@ -530,45 +562,19 @@
-     Clock::time_point submitEnd;
-     Clock::time_point waitStart;
+@@ -532,41 +564,15 @@
      Clock::time_point waitEnd;
 -    ert_cmd_state runState = ERT_CMD_STATE_NEW;
 -    auto quarantineExecution = [&]() {
@@ -265,14 +202,8 @@
 +            submitEnd, waitStart, waitEnd))
 +      return 0;
 
-     const auto ySyncStart = Clock::now();
-     yBo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, yBytes, 0);
-@@ -577,6 +583,8 @@
-     yBo.read(y, yBytes, 0);
-     const auto readEnd = Clock::now();
+@@ -579,2 +585,4 @@
 
 +    flint_record_device(kh_size, milliseconds(waitStart, waitEnd),
 +        milliseconds(xWriteStart, bSyncEnd) + milliseconds(ySyncStart, readEnd));
      if (profile) {
-       fprintf(stderr,
-           "MYACCEL_PROFILE kernel=%s "

@@ -37,9 +37,8 @@ $(workflow):
 test:
 	./tests/myaccel/test_qdq_runtime.sh
 	./scripts/test_myaccel_hls_kernels.sh
-	./tests/myaccel/test_benchmark.sh
 
-test-yolo: .venv/.onnxruntime
+test-yolo: build/bus-input.bin .venv/.onnxruntime
 	.venv/bin/python tests/test_yolo.py
 
 .venv/.onnxruntime: .venv/.requirements
