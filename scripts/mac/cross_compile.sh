@@ -9,8 +9,9 @@ onnx_mlir=${ONNX_MLIR_BIN:-onnx-mlir}
 clang=${CLANG:-clang}
 clangxx=${CLANGXX:-clang++}
 lld=${LLD:-}
-out_base=${AARCH64_OUT_BASE:-build/yolov5n-myaccel-aarch64}
-driver_out=${AARCH64_DRIVER_OUT:-build/yolo-myaccel-driver-aarch64}
+out_dir=${AARCH64_OUT_DIR:-build}
+out_base=${AARCH64_OUT_BASE:-$out_dir/yolov5n-myaccel-aarch64}
+driver_out=${AARCH64_DRIVER_OUT:-$out_dir/yolo-myaccel-driver-aarch64}
 model=${AARCH64_MODEL:-build/yolov5n-fp32.onnx}
 opt_level=${ONNX_MLIR_OPT_LEVEL:-3}
 gcc_toolchain=${AARCH64_GCC_TOOLCHAIN:-$sysroot/usr}
@@ -76,10 +77,12 @@ EOF
   exit 2
 fi
 
+target_flags=(--target="$target" --sysroot="$sysroot" --gcc-toolchain="$gcc_toolchain"
+  -B"$gcc_lib_dir" -B"$target_lib_dir")
+mkdir -p "$out_dir/aarch64"
 if ! printf 'int main(void) { return 0; }\n' | \
-  "$clang" --target="$target" --sysroot="$sysroot" --gcc-toolchain="$gcc_toolchain" \
-    -B"$gcc_lib_dir" -B"$target_lib_dir" "$linker_flag" \
-    -x c -Wl,--no-undefined -o /tmp/onnx-mlir-aarch64-probe - >/dev/null 2>&1; then
+  "$clang" "${target_flags[@]}" "$linker_flag" \
+    -x c -Wl,--no-undefined -o "$out_dir/aarch64/probe" - >/dev/null 2>&1; then
   cat >&2 <<EOF
 error: clang cannot link a trivial $target program with this sysroot.
 
@@ -95,7 +98,7 @@ lld is available. Current values:
 EOF
   exit 2
 fi
-rm -f /tmp/onnx-mlir-aarch64-probe
+rm -f "$out_dir/aarch64/probe"
 
 xrt_compile_flags=()
 xrt_link_flags=()
@@ -153,11 +156,9 @@ EOF
   fi
 
   xrt_compile_flags=(-DMYACCEL_USE_XRT -I"$xrt_include_dir")
-  xrt_link_flags=(-L"$xrt_lib_dir" '-Wl,-rpath,$ORIGIN/runtime-libs'
+  xrt_link_flags=(-L"$xrt_lib_dir" "-Wl,-rpath,\$ORIGIN/runtime-libs"
     -lxrt_coreutil -pthread)
 fi
-
-mkdir -p build/aarch64
 
 onnx_mlir_graph_flags=()
 if [ "$disable_recompose" = "1" ]; then
@@ -178,7 +179,7 @@ if [ "$skip_model_compile" = "1" ]; then
 else
   "$onnx_mlir" \
     --maccel=MyAccel \
-    "${onnx_mlir_graph_flags[@]}" \
+    ${onnx_mlir_graph_flags[@]+"${onnx_mlir_graph_flags[@]}"} \
     --mtriple="$target" \
     --mcpu=cortex-a53 \
     --parallel \
@@ -208,9 +209,8 @@ runtime_sources=(
 
 runtime_objects=()
 for src in "${runtime_sources[@]}"; do
-  obj="build/aarch64/$(basename "${src%.*}").o"
-  "$clang" --target="$target" --sysroot="$sysroot" \
-    --gcc-toolchain="$gcc_toolchain" -B"$gcc_lib_dir" -B"$target_lib_dir" \
+  obj="$out_dir/aarch64/$(basename "${src%.*}").o"
+  "$clang" "${target_flags[@]}" \
     -std=c11 -O3 -fPIC -D_GNU_SOURCE \
     -fopenmp=libomp -I"$sysroot/usr/lib/llvm-14/lib/clang/14.0.0/include" \
     -Ithird_party/onnx-mlir/include \
@@ -222,9 +222,8 @@ for src in "${runtime_sources[@]}"; do
   runtime_objects+=("$obj")
 done
 
-myaccel_xrt_obj="build/aarch64/MyAccelXrt.o"
-"$clangxx" --target="$target" --sysroot="$sysroot" \
-  --gcc-toolchain="$gcc_toolchain" -B"$gcc_lib_dir" -B"$target_lib_dir" \
+myaccel_xrt_obj="$out_dir/aarch64/MyAccelXrt.o"
+"$clangxx" "${target_flags[@]}" \
   -std=c++17 -O3 -fPIC -Wno-unknown-pragmas \
   -Ithird_party/onnx-mlir/src/Accelerators/MyAccel/Runtime \
   -Ihw/hls \
@@ -238,8 +237,7 @@ if [ ! -f "$shared_libm" ]; then
   exit 2
 fi
 
-"$clangxx" --target="$target" --sysroot="$sysroot" \
-  --gcc-toolchain="$gcc_toolchain" -B"$gcc_lib_dir" -B"$target_lib_dir" \
+"$clangxx" "${target_flags[@]}" \
   -shared -fPIC \
   "$out_base.o" "${runtime_objects[@]}" \
   "$linker_flag" \
@@ -251,16 +249,28 @@ fi
   -Wl,--no-as-needed "$shared_libm" -Wl,--as-needed \
   -o "$out_base.so"
 
-"$clangxx" --target="$target" --sysroot="$sysroot" \
-  --gcc-toolchain="$gcc_toolchain" -B"$gcc_lib_dir" -B"$target_lib_dir" \
+"$clangxx" "${target_flags[@]}" \
   -std=c++17 -O2 "$linker_flag" \
   -Ithird_party/onnx-mlir/include \
   -Ithird_party/onnx-mlir \
   driver/yolo_driver.cpp \
   -L"$(dirname "$out_base.so")" \
   "-l:$(basename "$out_base.so")" \
-  -Wl,-rpath,'$ORIGIN' \
+  "-Wl,-rpath,\$ORIGIN" \
   -Wl,--no-as-needed "$shared_libm" -Wl,--as-needed \
   -o "$driver_out"
 
 file "$out_base.o" "$out_base.so" "$driver_out"
+
+if [[ "$myaccel_use_xrt" == 1 ]]; then
+  "$clangxx" "${target_flags[@]}" -std=c++17 -O2 "$linker_flag" \
+    "${xrt_compile_flags[@]}" \
+    third_party/onnx-mlir/src/Accelerators/MyAccel/Test/HostXrtConvTest.cpp \
+    -Wl,-rpath-link,"$target_lib_dir" "${xrt_link_flags[@]}" \
+    -Wl,--no-as-needed "$shared_libm" -Wl,--as-needed \
+    -o "$out_dir/host_xrt_conv_test"
+  mkdir -p "$out_dir/runtime-libs"
+  if [[ -e "$xrt_lib_dir/libxrt_coreutil.so" ]]; then
+    cp -L "$xrt_lib_dir"/libxrt_coreutil.so* "$out_dir/runtime-libs/"
+  fi
+fi

@@ -1,4 +1,5 @@
-# Generated builds and local toolchains
+# Local configuration and generated builds
+/.env
 /build/
 /hw/build/
 /hw/report/
@@ -27,11 +28,3 @@ __pycache__/
 _x/
 v++*.log
 vivado*.log
-
-# XRT runs copied alongside the board helper
-/scripts/kv260/xrt-profile/
-/scripts/kv260/*.bin
-/scripts/kv260/*.log
-/scripts/kv260/runtime-libs/
-/scripts/kv260/yolo-myaccel-driver-aarch64
-/scripts/kv260/yolo-int8-myaccel-driver-aarch64

@@ -100,11 +100,4 @@ done
 
 echo
 echo "sysroot ready: $sysroot"
-echo
-echo "Check libstdc++ symbol ceiling:"
-echo "  strings \"$sysroot/usr/lib/aarch64-linux-gnu/libstdc++.so.6\" | grep GLIBCXX_3.4 | tail"
-echo
-echo "Build with:"
-echo "  AARCH64_SYSROOT=\"$sysroot\" \\"
-echo "  ONNX_MLIR_BIN=\"third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir\" \\"
-echo "  ./scripts/aarch64/cross_compile.sh"
+echo "Use make runtime to cross-compile for the KV260."

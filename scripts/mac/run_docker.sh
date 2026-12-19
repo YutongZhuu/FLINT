@@ -19,7 +19,7 @@ Build it first with:
 
   make cross-yolo-accelerator-aarch64
 
-or run scripts/aarch64/cross_compile.sh with AARCH64_SYSROOT and ONNX_MLIR_BIN set.
+or run scripts/mac/cross_compile.sh with AARCH64_SYSROOT and ONNX_MLIR_BIN set.
 EOF
   exit 2
 fi
@@ -40,7 +40,7 @@ echo "[docker] building/checking runtime image: $docker_image"
 docker build \
   --platform linux/arm64 \
   -t "$docker_image" \
-  scripts/aarch64
+  scripts/mac
 
 echo "[docker/linux/arm64] preprocessing, running, and postprocessing"
 docker run --rm \

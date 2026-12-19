@@ -3,10 +3,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-app_name=${KV260_APP_NAME:-conv2d-kv260}
-xclbin_input=${1:-build/kv260-hls/conv2d_kernel.hw.xclbin}
-dtbo_input=${2:-}
-output_dir=${3:-build/kv260-firmware/$app_name}
+app_name=$KV260_APP_NAME
+xclbin_input=$1
+dtbo_input=$2
+output_dir=$3
 
 if [[ ! "$app_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   echo "error: invalid KV260_APP_NAME: $app_name" >&2
@@ -18,22 +18,10 @@ if [ ! -f "$xclbin_input" ]; then
   exit 2
 fi
 
-if [ -z "$dtbo_input" ] || [ ! -f "$dtbo_input" ]; then
-  cat >&2 <<EOF
-usage: $0 [xclbin] <platform.dtbo> [output-directory]
-
-The DTBO must be generated from the XSA exported by the same Vitis link as the
-xclbin. Its firmware-name property must name $app_name.bit.bin.
-EOF
+if [ ! -s "$dtbo_input" ]; then
+  echo "error: missing DTBO $dtbo_input" >&2
   exit 2
 fi
-
-for required_tool in xclbinutil bootgen dtc; do
-  if ! command -v "$required_tool" >/dev/null 2>&1; then
-    echo "error: $required_tool is not on PATH" >&2
-    exit 2
-  fi
-done
 
 temporary_dir=$(mktemp -d)
 trap 'rm -rf "$temporary_dir"' EXIT

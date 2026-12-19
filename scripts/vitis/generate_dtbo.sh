@@ -3,10 +3,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-app_name=${KV260_APP_NAME:-conv2d-kv260}
-xsa_input=${1:-build/kv260-int8-only/conv_int8_only.hw.xsa}
-output=${2:-build/kv260-firmware/$app_name/$app_name.dtbo}
-dtg_repo=${DEVICE_TREE_REPO:-${DTG_REPO:-}}
+app_name=$KV260_APP_NAME
+xsa_input=$1
+output=$2
+dtg_repo=$DEVICE_TREE_REPO
 
 if [[ ! "$app_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   echo "error: invalid KV260_APP_NAME: $app_name" >&2
@@ -16,19 +16,6 @@ if [ ! -f "$xsa_input" ]; then
   echo "error: linked XSA not found: $xsa_input" >&2
   exit 2
 fi
-if [ -z "$dtg_repo" ] || [ ! -d "$dtg_repo" ]; then
-  cat >&2 <<'EOF'
-error: DEVICE_TREE_REPO (or DTG_REPO) must name a device-tree-xlnx checkout
-matching the Vitis release used to link the XSA.
-EOF
-  exit 2
-fi
-for required_tool in xsct dtc; do
-  if ! command -v "$required_tool" >/dev/null 2>&1; then
-    echo "error: $required_tool is not on PATH" >&2
-    exit 2
-  fi
-done
 
 absolute_file() {
   local input=$1
@@ -89,8 +76,7 @@ verification_dts=$temporary_dir/verify.dts
 # DTC 1.5.0 bundled with Vitis 2022.1 aborts in its interrupt checker while
 # decompiling a valid unresolved overlay (external phandles are 0xffffffff
 # until the base tree applies the fixups). Disable only that diagnostic for
-# this round-trip property check; the board's newer DTC still validates the
-# completed bundle before activation.
+# this round-trip property check.
 dtc -Wno-interrupts_property -I dtb -O dts \
   -o "$verification_dts" "$output"
 if ! grep -Fq "firmware-name = \"$app_name.bit.bin\"" "$verification_dts"; then

@@ -8,13 +8,26 @@ AARCH64_SYSROOT ?= build/aarch64-linux-jammy-sysroot
 ONNX_MLIR_BIN ?= third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir
 
 .PHONY: all help model input test test-fusion local-myaccel run-local-myaccel \
-        verify-local-myaccel sysroot-jammy cross-yolo-accelerator-aarch64 \
-        package-aarch64 run-aarch64-docker fpga-int8 fpga-mixed clean distclean
+        verify-local-myaccel cross-yolo-accelerator-aarch64 \
+        package-aarch64 run-aarch64-docker clean distclean
+
+# Keep explicit multi-step invocations (e.g. make runtime deploy run) in order.
+.NOTPARALLEL:
 
 all: local-myaccel package-aarch64
 
 help:
 	@printf '%s\n' \
+	  'Set SSH hosts and Vitis paths in .env (see .env.example).' \
+	  'make hls-build / make hls-mixed   Start an INT8 or mixed build on Vitis' \
+	  'make hls-logs                     Follow the remote build log' \
+	  'make hls-fetch                    Download completed firmware and reports' \
+	  'make hls-flash                    Activate fetched firmware on the KV260' \
+	  'make runtime                      Cross-compile the INT8 runtime on this Mac' \
+	  'make deploy                       Upload the runtime to the KV260' \
+	  'make run / make profile           Run on the KV260 and fetch results' \
+	  'make probe                        Check the deployed INT8 kernels' \
+	  '' \
 	  'make test                         Check native kernels and runtime' \
 	  'make test-fusion                  Check INT8 lowering with ONNX-MLIR' \
 	  'make input                        Prepare the sample image tensor' \
@@ -22,9 +35,8 @@ help:
 	  'make verify-local-myaccel         Check the compiled model and LLVM IR' \
 	  'make sysroot-jammy                Fetch the Ubuntu arm64 sysroot' \
 	  'make cross-yolo-accelerator-aarch64  Cross-compile AARCH64_MODEL' \
-	  'make package-aarch64              Build the board archive' \
+	  'make package-aarch64              Build a standalone arm64 CPU archive' \
 	  'make run-aarch64-docker           Run the arm64 sample in Docker' \
-	  'make fpga-int8 / make fpga-mixed  Build the selected image with Vitis' \
 	  'make clean                        Remove generated build outputs' \
 	  'make distclean                    Also remove the venv and compiler builds'
 
@@ -69,26 +81,25 @@ verify-local-myaccel: local-myaccel
 	file $(LOCAL_MYACCEL_DRIVER)
 	rg 'my_conv_f32' build/yolov5n-myaccel.ll
 
-sysroot-jammy:
-	AARCH64_SYSROOT="$(AARCH64_SYSROOT)" ./scripts/aarch64/fetch_sysroot.sh
-
 cross-yolo-accelerator-aarch64: $(AARCH64_MODEL)
 	AARCH64_SYSROOT="$(AARCH64_SYSROOT)" \
 	AARCH64_MODEL="$(AARCH64_MODEL)" \
 	ONNX_MLIR_BIN="$(ONNX_MLIR_BIN)" \
-	./scripts/aarch64/cross_compile.sh
+	./scripts/mac/cross_compile.sh
 
 package-aarch64: cross-yolo-accelerator-aarch64 build/bus-input-aarch64.bin
-	./scripts/aarch64/package.sh
+	./scripts/mac/package.sh
 
 run-aarch64-docker: package-aarch64
-	./scripts/aarch64/run_docker.sh
+	./scripts/mac/run_docker.sh
 
-fpga-int8:
-	./scripts/build_kv260_int8_only_xclbin.sh
+workflow := sysroot-jammy hls-build hls-mixed hls-logs hls-fetch hls-flash \
+            runtime deploy probe run profile
+.PHONY: $(workflow) hls
+hls: hls-build
 
-fpga-mixed:
-	./scripts/build_kv260_conv2d_xclbin.sh
+$(workflow):
+	@./scripts/flint.sh $@
 
 clean:
 	rm -rf build hw/build hw/report
