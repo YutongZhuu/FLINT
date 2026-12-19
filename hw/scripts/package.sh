@@ -14,11 +14,8 @@ mkdir -p "$(dirname "$archive")"
 
 (
   cd "$project_root"
-  tar \
-    --exclude='hw/build' \
-    --exclude='hw/report' \
-    -czf "$archive" \
-    hw
+  # Only ship the sources and build scripts, even after a local Vitis run.
+  COPYFILE_DISABLE=1 tar -czf "$archive" hw/hls hw/scripts
 )
 
 archive_name=$(basename "$archive")

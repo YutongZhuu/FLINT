@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 image=${1:-samples/bus.jpg}
 input_bin=${2:-build/bus-input-aarch64.bin}
@@ -19,7 +19,7 @@ Build it first with:
 
   make cross-yolo-accelerator-aarch64
 
-or run scripts/cross_compile_aarch64_llvm.sh with AARCH64_SYSROOT and ONNX_MLIR_BIN set.
+or run scripts/aarch64/cross_compile.sh with AARCH64_SYSROOT and ONNX_MLIR_BIN set.
 EOF
   exit 2
 fi
@@ -39,9 +39,8 @@ mkdir -p build
 echo "[docker] building/checking runtime image: $docker_image"
 docker build \
   --platform linux/arm64 \
-  -f Dockerfile.yolo-aarch64-run \
   -t "$docker_image" \
-  .
+  scripts/aarch64
 
 echo "[docker/linux/arm64] preprocessing, running, and postprocessing"
 docker run --rm \
@@ -51,7 +50,7 @@ docker run --rm \
   "$docker_image" \
   bash -lc '
     set -euo pipefail
-    python3 scripts/preprocess_yolo.py "$0" "$1"
+    python3 scripts/yolo/preprocess_yolo.py "$0" "$1"
     /work/"$2" /work/"$1" /work/"$3"
-    python3 scripts/postprocess_yolo.py "$0" "$3"
+    python3 scripts/yolo/postprocess_yolo.py "$0" "$3"
   ' "$image" "$input_bin" "$driver" "$output_bin"

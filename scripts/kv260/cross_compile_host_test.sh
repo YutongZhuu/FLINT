@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 target=${AARCH64_TARGET:-aarch64-unknown-linux-gnu}
 sysroot=${AARCH64_SYSROOT:-$PWD/build/aarch64-linux-jammy-sysroot}
-xrt_root=${AARCH64_XRT_ROOT:-$PWD/kv260-xrt-2.13.0}
+xrt_root=${AARCH64_XRT_ROOT:-$PWD/toolchains/kv260-xrt-2.13.0}
+if [[ -z "${AARCH64_XRT_ROOT:-}" && ! -d "$xrt_root" && -d "$PWD/kv260-xrt-2.13.0" ]]; then
+  xrt_root=$PWD/kv260-xrt-2.13.0
+fi
 clangxx=${CLANGXX:-clang++}
 lld=${LLD:-lld}
 source_file=${HOST_XRT_TEST_SOURCE:-third_party/onnx-mlir/src/Accelerators/MyAccel/Test/HostXrtConvTest.cpp}

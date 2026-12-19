@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 app_name=${KV260_APP_NAME:-conv2d-kv260}
 xsa_input=${1:-build/kv260-int8-only/conv_int8_only.hw.xsa}

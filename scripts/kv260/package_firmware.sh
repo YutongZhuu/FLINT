@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 app_name=${KV260_APP_NAME:-conv2d-kv260}
 xclbin_input=${1:-build/kv260-hls/conv2d_kernel.hw.xclbin}
@@ -214,8 +214,12 @@ if [ ! -s "$generated_bit_bin" ]; then
 fi
 cp "$generated_bit_bin" "$output_dir/$app_name.bit.bin"
 
-cp "$dtbo_input" "$output_dir/$app_name.dtbo"
-cp "$xclbin_input" "$output_dir/$app_name.xclbin"
+if [[ ! "$dtbo_input" -ef "$output_dir/$app_name.dtbo" ]]; then
+  cp "$dtbo_input" "$output_dir/$app_name.dtbo"
+fi
+if [[ ! "$xclbin_input" -ef "$output_dir/$app_name.xclbin" ]]; then
+  cp "$xclbin_input" "$output_dir/$app_name.xclbin"
+fi
 
 cat >"$output_dir/shell.json" <<'EOF'
 {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 cxx=${CXX:-g++}
 src=third_party/onnx-mlir/src/Accelerators/MyAccel/Test/HostXrtConvTest.cpp

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 host=${HOST_EXE:-build/kv260-hls/host_xrt_conv_test}
 xclbin=build/kv260-hls/conv2d_kernel.hw.xclbin
@@ -12,7 +12,7 @@ fi
 
 if [ ! -x "$host" ]; then
   echo "error: host test is missing or not executable: $host" >&2
-  echo "build it first with: scripts/build_kv260_host_xrt_conv_test.sh" >&2
+  echo "build it first with: scripts/kv260/build_host_test.sh" >&2
   exit 2
 fi
 
@@ -21,4 +21,8 @@ if [ ! -f "$xclbin" ]; then
   exit 2
 fi
 
+if [ "$#" -eq 0 ]; then
+  # Without flags the host test also tries to open the optional 6x6 kernel.
+  set -- --int8-only
+fi
 "$host" "$xclbin" "$@"

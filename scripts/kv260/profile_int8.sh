@@ -15,7 +15,11 @@ xclbin="${MYACCEL_XCLBIN:-/lib/firmware/xilinx/conv2d-int8/conv2d-int8.xclbin}"
 input="${1:-${script_dir}/bus-input-aarch64.bin}"
 output="${2:-${script_dir}/bus-output-aarch64.bin}"
 log="${3:-${script_dir}/yolo-profile.log}"
-driver="${script_dir}/yolo-int8-myaccel-driver-aarch64"
+driver="${script_dir}/yolo-myaccel-driver-aarch64"
+if [[ ! -x "$driver" ]]; then
+  # Older, separately packaged INT8 runs used this name.
+  driver="${script_dir}/yolo-int8-myaccel-driver-aarch64"
+fi
 xrt_ini="${MYACCEL_XRT_INI:-${script_dir}/xrt-profile.ini}"
 profile_dir="${MYACCEL_XRT_PROFILE_DIR:-${script_dir}/xrt-profile}"
 time_bin="${TIME_BIN:-/usr/bin/time}"

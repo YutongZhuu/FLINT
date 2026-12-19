@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 suite=${UBUNTU_SUITE:-jammy}
 mirror=${UBUNTU_PORTS_MIRROR:-https://ports.ubuntu.com/ubuntu-ports}
@@ -16,12 +16,16 @@ packages=(
   libgcc-12-dev
   libstdc++6
   libstdc++-12-dev
+  libomp5-14
+  libomp-14-dev
   linux-libc-dev
   libuuid1
   uuid-dev
 )
 
 mkdir -p "$deb_dir" "$sysroot"
+deb_dir=$(cd "$deb_dir" && pwd)
+sysroot=$(cd "$sysroot" && pwd)
 
 python3 - "$suite" "$mirror" "$deb_dir" "${packages[@]}" <<'PY'
 import gzip
@@ -88,9 +92,8 @@ for deb in "$deb_dir"/*.deb; do
   tmp=$(mktemp -d)
   (
     cd "$tmp"
-    ar -x "$OLDPWD/$deb"
-    data=$(ls data.tar.* | head -n 1)
-    tar -xf "$data" -C "$OLDPWD/$sysroot"
+    ar -x "$deb"
+    tar -xf data.tar.* -C "$sysroot"
   )
   rm -rf "$tmp"
 done
@@ -104,4 +107,4 @@ echo
 echo "Build with:"
 echo "  AARCH64_SYSROOT=\"$sysroot\" \\"
 echo "  ONNX_MLIR_BIN=\"third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir\" \\"
-echo "  ./scripts/cross_compile_aarch64_llvm.sh"
+echo "  ./scripts/aarch64/cross_compile.sh"
