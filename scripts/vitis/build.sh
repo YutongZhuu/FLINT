@@ -59,7 +59,7 @@ compile_kernel() {
   cp "$report" result/reports/
 }
 
-if [[ $1 == hls-mixed ]]; then
+if [[ ${MIXED:-0} == 1 ]]; then
   fp32=third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime
   compile_kernel conv1x1_kernel "$fp32/Conv1x1Kernel.cpp"
   compile_kernel conv3x3_kernel "$fp32/Conv3x3Kernel.cpp"

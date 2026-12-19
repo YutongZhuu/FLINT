@@ -12,7 +12,7 @@ else
   firmware=/lib/firmware/xilinx/flint
   export MYACCEL_XCLBIN="$firmware/flint.xclbin"
   if [[ ! -s $MYACCEL_XCLBIN || ! -s $firmware/build-info ]]; then
-    echo "Missing FLINT firmware. Run make hls-flash first." >&2
+    echo "Missing FLINT firmware. Run make hls-deploy first." >&2
     exit 2
   fi
   read -r mode stem < "$firmware/build-info"
