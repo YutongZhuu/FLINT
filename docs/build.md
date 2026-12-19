@@ -1,38 +1,28 @@
 # Compiler and inference
 
-Run commands from the checkout root after initializing submodules.
-`make run-local` uses FP32 on the Mac. `make mlir-build` cross-compiles
-INT8 for the [KV260](workflow.md). Both use the models in this checkout.
-
-| Input | Use |
-| --- | --- |
-| `models/yolov5n.onnx` | YOLOv5n v7.0 source. Make converts its FP16 tensors to FP32 under `build/`. |
-| `models/yolov5n-int8.onnx` | Calibrated model with quantize/dequantize (QDQ) nodes and one decoded output. Use it for INT8 fusion and the KV260 INT8 image. |
-
-The compiler uses scales and zero points already stored in the QDQ model.
-Compiling the FP32 graph alone does not quantize it.
+Run these commands from the repository root after [initializing submodules](../README.md#start-here).
 
 ## Build MyAccel
 
-Use the [fork's LLVM instructions](https://github.com/YutongZhuu/onnx-mlir/blob/13a09d37c69c2aa54368628055c7068d96713d3e/docs/BuildOnLinuxOSX.md)
-and its pinned LLVM revision. Point `LLVM_BUILD` at the resulting build tree.
-For cross-compilation include the AArch64 target in your LLVM build. The C and
-C++ include flags below let the runtime find the INT8 headers in this checkout.
+If you already have an ONNX-MLIR build with MyAccel, set `ONNX_MLIR_BIN` in
+`.env` and skip the compiler build.
+
+Build the [fork's pinned LLVM revision](https://github.com/YutongZhuu/onnx-mlir/blob/13a09d37c69c2aa54368628055c7068d96713d3e/docs/BuildOnLinuxOSX.md#mlir).
+For the KV260, include AArch64 in `LLVM_TARGETS_TO_BUILD`. Then point
+`LLVM_BUILD` at the resulting build directory.
 
 ```sh
 export LLVM_BUILD=/absolute/path/to/llvm-project/build
 compiler=third_party/onnx-mlir/build-host-exact
 cmake -G Ninja -S third_party/onnx-mlir -B "$compiler" \
+  -DCMAKE_CXX_COMPILER=/usr/bin/c++ \
   -DCMAKE_BUILD_TYPE=Release -DONNX_MLIR_ACCELERATORS=MyAccel \
   -DLLVM_DIR="$LLVM_BUILD/lib/cmake/llvm" \
   -DMLIR_DIR="$LLVM_BUILD/lib/cmake/mlir" \
   -DCMAKE_C_FLAGS="-I$PWD/hw/hls" -DCMAKE_CXX_FLAGS="-I$PWD/hw/hls"
 cmake --build "$compiler" --config Release --target onnx-mlir
-export ONNX_MLIR_BIN="$PWD/$compiler/Release/bin/onnx-mlir"
-"$ONNX_MLIR_BIN" --version
+"$compiler/Release/bin/onnx-mlir" --version
 ```
-
-If you already have a compatible compiler, set `ONNX_MLIR_BIN` to its path.
 
 ## Run and verify
 
@@ -41,37 +31,30 @@ make run-local
 make test-fusion
 ```
 
-`make run-local` prepares the FP32 model and sample input, compiles the model
-and checks for `my_conv_f32` in the emitted LLVM IR. It runs the
-[driver](../driver/yolo_driver.cpp) on `samples/bus.jpg`, saves the raw output
-to `build/bus-myaccel.bin` and prints detections.
+`make run-local` converts `models/yolov5n.onnx` from FP16 to FP32 and checks
+for `my_conv_f32` in the LLVM IR. The [driver](../driver/yolo_driver.cpp) runs
+on `samples/bus.jpg`. Results go to `build/bus-myaccel.bin`.
 
-`make test-fusion` checks INT8 lowering. It expects 60 `my_conv_qdq_i8` calls
-with INT8 outputs and zero FP32 convolution fallbacks. The compiler uses
-`--disable-recompose` to keep neighboring convolutions separate.
+`make test-fusion` and `make mlir-build` use the calibrated quantize/dequantize
+graph in `models/yolov5n-int8.onnx`. The test expects 60 `my_conv_qdq_i8`
+calls with INT8 outputs and zero FP32 convolution fallbacks.
 
-On macOS, `RUNS=5 ./scripts/yolo/profile_ops.sh` profiles the same FP32 sample
-after `make run-local` and writes the runs to `build/profile/`.
+After a local run on macOS, `./scripts/yolo/profile_ops.sh` saves FP32 operation
+timings to `build/profile/`. Export `ONNX_MLIR_BIN` for a custom compiler
+path because this script skips `.env`.
 
 ## Compare with ONNX Runtime
 
-After a local run, use the prepared sample input for an INT8 CPU reference.
-
-```sh
-.venv/bin/python -m pip install onnxruntime
-.venv/bin/python scripts/yolo/inspect_onnxruntime_backend.py \
-  models/yolov5n-int8.onnx build/bus-input.bin
-```
-
-The inspector saves the optimized graph and CPU profile in `build/ort-inspect/`.
-To check a [board run](workflow.md#build-and-run), use the directory printed by
-`make run` so both tensors come from the same image.
+After a [KV260 run](workflow.md#build-and-run), replace `build/run.XXXXXX`
+with the directory printed by `make run`. Use the same input for both checks.
 
 ```sh
 result=build/run.XXXXXX
-.venv/bin/python tests/compare_onnx_output.py models/yolov5n-int8.onnx \
-  "$result/input.bin" "$result/output.bin"
+model=models/yolov5n-int8.onnx
+.venv/bin/python -m pip install onnxruntime
+.venv/bin/python tests/compare_onnx_output.py "$model" "$result/input.bin" "$result/output.bin"
+.venv/bin/python scripts/yolo/inspect_onnxruntime_backend.py "$model" "$result/input.bin"
 ```
 
-The comparison reports finite values and error statistics without applying
-an accuracy threshold.
+The comparison reports errors without applying an accuracy threshold.
+The inspector saves the optimized graph and CPU profile in `build/ort-inspect/`.
