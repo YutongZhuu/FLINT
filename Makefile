@@ -4,8 +4,8 @@
 .NOTPARALLEL:
 
 workflow := hls-build hls-logs hls-fetch hls-deploy mlir-build mlir-deploy \
-            health probe run profile sysroot-jammy run-local test-fusion clean
-.PHONY: help test $(workflow)
+            health probe run benchmark profile sysroot-jammy run-local test-fusion clean
+.PHONY: help test test-yolo $(workflow)
 
 help:
 	@printf '%s\n' \
@@ -20,11 +20,13 @@ help:
 	  'make health          Check KV260 readiness without loading an XCLBIN' \
 	  'make probe           Run INT8 kernels against a CPU reference' \
 	  'make run             Run on the KV260 (IMAGE=path or CPU=1)' \
-	  'make profile         Run on the KV260 and fetch XRT profiles' \
+	  'make benchmark       Time warm inference (WARMUP=1 RUNS=10, CPU=1 optional)' \
+	  'make profile         Benchmark with XRT profiling and fetch results' \
 	  '' \
 	  'make sysroot-jammy   Fetch the Ubuntu arm64 sysroot' \
 	  'make run-local       Compile, verify and run the FP32 sample locally' \
 	  'make test            Check native kernels and runtime' \
+	  'make test-yolo       Replay all INT8 layers with ONNX Runtime' \
 	  'make test-fusion     Check INT8 lowering with ONNX-MLIR' \
 	  'make clean           Remove local outputs and keep the sysroot' \
 	  'make help            Show these commands'
@@ -35,6 +37,14 @@ $(workflow):
 test:
 	./tests/myaccel/test_qdq_runtime.sh
 	./scripts/test_myaccel_hls_kernels.sh
+	./tests/myaccel/test_benchmark.sh
+
+test-yolo: .venv/.onnxruntime
+	.venv/bin/python tests/test_yolo.py
+
+.venv/.onnxruntime: .venv/.requirements
+	.venv/bin/python -m pip install --quiet onnxruntime
+	@touch $@
 
 run-local: build/yolov5n-fp32.onnx build/bus-input.bin
 

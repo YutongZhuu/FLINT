@@ -36,8 +36,13 @@ for `my_conv_f32` in the LLVM IR. The [driver](../driver/yolo_driver.cpp) runs
 on `samples/bus.jpg`. Results go to `build/bus-myaccel.bin`.
 
 `make test-fusion` and `make mlir-build` use the calibrated quantize/dequantize
-graph in `models/yolov5n-int8.onnx`. The test expects 60 `my_conv_qdq_i8`
-calls with INT8 outputs and zero FP32 convolution fallbacks.
+graph in `models/yolov5n-int8.onnx`. The test checks native `-O0` and the
+optimized Cortex-A53 flags. Each must yield 60 `my_conv_qdq_i8` calls
+with INT8 destinations and zero FP32 convolution fallbacks.
+
+The board build and native tests apply [FLINT's runtime and probe changes](../scripts/myaccel.patch)
+to build copies of the pinned MyAccel sources. The submodule stays unchanged.
+When updating its revision, recheck the patch and rerun `make test test-yolo`.
 
 After a local run on macOS, `./scripts/yolo/profile_ops.sh` saves FP32 operation
 timings to `build/profile/`. Export `ONNX_MLIR_BIN` for a custom compiler
@@ -56,5 +61,9 @@ model=models/yolov5n-int8.onnx
 .venv/bin/python scripts/yolo/inspect_onnxruntime_backend.py "$model" "$result/input.bin"
 ```
 
-The comparison reports errors without applying an accuracy threshold.
+The comparison fails on invalid sizes or nonfinite values. Add `--max-abs`
+and/or `--max-rmse` with numeric limits to enforce error thresholds.
+`--min-detection-iou 0.95` also checks the detection count and matches
+each reference box to a distinct prediction of the same class after NMS.
+Choose thresholds for the dataset and repeat with several input images.
 The inspector saves the optimized graph and CPU profile in `build/ort-inspect/`.

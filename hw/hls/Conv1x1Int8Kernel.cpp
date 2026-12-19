@@ -11,16 +11,11 @@ namespace {
 
 constexpr int kInputParallel = 8;
 constexpr int kOutputParallel = 8;
-constexpr int kOutputBlock = 16;
+constexpr int kOutputBlock = 32;
 constexpr int kPixelTile = 16;
 constexpr int kInt8ValuesPerWord = 4;
 constexpr int kPixelWordsPerTile = kPixelTile / kInt8ValuesPerWord;
 constexpr int kInputLoadIterations = kInputParallel * kPixelWordsPerTile;
-constexpr int kComputeIterations =
-    (kOutputBlock / kOutputParallel) * kPixelTile;
-constexpr int kOverlapIterations =
-    kInputLoadIterations > kComputeIterations ? kInputLoadIterations
-                                              : kComputeIterations;
 constexpr int kMaxInputChannelWords =
     MYACCEL_CONV1X1_INT8_MAX_INPUT_CHANNELS / kInt8ValuesPerWord;
 
@@ -125,6 +120,17 @@ extern "C" void conv1x1_i8_kernel(const uint32_t *x,
 
 OutputBlockLoop:
   for (int m_block = 0; m_block < m_size; m_block += kOutputBlock) {
+    const int remaining_outputs = m_size - m_block;
+    const int active_output_count = remaining_outputs < kOutputBlock
+                                        ? remaining_outputs
+                                        : kOutputBlock;
+    const int active_groups =
+        (active_output_count + kOutputParallel - 1) / kOutputParallel;
+    const int active_output_span = active_groups * kOutputParallel;
+    const int compute_iterations = active_groups * kPixelTile;
+    const int overlap_iterations = compute_iterations < kInputLoadIterations
+                                       ? kInputLoadIterations
+                                       : compute_iterations;
     uint32_t weight_cache[kOutputBlock][kMaxInputChannelWords];
     int32_t bias_cache[kOutputBlock];
 #pragma HLS ARRAY_RESHAPE variable = weight_cache cyclic \
@@ -133,14 +139,14 @@ OutputBlockLoop:
 #pragma HLS ARRAY_PARTITION variable = bias_cache complete
 
   LoadBiasLoop:
-    for (int local_m = 0; local_m < kOutputBlock; ++local_m) {
+    for (int local_m = 0; local_m < active_output_span; ++local_m) {
 #pragma HLS PIPELINE II = 1
       const int m = m_block + local_m;
       bias_cache[local_m] = m < m_size ? bias[m] : 0;
     }
 
   LoadWeightOutputLoop:
-    for (int local_m = 0; local_m < kOutputBlock; ++local_m) {
+    for (int local_m = 0; local_m < active_output_span; ++local_m) {
       const int m = m_block + local_m;
     LoadWeightWordLoop:
       for (int c_word = 0; c_word < weight_words_per_output; ++c_word) {
@@ -165,21 +171,6 @@ OutputBlockLoop:
 #pragma HLS ARRAY_RESHAPE variable = accum cyclic \
     factor = kOutputParallel dim = 1
 #pragma HLS BIND_STORAGE variable = accum type = ram_2p impl = bram
-
-      InitAccumOutputGroupLoop:
-        for (int output_base = 0; output_base < kOutputBlock;
-             output_base += kOutputParallel) {
-        InitAccumPixelLoop:
-          for (int pixel = 0; pixel < kPixelTile; ++pixel) {
-#pragma HLS PIPELINE II = 1
-          InitAccumLaneLoop:
-            for (int output_lane = 0; output_lane < kOutputParallel;
-                 ++output_lane) {
-#pragma HLS UNROLL
-              accum[output_base + output_lane][pixel] = 0;
-            }
-          }
-        }
 
         const int input_channel_tiles =
             (c_size + kInputParallel - 1) / kInputParallel;
@@ -212,7 +203,7 @@ OutputBlockLoop:
           const int next_buffer = current_buffer ^ 1;
           const bool has_next = channel_tile + 1 < input_channel_tiles;
           const int phase_iterations =
-              has_next ? kOverlapIterations : kComputeIterations;
+              has_next ? overlap_iterations : compute_iterations;
 
         OverlapInputLoadComputeLoop:
           for (int phase = 0; phase < phase_iterations; ++phase) {
@@ -236,7 +227,7 @@ OutputBlockLoop:
               }
             }
 
-            if (phase < kComputeIterations) {
+            if (phase < compute_iterations) {
               const int output_base =
                   (phase / kPixelTile) * kOutputParallel;
               const int pixel = phase % kPixelTile;
@@ -284,14 +275,16 @@ OutputBlockLoop:
                   products[input_lane] =
                       dspMultiply(input_values[input_lane], weight_value);
                 }
-                accum[local_m][pixel] += reduce8(products);
+                const int32_t previous =
+                    channel_tile == 0 ? 0 : accum[local_m][pixel];
+                accum[local_m][pixel] = previous + reduce8(products);
               }
             }
           }
         }
 
       StoreOutputLoop:
-        for (int local_m = 0; local_m < kOutputBlock; ++local_m) {
+        for (int local_m = 0; local_m < active_output_span; ++local_m) {
           const int m = m_block + local_m;
           uint32_t packed_output = 0;
         StoreOutputPixelLoop:

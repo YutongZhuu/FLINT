@@ -8,26 +8,29 @@ model=${AARCH64_MODEL:-models/yolov5n-int8.onnx}
 expected_calls=${MYACCEL_EXPECTED_FUSED_CONVS:-60}
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/myaccel-qdq-fusion.XXXXXX")
 trap 'rm -rf "$test_dir"' EXIT
-output="$test_dir/model"
 
-"$onnx_mlir" --maccel=MyAccel --disable-recompose --EmitMLIR -O0 \
-  -o "$output" "$model"
-ir="$output.onnx.mlir"
+check_fusion() {
+  local label=$1 output="$test_dir/$1"
+  shift
+  "$onnx_mlir" --maccel=MyAccel --disable-recompose --EmitMLIR "$@" \
+    -o "$output" "$model"
 
-fused_calls=$(grep -c 'funcName = "my_conv_qdq_i8"' "$ir" || true)
-int8_outputs=$(grep 'funcName = "my_conv_qdq_i8"' "$ir" |
-  grep -c 'memref<[^,]*xi8>' || true)
-old_calls=$(grep -c 'funcName = "my_conv_qdq_i8_f32"' "$ir" || true)
-fp32_calls=$(grep -c 'funcName = "my_conv_f32"' "$ir" || true)
-fused_calls=${fused_calls:-0}
-int8_outputs=${int8_outputs:-0}
-old_calls=${old_calls:-0}
-fp32_calls=${fp32_calls:-0}
+  # KrnlCall puts the destination first. Later operands include INT8 inputs
+  # even if the destination has incorrectly reverted to float.
+  awk -v expected="$expected_calls" -v label="$label" '
+    /funcName = "my_conv_qdq_i8"/ {
+      fused++
+      if ($0 ~ /: *\(memref<[^,>]*xi8[,>]/ && $0 ~ /numOfOutput = 1 :/) int8++
+    }
+    /funcName = "my_conv_(qdq_i8_f32|f32)"/ { fp32++ }
+    END {
+      ok = fused == expected && int8 == expected && !fp32
+      printf "%s %s fused_qdq_conv_calls=%d int8_outputs=%d fp32_fallbacks=%d\n",
+          ok ? "PASS" : "FAIL", label, fused, int8, fp32
+      exit !ok
+    }' "$output.onnx.mlir"
+}
 
-test "$fused_calls" -eq "$expected_calls"
-test "$int8_outputs" -eq "$expected_calls"
-test "$old_calls" -eq 0
-test "$fp32_calls" -eq 0
-
-printf 'PASS fused_qdq_conv_calls=%d int8_outputs=%d fp32_fallbacks=%d\n' \
-  "$fused_calls" "$int8_outputs" "$fp32_calls"
+check_fusion native -O0
+check_fusion board --mtriple="${AARCH64_TARGET:-aarch64-unknown-linux-gnu}" \
+  --mcpu=cortex-a53 --parallel --simd-data-layout "-O${ONNX_MLIR_OPT_LEVEL:-3}"

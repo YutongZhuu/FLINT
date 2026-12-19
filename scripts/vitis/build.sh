@@ -34,6 +34,10 @@ case "$profile" in
     link_flags+=(--profile.stall "all:all:$monitor"
       --profile.data "conv1x1_i8_kernel:conv1x1_i8_kernel_1:m_axi_gmem0:$monitor"
       --profile.data "conv3x3_i8_kernel:conv3x3_i8_kernel_1:m_axi_gmem0:$monitor")
+    # Count outputs without adding more events to the small trace FIFO.
+    link_flags+=(
+      --profile.data "conv1x1_i8_kernel:conv1x1_i8_kernel_1:m_axi_gmem3:counters"
+      --profile.data "conv3x3_i8_kernel:conv3x3_i8_kernel_1:m_axi_gmem3:counters")
     ;;
   *) echo "VITIS_PROFILE must be 0, 1, counters or trace" >&2; exit 2 ;;
 esac
@@ -70,13 +74,14 @@ if [[ $stem == 1 ]]; then
   compile_kernel conv6x6_stem_i8_kernel hw/hls/Conv6x6StemInt8Kernel.cpp
 fi
 
-run_vitis link --link --clock.defaultFreqHz "${KV260_KERNEL_CLOCK_HZ:-100000000}" \
+clock_hz=${KV260_KERNEL_CLOCK_HZ:-100000000}
+run_vitis link --link --clock.defaultFreqHz "$clock_hz" \
   "${link_flags[@]}" "${objects[@]}" --output build/flint.xclbin
 checkpoint=$(find build/link/tmp -type f -name '*_routed.dcp' -print -quit)
 [[ -s "$checkpoint" ]] || { echo "Missing routed Vivado checkpoint" >&2; exit 1; }
 vivado -mode batch -notrace -nojournal -nolog -source scripts/vitis/post_route_reports.tcl \
-  -tclargs "$checkpoint" result/reports
-for report in timing_summary utilization utilization_hierarchical power; do
+  -tclargs "$checkpoint" result/reports "$clock_hz"
+for report in timing_summary clocks utilization utilization_hierarchical power; do
   [[ -s result/reports/$report.rpt ]] || { echo "Missing $report.rpt" >&2; exit 1; }
 done
 

@@ -20,6 +20,7 @@ and follow [Build and run](#build-and-run).
 | Check the board after reboot | `make health` |
 | Run the sample or another image | `make run` or `make run IMAGE=photo.jpg` |
 | Run on the KV260 CPU | `make run CPU=1 IMAGE=photo.jpg` |
+| Measure warm inference | `make benchmark` or `make benchmark CPU=1` |
 | Collect an XRT profile | `make profile` (see [hardware options](#hardware-options)) |
 
 **`make hls-deploy` interrupts anyone using the FPGA.** Each successful run
@@ -36,7 +37,7 @@ Edit `.env` using the [example](../.env.example). Set `VITIS_HOST` and
 `KV260_HOST` to SSH aliases or `user@host`. Keep keys and ports in
 `~/.ssh/config`. Values in `.env` take precedence over exported variables.
 
-- **Mac** — Install Clang, LLD and Python 3 with venv and pip.
+- **Mac** — Install Clang, LLD, patch and Python 3 with venv and pip.
   [Build MyAccel](build.md#build-myaccel) with AArch64 support and run
   `make sysroot-jammy`. Copy the board's XRT headers and arm64 libraries to
   `toolchains/kv260-xrt-2.13.0/` or set `AARCH64_XRT_ROOT`. Include
@@ -80,12 +81,41 @@ and `mlir-deploy` installs the runtime in `~/flint/runtime`.
    versions, runtime libraries and firmware checksums **without loading an
    XCLBIN**. It compares kernel addresses against the live device tree and
    checks the loaded UUID when available.
-2. `probe` runs the INT8 kernels and compares outputs with a CPU reference.
+2. `probe` runs the INT8 kernels against a CPU reference, including
+   multiple output blocks, a full interior stripe and partial tiles.
+   Trace images run only the short 3×3 case.
 3. `run` prints YOLOv5n detections for `samples/bus.jpg`.
 
 A mismatched bitstream, overlay and XCLBIN can hang the board during
 `load_xclbin()`. Stop on a mismatch and restore the complete firmware bundle
 from one Vitis link. The health check alone cannot identify the active bitstream.
+
+## Benchmark inference
+
+Deploy the updated runtime with `make mlir-build mlir-deploy`. The optimized
+kernels also require a new hardware build and deployment. Use the same
+image and thread count when comparing runs.
+
+```sh
+make benchmark WARMUP=2 RUNS=20
+make benchmark CPU=1 WARMUP=2 RUNS=20
+make profile WARMUP=1 RUNS=3
+```
+
+Each command runs one cold inference, then additional warmups (default 1)
+and measured iterations (default 10) in one process. The final predictions
+go to `output.bin`. In `run.log`, `YOLO_BENCHMARK` reports cold latency
+separately from the measured median, nearest-rank p95 and mean in ms.
+Timings cover the graph call, excluding file I/O, output checks and NMS.
+Use `benchmark` for comparisons. `profile` enables extra XRT tracing and
+per-layer logging that can affect timings.
+
+Every iteration prints `YOLO_CONV` totals by kernel size. The driver counts
+device calls after successful output readback. Both benchmark and profile
+check the bundled INT8 model's 42 pointwise and 17 3×3 calls on the FPGA.
+The single 6×6 stem runs on the CPU unless enabled in firmware. CPU mode
+requires all 60 calls on the host. Unexpected routing or nonfinite outputs
+fail the benchmark. `make run` retains single-image inference and CPU fallback.
 
 ## Hardware options
 
@@ -95,6 +125,12 @@ Append options to that command before deploying the new image.
 - `MIXED=1` adds FP32 kernels. The default MLIR model stays INT8.
 - `VITIS_INCLUDE_6X6_STEM=1` adds the INT8 stem.
 - `KV260_KERNEL_CLOCK_HZ` sets the clock frequency in Hz.
-- `VITIS_PROFILE=counters` adds hardware counters to the host timeline from `make profile`.
+- `VITIS_PROFILE=counters` adds stall counters and input/output traffic
+  counters for the 1×1 and 3×3 engines to the profile.
 - `VITIS_PROFILE=trace` supports a short 3×3 trace via `make probe`.
   `make profile` rejects this image.
+
+The build checks routed setup and hold slack before packaging. Review
+`build/reports/clocks.rpt` and the Vitis log for clock selection. Check the
+achieved initiation intervals and memory use in the synthesis reports,
+especially the 32-output 1×1 and 64-output 3×3 blocks.
