@@ -2,7 +2,7 @@
 
 Run commands from the checkout root after initializing submodules.
 `make run-local` uses FP32 on the Mac. `make mlir-build` cross-compiles
-INT8 for the [KV260](kv260.md). Both use the models in this checkout.
+INT8 for the [KV260](workflow.md). Both use the models in this checkout.
 
 | Input | Use |
 | --- | --- |
@@ -64,7 +64,7 @@ After a local run, use the prepared sample input for an INT8 CPU reference.
 ```
 
 The inspector saves the optimized graph and CPU profile in `build/ort-inspect/`.
-To check a [board run](kv260.md#build-and-run), use the directory printed by
+To check a [board run](workflow.md#build-and-run), use the directory printed by
 `make run` so both tensors come from the same image.
 
 ```sh
