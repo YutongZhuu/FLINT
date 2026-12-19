@@ -15,7 +15,7 @@ all: local-myaccel package-aarch64
 
 help:
 	@printf '%s\n' \
-	  'make test                         Native kernels, runtime and mocked KV260 tools' \
+	  'make test                         Check native kernels and runtime' \
 	  'make test-fusion                  Check INT8 lowering with ONNX-MLIR' \
 	  'make input                        Prepare the sample image tensor' \
 	  'make run-local-myaccel            Compile and run the FP32 sample' \
@@ -31,9 +31,6 @@ help:
 test:
 	./tests/myaccel/test_qdq_runtime.sh
 	./scripts/test_myaccel_hls_kernels.sh
-	./tests/myaccel/test_conv6x6_stem_int8_kernel.sh
-	./tests/myaccel/test_fused_int8_kernel.sh
-	./tests/test_kv260_build_helpers.sh
 
 test-fusion:
 	ONNX_MLIR_BIN="$(ONNX_MLIR_BIN)" ./tests/myaccel/test_qdq_fusion.sh

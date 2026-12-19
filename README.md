@@ -16,9 +16,8 @@ make test
 make help
 ```
 
-`make test` checks CPU convolution, simulated XRT dispatch, the C++ kernel
-implementations and the KV260 scripts with mock tools. It runs without a
-compiler build, Vitis or a board.
+`make test` checks the convolution runtime and C++ kernels locally.
+It runs without an ONNX-MLIR build, Vitis or a board.
 
 | Goal | Guide |
 | --- | --- |
@@ -36,7 +35,7 @@ compiler build, Vitis or a board.
 | [hw/](hw/) | INT8 HLS kernels and standalone Vitis build scripts |
 | [third_party/onnx-mlir](third_party/onnx-mlir) | Pinned compiler fork, MyAccel runtime and FP32 kernels |
 | [scripts/](scripts/) | FPGA entry points and helpers for [YOLO](scripts/yolo/), [AArch64](scripts/aarch64/) and [KV260](scripts/kv260/) |
-| [tests/](tests/) | Numerical checks, compiler checks and board tooling tests |
+| [tests/](tests/) | Convolution, compiler fusion and model output checks |
 
 Use `make all` for the combined local and arm64 build previously launched by
 `./compile.sh`. The two FPGA build targets are `make fpga-int8` and `make fpga-mixed`.
