@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 usage() {
   cat <<'EOF'
-usage: scripts/build_package_deploy_kv260_runtime.sh [options]
+usage: scripts/kv260/deploy_runtime.sh [options]
 
 Build, package, upload, and install the KV260 runtime update.
 
@@ -41,7 +41,7 @@ kv260_password=${KV260_PASSWORD:-}
 sysroot=${AARCH64_SYSROOT:-$PWD/build/aarch64-linux-jammy-sysroot}
 xrt_root=${AARCH64_XRT_ROOT:-$PWD/toolchains/kv260-xrt-2.13.0}
 xrt_include_dir=$xrt_root/include/xrt
-onnx_mlir=${ONNX_MLIR_BIN:-third_party/onnx-mlir/build-host-exact-fixed/Release/bin/onnx-mlir}
+onnx_mlir=${ONNX_MLIR_BIN:-third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir}
 target=${AARCH64_TARGET:-aarch64-unknown-linux-gnu}
 clangxx=${CLANGXX:-clang++}
 lld=${LLD:-}
@@ -52,7 +52,7 @@ archive=${KV260_ARCHIVE:-build/$bundle_name.tar.gz}
 host_name=${KV260_HOST_NAME:-host_xrt_conv_test}
 host_test=${HOST_OUT:-}
 host_test_src=${KV260_HOST_SRC:-third_party/onnx-mlir/src/Accelerators/MyAccel/Test/HostXrtConvTest.cpp}
-local_xclbin=${KV260_XCLBIN:-build/kv260-hls/conv2d_kernel.hw.xclbin}
+local_xclbin=${KV260_XCLBIN:-}
 firmware_dir=${KV260_FIRMWARE_DIR:-}
 firmware_app=${KV260_FIRMWARE_APP:-}
 remote_firmware_root=${KV260_FIRMWARE_ROOT:-/lib/firmware/xilinx}
@@ -218,6 +218,10 @@ if [ -n "$firmware_dir" ]; then
   require_nonempty_file "$firmware_dir/$firmware_app.dtbo"
   require_nonempty_file "$firmware_dir/$firmware_app.xclbin"
   require_nonempty_file "$firmware_dir/shell.json"
+  if [ -n "$local_xclbin" ] && ! cmp -s "$local_xclbin" "$firmware_dir/$firmware_app.xclbin"; then
+    echo "error: supplied xclbin does not match the selected firmware bundle" >&2
+    exit 2
+  fi
   if ! grep -Eq '"shell_type"[[:space:]]*:[[:space:]]*"XRT_FLAT"' \
     "$firmware_dir/shell.json"; then
     echo "error: $firmware_dir/shell.json must declare shell_type XRT_FLAT" >&2
@@ -288,19 +292,31 @@ if [ "$host_test" != "$bundle_dir/$host_name" ]; then
 fi
 
 echo "==> Packaging runtime update"
+bundle=$(basename "$bundle_dir")
+files=("$bundle/$host_name" "$bundle/yolo-myaccel-driver-aarch64"
+       "$bundle/yolov5n-myaccel-aarch64.so")
 cp build/yolo-myaccel-driver-aarch64 "$bundle_dir/"
 cp build/yolov5n-myaccel-aarch64.so "$bundle_dir/"
 if [ -f build/bus-input-aarch64.bin ]; then
   cp build/bus-input-aarch64.bin "$bundle_dir/"
+  files+=("$bundle/bus-input-aarch64.bin")
+fi
+# A leftover mixed image must never override the selected firmware bundle.
+if [ -n "$firmware_dir" ]; then
+  local_xclbin="$firmware_dir/$firmware_app.xclbin"
+else
+  local_xclbin=${local_xclbin:-build/kv260-hls/conv2d_kernel.hw.xclbin}
 fi
 if [ -f "$local_xclbin" ]; then
   cp "$local_xclbin" "$bundle_dir/conv2d_kernel.hw.xclbin"
-elif [ -n "$firmware_dir" ]; then
-  cp "$firmware_dir/$firmware_app.xclbin" "$bundle_dir/conv2d_kernel.hw.xclbin"
+  files+=("$bundle/conv2d_kernel.hw.xclbin")
 else
   echo "note: no local xclbin at $local_xclbin; board's existing runtime xclbin will be kept"
 fi
-cp "$xrt_root"/lib/libxrt_coreutil.so* "$bundle_dir/runtime-libs/"
+for library in "$xrt_root"/lib/libxrt_coreutil.so*; do
+  cp "$library" "$bundle_dir/runtime-libs/"
+  files+=("$bundle/runtime-libs/$(basename "$library")")
+done
 
 if [ -n "$firmware_dir" ]; then
   packaged_firmware_dir="$bundle_dir/firmware/$firmware_app"
@@ -317,9 +333,13 @@ if [ -n "$firmware_dir" ]; then
       "$firmware_app.xclbin" \
       shell.json > SHA256SUMS
   )
+  for file in "$firmware_app.bit.bin" "$firmware_app.dtbo" "$firmware_app.xclbin" shell.json SHA256SUMS; do
+    files+=("$bundle/firmware/$firmware_app/$file")
+  done
 fi
 
-COPYFILE_DISABLE=1 tar -czf "$archive" -C "$(dirname "$bundle_dir")" "$(basename "$bundle_dir")"
+# Exclude images and runtime files left in the staging directory by older builds.
+COPYFILE_DISABLE=1 tar -czf "$archive" -C "$(dirname "$bundle_dir")" "${files[@]}"
 echo "packaged: $archive"
 
 if [ "$deploy" = "0" ]; then
@@ -509,4 +529,4 @@ if [ -n "$firmware_dir" ] && [ "$activate_firmware" = "0" ]; then
 fi
 echo "  cd $remote_runtime_dir"
 echo "  xbutil examine"
-echo "  ./$host_name ./conv2d_kernel.hw.xclbin --probe-only"
+echo "  ./$host_name ./conv2d_kernel.hw.xclbin --int8-only"

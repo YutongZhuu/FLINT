@@ -31,6 +31,10 @@ while [ $# -gt 0 ]; do
     mode=$1
     shift
     ;;
+  *.cpp|*.xo)
+    test -s "$1" || { echo "missing v++ input: $1" >&2; exit 1; }
+    shift
+    ;;
   --kernel|--target|--output|--temp_dir|--report_dir|--log_dir|--platform|--include|--report_level|--advanced.param)
     option=$1
     value=$2
@@ -317,13 +321,22 @@ test -s "$test_root/wrapper-report/conv1x1_i8_kernel_csynth.rpt"
 test -s "$test_root/wrapper-report/conv3x3_i8_kernel_csynth.rpt"
 test ! -e "$test_root/wrapper-report/conv6x6_stem_i8_kernel_csynth.rpt"
 
+PATH="$mock_bin:$PATH" PLATFORM="$test_root/platform.xpfm" TARGET=hw \
+VITIS_OUT_DIR="$test_root/mixed" \
+  ./scripts/build_kv260_conv2d_xclbin.sh >/dev/null
+for kernel in conv1x1_kernel conv3x3_kernel conv1x1_i8_kernel conv3x3_i8_kernel; do
+  test -s "$test_root/mixed/$kernel.hw.xo"
+done
+test -s "$test_root/mixed/conv2d_kernel.hw.xclbin"
+test -s "$test_root/mixed/conv2d_kernel.hw.xsa"
+
 printf 'mock XCLBIN\n' >"$test_root/input.xclbin"
 printf 'mock XSA\n' >"$test_root/input.xsa"
 mkdir -p "$test_root/device-tree-xlnx"
 PATH="$mock_bin:$PATH" \
 KV260_APP_NAME=profile-app \
 DEVICE_TREE_REPO="$test_root/device-tree-xlnx" \
-  ./scripts/generate_kv260_dtbo.sh \
+  ./scripts/kv260/generate_dtbo.sh \
     "$test_root/input.xsa" \
     "$test_root/generated/profile-app.dtbo" >/dev/null
 test -s "$test_root/generated/profile-app.dtbo"
@@ -334,7 +347,7 @@ grep -Fq 'firmware-name = "profile-app.bit.bin"' \
 cp "$test_root/generated/profile-app.dtbo" "$test_root/matching.dtbo"
 PATH="$mock_bin:$PATH" \
 KV260_APP_NAME=profile-app \
-  ./scripts/package_kv260_firmware.sh \
+  ./scripts/kv260/package_firmware.sh \
     "$test_root/input.xclbin" \
     "$test_root/matching.dtbo" \
     "$test_root/firmware/profile-app" >/dev/null
@@ -342,6 +355,12 @@ test -s "$test_root/firmware/profile-app/profile-app.bit.bin"
 test -s "$test_root/firmware/profile-app/profile-app.dtbo"
 test -s "$test_root/firmware/profile-app/profile-app.xclbin"
 test -s "$test_root/firmware/profile-app/shell.json"
+
+# The documented flow generates the overlay inside the bundle before packaging.
+KV260_APP_NAME=profile-app PATH="$mock_bin:$PATH" \
+  ./scripts/kv260/package_firmware.sh "$test_root/input.xclbin" \
+    "$test_root/firmware/profile-app/profile-app.dtbo" \
+    "$test_root/firmware/profile-app" >/dev/null
 
 awk '
   !changed && /conv1x1_i8_kernel_1: conv1x1_i8_kernel@a0010000/ {
@@ -355,7 +374,7 @@ awk '
 ' "$test_root/matching.dtbo" >"$test_root/wrong-address.dtbo"
 if PATH="$mock_bin:$PATH" \
   KV260_APP_NAME=profile-app \
-  ./scripts/package_kv260_firmware.sh \
+  ./scripts/kv260/package_firmware.sh \
     "$test_root/input.xclbin" \
     "$test_root/wrong-address.dtbo" \
     "$test_root/firmware/wrong-address" \
@@ -370,7 +389,7 @@ grep -Fq 'DTBO compute-unit node has no matching control-address reg' \
 printf 'firmware-name = "wrong-app.bit.bin";\n' >"$test_root/mismatched.dtbo"
 if PATH="$mock_bin:$PATH" \
   KV260_APP_NAME=profile-app \
-  ./scripts/package_kv260_firmware.sh \
+  ./scripts/kv260/package_firmware.sh \
     "$test_root/input.xclbin" \
     "$test_root/mismatched.dtbo" \
     "$test_root/firmware/should-not-exist" \
@@ -383,8 +402,8 @@ grep -Fq 'actual:   wrong-app.bit.bin' "$test_root/mismatch.stderr"
 
 profile_package=$test_root/profile-package
 mkdir -p "$profile_package/runtime-libs"
-cp scripts/run_kv260_yolo_int8_profile.sh "$profile_package/run-profile.sh"
-cp scripts/xrt-profile.ini "$profile_package/"
+cp scripts/kv260/profile_int8.sh "$profile_package/run-profile.sh"
+cp scripts/kv260/xrt-profile.ini "$profile_package/"
 printf 'mock xclbin\n' >"$profile_package/profile.xclbin"
 printf 'mock input\n' >"$profile_package/input.bin"
 cat >"$profile_package/yolo-int8-myaccel-driver-aarch64" <<'EOF'
@@ -434,6 +453,10 @@ test -s "$test_root/xrt-output/xrt.run_summary"
 test -s "$test_root/xrt-output/summary.csv"
 test -s "$test_root/xrt-output/native_trace.csv"
 test -s "$test_root/xrt-output/device_trace_0.csv"
+
+# Also exercise the driver name installed by deploy_runtime.sh.
+mv "$profile_package/yolo-int8-myaccel-driver-aarch64" \
+   "$profile_package/yolo-myaccel-driver-aarch64"
 
 # Output and log paths are allowed inside the freshly and atomically created
 # profile directory. Their parent directories must be created only after the

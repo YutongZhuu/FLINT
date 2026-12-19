@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
-ONNX_MLIR=${ONNX_MLIR:-third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir}
+ONNX_MLIR=${ONNX_MLIR:-${ONNX_MLIR_BIN:-third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir}}
 MODEL=${MODEL:-build/yolov5n-fp32.onnx}
 INPUT=${INPUT:-build/bus-input.bin}
 OUT_PREFIX=${OUT_PREFIX:-build/yolov5n-profiled}
@@ -19,7 +19,7 @@ if [ ! -f "$MODEL" ]; then
 fi
 if [ ! -f "$INPUT" ]; then
   echo "missing input tensor: $INPUT" >&2
-  echo "create one with: python3 scripts/preprocess_yolo.py samples/bus.jpg build/bus-input.bin" >&2
+  echo "create one with: python3 scripts/yolo/preprocess_yolo.py samples/bus.jpg build/bus-input.bin" >&2
   exit 1
 fi
 
@@ -48,4 +48,4 @@ for i in $(seq 1 "$RUNS"); do
     > "build/profile/run-${i}.txt" 2> "build/profile/time-${i}.txt"
 done
 
-python3 scripts/summarize_onnxmlir_profile.py build/profile/run-*.txt
+python3 scripts/yolo/summarize_onnxmlir_profile.py build/profile/run-*.txt

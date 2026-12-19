@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 target=${AARCH64_TARGET:-aarch64-unknown-linux-gnu}
 sysroot=${AARCH64_SYSROOT:-}

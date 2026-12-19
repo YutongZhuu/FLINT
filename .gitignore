@@ -1,13 +1,37 @@
-build/
+# Generated builds and local toolchains
+/build/
+/hw/build/
+/hw/report/
+/toolchains/
+kv260-xrt-2.13.0/
 .venv/
+__pycache__/
+*.py[cod]
 .DS_Store
 
+# Native and Vitis outputs
 *.a
 *.dylib
 *.o
 *.so
+*.so.*
 *.tar.gz
+*.xo
+*.xclbin
+*.xsa
+*.bit
+*.bit.bin
+*.dtbo
+*.jou
+.Xil/
+_x/
+v++*.log
+vivado*.log
 
-third_party/onnx-mlir/build*/
-build/llvm-project-onnxmlir/
-kv260-xrt-2.13.0
+# XRT runs copied alongside the board helper
+/scripts/kv260/xrt-profile/
+/scripts/kv260/*.bin
+/scripts/kv260/*.log
+/scripts/kv260/runtime-libs/
+/scripts/kv260/yolo-myaccel-driver-aarch64
+/scripts/kv260/yolo-int8-myaccel-driver-aarch64

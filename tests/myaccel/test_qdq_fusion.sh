@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 onnx_mlir=${ONNX_MLIR_BIN:-third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir}
-model=${AARCH64_MODEL:-build/yolov5n-int8.onnx}
+model=${AARCH64_MODEL:-models/yolov5n-int8.onnx}
 expected_calls=${MYACCEL_EXPECTED_FUSED_CONVS:-60}
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/myaccel-qdq-fusion.XXXXXX")
 trap 'rm -rf "$test_dir"' EXIT
