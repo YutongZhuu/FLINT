@@ -13,7 +13,10 @@ grep -Fq 'const myaccel_conv3x3_i8_input_axi_t *x' "$header"
 grep -Fq 'constexpr int kOutputTileWidth = 8;' "$kernel"
 grep -Fq 'ow_base += kOutputStripeWidth' "$kernel"
 grep -Fq 'constexpr int kInputStripeBeats =' "$kernel"
-grep -Fq 'LoadInputStripeBeatLoop:' "$kernel"
+grep -Fq 'PrepareInputStripeRowsLoop:' "$kernel"
+grep -Fq 'LoadInputStripeGroupBeatLoop:' "$kernel"
+grep -Fq 'if (stripe_end_slot != 0)' "$kernel"
+grep -Fq 'slot < stripe_end_slot' "$kernel"
 grep -Fq 'BIND_STORAGE variable = input_stripe type = ram_2p impl = bram' \
   "$kernel"
 

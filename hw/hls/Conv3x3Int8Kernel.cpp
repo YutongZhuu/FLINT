@@ -37,6 +37,7 @@ constexpr int kInputStripeWords =
     kPackedBytes;
 constexpr int kInputStripeBeats =
     kInputStripeWords / kPackedWordsPerAxiBeat;
+constexpr int kInputStripeRows = kInputParallel * kInputTileHeight;
 constexpr int kReshapedWeightDepth =
     (kOutputBlock / kOutputParallel) *
     (MYACCEL_CONV3X3_INT8_MAX_INPUT_CHANNELS / kInputParallel);
@@ -56,6 +57,8 @@ static_assert(kInputStripeWords % kPackedWordsPerAxiBeat == 0,
     "the aligned input stripe must contain complete AXI beats");
 static_assert(kInputStripeBeats == 5,
     "the maximum aligned stride-two stripe must occupy five AXI beats");
+static_assert(kInputStripeRows * kInputStripeBeats <= 255,
+    "the exclusive load-slot endpoint must fit in uint8_t");
 // The checked-in csynth report maps each 256-bit weight plane to four URAMs
 // (4096 rows) and accum to eight BRAM18s (512 rows). Keep the increased
 // logical depths inside those already-paid physical depths. A fresh csynth is
@@ -329,59 +332,78 @@ OutputBlockLoop:
                 (uint32_t)n_size * c_size * h_size * input_w_size /
                 kAxiInputBytes;
 
-          LoadInputStripeChannelLoop:
-            for (int input_lane = 0; input_lane < kInputParallel;
-                 ++input_lane) {
+          // Compute each row's original aligned address and valid beat count.
+          // A zero count represents padding and does not issue an AXI read.
+          uint32_t row_first_beat[kInputStripeRows];
+          uint8_t row_beat_count[kInputStripeRows];
+          uint8_t stripe_end_slot = 0;
+#pragma HLS ARRAY_PARTITION variable = row_first_beat complete
+#pragma HLS ARRAY_PARTITION variable = row_beat_count complete
+          PrepareInputStripeRowsLoop:
+            for (int stripe_row = 0; stripe_row < kInputStripeRows;
+                 ++stripe_row) {
+              const int input_lane = stripe_row / kInputTileHeight;
+              const int local_ih = stripe_row % kInputTileHeight;
               const int c = c_base + input_lane;
-            LoadInputStripeRowLoop:
-              for (int local_ih = 0; local_ih < kInputTileHeight;
-                   ++local_ih) {
-                const int ih = input_row_base + local_ih;
-                const bool valid_row = c < c_size &&
-                                       local_ih < stripe_patch_height &&
-                                       ih >= 0 && ih < h_size;
-                const int stripe_last_iw =
-                    input_column_base + stripe_patch_width - 1;
-                const int valid_first_iw =
-                    input_column_base < 0 ? 0 : input_column_base;
-                const int valid_last_iw = stripe_last_iw >= input_w_size
-                                              ? input_w_size - 1
-                                              : stripe_last_iw;
-                const bool has_valid_columns =
-                    valid_first_iw <= valid_last_iw &&
-                    valid_first_iw < input_w_size && valid_last_iw >= 0;
+              const int ih = input_row_base + local_ih;
+              const bool valid_row = c < c_size &&
+                                     local_ih < stripe_patch_height &&
+                                     ih >= 0 && ih < h_size;
+              const int stripe_last_iw =
+                  input_column_base + stripe_patch_width - 1;
+              const int valid_first_iw =
+                  input_column_base < 0 ? 0 : input_column_base;
+              const int valid_last_iw = stripe_last_iw >= input_w_size
+                                            ? input_w_size - 1
+                                            : stripe_last_iw;
+              const bool has_valid_columns =
+                  valid_first_iw <= valid_last_iw &&
+                  valid_first_iw < input_w_size && valid_last_iw >= 0;
 
-                if (valid_row && has_valid_columns) {
-                  const uint32_t row_byte_index =
-                      ((uint32_t)n * c_size + c) * h_size * input_w_size +
-                      (uint32_t)ih * input_w_size;
-                  const uint32_t first_global_byte =
-                      row_byte_index + valid_first_iw;
-                  const uint32_t aligned_global_byte =
-                      first_global_byte & ~(uint32_t)(kAxiInputBytes - 1);
-                  const uint32_t last_global_byte =
-                      row_byte_index + valid_last_iw;
-                  const int stripe_beats_to_read =
-                      (int)((last_global_byte - aligned_global_byte) /
-                                kAxiInputBytes +
-                            1);
-                  const uint32_t aligned_global_beat =
-                      aligned_global_byte / kAxiInputBytes;
-                  const int stripe_row =
-                      input_lane * kInputTileHeight + local_ih;
-
-                LoadInputStripeBeatLoop:
-                  for (int stripe_beat = 0;
-                       stripe_beat < stripe_beats_to_read; ++stripe_beat) {
-#pragma HLS PIPELINE II = 1
-                    const uint32_t global_beat =
-                        aligned_global_beat + stripe_beat;
-                    input_stripe[stripe_row][stripe_beat] =
-                        loadInputBeat(x, global_beat, total_input_beats);
-                  }
-                }
+              row_first_beat[stripe_row] = 0;
+              row_beat_count[stripe_row] = 0;
+              if (valid_row && has_valid_columns) {
+                const uint32_t row_byte_index =
+                    ((uint32_t)n * c_size + c) * h_size * input_w_size +
+                    (uint32_t)ih * input_w_size;
+                const uint32_t first_global_byte =
+                    row_byte_index + valid_first_iw;
+                const uint32_t aligned_global_byte =
+                    first_global_byte & ~(uint32_t)(kAxiInputBytes - 1);
+                const uint32_t last_global_byte =
+                    row_byte_index + valid_last_iw;
+                const int stripe_beats_to_read =
+                    (int)((last_global_byte - aligned_global_byte) /
+                              kAxiInputBytes +
+                          1);
+                const uint32_t aligned_global_beat =
+                    aligned_global_byte / kAxiInputBytes;
+                row_first_beat[stripe_row] = aligned_global_beat;
+                row_beat_count[stripe_row] = (uint8_t)stripe_beats_to_read;
+                stripe_end_slot = (uint8_t)(stripe_row * kInputStripeBeats +
+                                            stripe_beats_to_read);
               }
             }
+
+          // One pipeline invocation covers every row of the input group.
+          // Keep interior slots and their original buffer mapping, but stop
+          // after the last valid beat. An all-padding group has no load slots.
+          if (stripe_end_slot != 0) {
+          LoadInputStripeGroupBeatLoop:
+            for (int slot = 0;
+                 slot < kInputStripeRows * kInputStripeBeats &&
+                 slot < stripe_end_slot; ++slot) {
+#pragma HLS PIPELINE II = 1
+#pragma HLS LOOP_TRIPCOUNT min = 0 max = 100
+              const int stripe_row = slot / kInputStripeBeats;
+              const int stripe_beat = slot % kInputStripeBeats;
+              if (stripe_beat < row_beat_count[stripe_row]) {
+                input_stripe[stripe_row][stripe_beat] = loadInputBeat(
+                    x, row_first_beat[stripe_row] + stripe_beat,
+                    total_input_beats);
+              }
+            }
+          }
 
           OutputTileWithinStripeLoop:
             for (int stripe_ow_offset = 0;
