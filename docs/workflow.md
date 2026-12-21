@@ -23,7 +23,8 @@ Values in `.env` take precedence over exported variables.
   to absolute paths on the server for Vitis 2022.1's `settings64.sh`, the
   [KV260 ispMipiRx_vcu_DP platform](https://github.com/Xilinx/kria-vitis-platforms/tree/xlnx_rel_v2022.1)
   `.xpfm` and matching device-tree-xlnx checkout. The server also needs
-  Vivado, XSCT, dtc, xclbinutil, bootgen, `flock` and GNU coreutils.
+  Vivado, XSCT, dtc, xclbinutil, bootgen, Python 3.6+ (standard library),
+  `flock` and GNU coreutils.
 - **KV260** — Install the matching XRT runtime, `xmutil` and `xbutil`.
   Firmware deployment needs sudo. Health checks use Python 3, GNU
   `timeout` and read access to `xmutil listapps`. Profiling needs GNU time.
@@ -73,6 +74,13 @@ model and cross-compiles the runner locally into `build/kv260/`.
 to resume. Fetch the results before starting another job, which replaces
 `~/flint/hls/job`. The firmware archive and reports land in
 `build/firmware.tar.gz` and `build/reports/`.
+
+Every build collects synthesis and routing reports, including the default
+build with XRT counters disabled. `make hls-fetch` prints the summary and
+saves it as `build/reports/summary.txt`. If the job fails, run
+`make hls-fetch` separately before starting another build. It saves the
+available reports and build log under `build/failed-reports/`, exits with
+an error and keeps deployment blocked until a successful fetch.
 
 Review routed timing, utilization, inferred AXI bursts and the MAC loop
 interval using the [hardware notes](npu-hardware.md). **Deployment

@@ -94,7 +94,7 @@ trap 'rm -rf "$tmp"' EXIT
 case "$action" in
   hls-build)
     sources=(hw/hls/Npu.{cpp,h} hw/hls/NpuVectors.h hw/hls/Int8Requantize.h hw/hls/MacCore.h
-             scripts/vitis/*.sh scripts/vitis/*.tcl)
+             scripts/vitis/*.sh scripts/vitis/*.tcl scripts/vitis/reports.py)
     # Send only the server settings, never the Mac's .env.
     for name in SRAM_KIB CUS VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
                 VITIS_PROFILE; do
@@ -125,7 +125,7 @@ case "$action" in
       test -f flint/hls/job/pid || { echo "FLINT_ERROR stage=hls-logs Run make hls-build first." >&2; exit 1; }
       cd flint/hls/job
       tail -n 80 -f --pid="$(cat pid)" build.log
-      test -f complete || { echo "FLINT_ERROR stage=hls-logs HLS build failed." >&2; exit 1; }'
+      test -f complete || { echo "FLINT_ERROR stage=hls-logs Build failed. Run make hls-fetch for partial reports." >&2; exit 1; }'
     ;;
   hls-fetch)
     ssh -- "$VITIS_HOST" 'set -e
@@ -134,9 +134,21 @@ case "$action" in
       exec 9>lock
       flock -n 9 || { echo "FLINT_ERROR stage=hls-fetch HLS is still running. See make hls-logs." >&2; exit 1; }
       cd job
-      test -f complete || { echo "FLINT_ERROR stage=hls-fetch HLS build failed. See make hls-logs." >&2; exit 1; }
-      tar -czf - -C result .' > "$tmp/result.tar.gz"
+      if test -f complete; then
+        tar -czf - -C result reports firmware
+      else
+        tar -czf - build.log -C result reports
+      fi' > "$tmp/result.tar.gz"
     tar -xzf "$tmp/result.tar.gz" -C "$tmp"
+    if [[ -s $tmp/reports/summary.txt ]]; then cat "$tmp/reports/summary.txt"; fi
+    if [[ ! -d $tmp/firmware ]]; then
+      # Never promote a partial bitstream or replace the last matching report set.
+      touch build/.hls-pending
+      mv "$tmp/build.log" "$tmp/reports/"
+      if [[ -d build/failed-reports ]]; then mv build/failed-reports "$tmp/previous-failure"; fi
+      mv "$tmp/reports" build/failed-reports
+      fail 1 "Build failed. See build/failed-reports/ for diagnostics."
+    fi
     cp "$tmp/firmware/SHA256SUMS" "$tmp/reports/SHA256SUMS"
     cp scripts/kv260/install.sh "$tmp/firmware/"
     tar -czf "$tmp/firmware.tar.gz" -C "$tmp/firmware" .
@@ -144,6 +156,7 @@ case "$action" in
     mv "$tmp/reports" build/reports
     mv "$tmp/firmware.tar.gz" build/firmware.tar.gz
     rm -f build/.hls-pending
+    echo "FLINT_OUTPUT stage=hls-fetch path=build/reports"
     echo "FLINT_OUTPUT stage=hls-fetch path=build/firmware.tar.gz"
     echo "FLINT_INFO stage=hls-fetch Use make hls-deploy to activate the firmware."
     ;;

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The Mac sends a fresh working directory for each build.
 set -e
+mkdir -p build result/reports
 # shellcheck disable=SC1091
 source ./vitis.env
 # shellcheck disable=SC1090
@@ -9,7 +10,7 @@ set -uo pipefail
 
 [[ -f "$PLATFORM" ]] || { echo "FLINT_ERROR stage=hls-build Missing platform $PLATFORM" >&2; exit 2; }
 [[ -d "$DEVICE_TREE_REPO" ]] || { echo "FLINT_ERROR stage=hls-build Missing $DEVICE_TREE_REPO" >&2; exit 2; }
-for tool in v++ vivado xsct dtc xclbinutil bootgen; do
+for tool in v++ vivado xsct dtc xclbinutil bootgen python3; do
   command -v "$tool" >/dev/null || { echo "FLINT_ERROR stage=hls-build Missing $tool on Vitis server" >&2; exit 2; }
 done
 
@@ -43,7 +44,6 @@ case "$profile" in
   *) echo "FLINT_ERROR stage=hls-build VITIS_PROFILE must be 0, 1, counters or trace" >&2; exit 2 ;;
 esac
 
-mkdir -p build result/reports
 run_vitis() {
   local step=$1
   shift
@@ -53,21 +53,25 @@ run_vitis() {
     --log_dir "build/$step/logs" "$@"
 }
 
+# Capture each stage before the next can fail. Runtime counters are independent.
+printf 'FLINT_BUILD kernel=%s cus=%s sram_kib=%s profile=%s requested_hz=%s\n' \
+  "$kernel" "$cus" "$kib" "$profile" "${KV260_KERNEL_CLOCK_HZ:-100000000}" |
+  tee result/reports/summary.txt
+rc=0
 run_vitis "$kernel" --compile --kernel "$kernel" --include hw/hls \
-  "${compile_flags[@]}" hw/hls/Npu.cpp --output "build/$kernel.xo"
-report=$(find "build/$kernel" -path "*/hls_reports/${kernel}_csynth.rpt" -print -quit)
-[[ -s "$report" ]] || { echo "FLINT_ERROR stage=hls-build Missing HLS report for $kernel" >&2; exit 1; }
-cp "$report" result/reports/
-mkdir -p "result/reports/$kernel"
-find "build/$kernel" -name '*_csynth.rpt' ! -name "${kernel}_csynth.rpt" \
-  -exec cp {} "result/reports/$kernel/" \;
+  "${compile_flags[@]}" hw/hls/Npu.cpp --output "build/$kernel.xo" 2>&1 |
+  tee result/reports/compile.log || rc=$?
+python3 scripts/vitis/reports.py "$kernel"
+if (( rc )); then exit "$rc"; fi
 
 run_vitis link --link --clock.defaultFreqHz "${KV260_KERNEL_CLOCK_HZ:-100000000}" \
-  "${link_flags[@]}" "build/$kernel.xo" --output build/flint.xclbin
+  "${link_flags[@]}" "build/$kernel.xo" --output build/flint.xclbin 2>&1 | tee result/reports/link.log
 checkpoint=$(find build/link/tmp -type f -name '*_routed.dcp' -print -quit)
 [[ -s "$checkpoint" ]] || { echo "FLINT_ERROR stage=hls-build Missing routed Vivado checkpoint" >&2; exit 1; }
 vivado -mode batch -notrace -nojournal -nolog -source scripts/vitis/post_route_reports.tcl \
-  -tclargs "$checkpoint" result/reports
+  -tclargs "$checkpoint" result/reports 2>&1 | tee result/reports/route.log || rc=$?
+python3 scripts/vitis/reports.py route
+if (( rc )); then exit "$rc"; fi
 for report in timing_summary clocks utilization utilization_hierarchical power; do
   [[ -s result/reports/$report.rpt ]] || { echo "FLINT_ERROR stage=hls-build Missing $report.rpt" >&2; exit 1; }
 done

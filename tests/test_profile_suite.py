@@ -80,3 +80,11 @@ class TestProfileSuite(unittest.TestCase):
         (reports / "multiply_csynth.rpt").write_text("| MacLoop | 128 | 1 |\n")
         self.assertNotIn("MacLoop", suite.build_summary("other"))
         self.assertIn("MacLoop", suite.build_summary("abcd"))
+        (reports / "summary.txt").write_text(
+            "FLINT_HLS loop=Copy achieved_ii=1\n" * 200 +
+            "FLINT_HLS loop=MacLoop achieved_ii=2\nFLINT_TIMING check=setup worst_slack_ns=0.120\n")
+        self.assertNotIn("worst_slack_ns", suite.build_summary("other"))
+        comment = suite.build_summary("abcd")
+        self.assertIn("MacLoop achieved_ii=2", comment)
+        self.assertIn("worst_slack_ns=0.120", comment)
+        self.assertIn("excerpt truncated", comment)

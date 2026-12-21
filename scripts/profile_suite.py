@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from .npu.isa import Program
+from .vitis import reports as vitis_reports
 
 BUILD = Path("build")
 COMMENT = BUILD / "profile-comment.md"
@@ -74,23 +75,13 @@ def build_summary(digest):
     checksums = manifest.read_text().splitlines() if manifest.is_file() else []
     if not any(row.split() == [digest, "flint.xclbin"] for row in checksums):
         return "Local synthesis reports unavailable or from a different bitstream."
-    lines = []
-    for path in sorted(reports.rglob("*_csynth.rpt")):
-        for line in path.read_text(errors="replace").splitlines():
-            if "|" in line and "MacLoop" in line:
-                lines.append(line.strip())
-    utilization = reports / "utilization.rpt"
-    timing = reports / "timing_summary.rpt"
-    resources = utilization.read_text().splitlines() if utilization.is_file() else []
-    for line in resources:
-        if re.match(r"\s*\|\s*(?:Site Type|CLB LUTs|CLB Registers|Block RAM Tile|URAM|DSPs)\b", line):
-            lines.append(line.strip())
-    slack = timing.read_text().splitlines() if timing.is_file() else []
-    for i, line in enumerate(slack):
-        if "WNS(ns)" in line:
-            lines.extend(row.strip() for row in slack[i:i+4] if row.strip())
-            break
-    return details("HLS and routed design", lines or ["No matching report rows."])
+    lines = list(vitis_reports.lines(reports / "summary.txt"))
+    if not lines:
+        lines.extend(vitis_reports.synthesis_summary(reports))
+        lines.extend(vitis_reports.route_summary(reports))
+    # Keep timing, resources and the MAC loop visible when details() truncates the table.
+    lines.sort(key=lambda row: row.startswith("FLINT_HLS loop=") and "MacLoop" not in row)
+    return details("HLS and routed design", lines)
 
 
 def collect():

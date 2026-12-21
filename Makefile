@@ -17,7 +17,7 @@ help:
 	  'make hls-build       Start Vitis firmware build (SRAM_KIB=256 CUS=2)' \
 	  'make build           Compile the FLNT program, host endpoints and Arm XRT runner' \
 	  'make hls-logs        Follow the Vitis job until it finishes' \
-	  'make hls-fetch       Download firmware and reports' \
+	  'make hls-fetch       Download firmware and reports, or diagnostics after a failed build' \
 	  'make hls-deploy-setup  Enable passwordless FLINT deployment on the KV260 once' \
 	  'make hls-deploy      Install and activate firmware on the KV260' \
 	  'make health          Check KV260 readiness without loading an XCLBIN' \
