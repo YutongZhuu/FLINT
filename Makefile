@@ -31,7 +31,7 @@ help:
 	  'make clean           Remove local outputs and keep the sysroot' \
 	  'make help            Show these commands'
 
-mlir-build test-fusion: .venv/.requirements
+mlir-build test-fusion: .venv/.onnxruntime
 
 $(workflow):
 	@./scripts/flint.sh $@

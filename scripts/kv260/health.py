@@ -53,8 +53,8 @@ def xrt():
 
 def bundle():
     info = (firmware / "build-info").read_text().split()
-    if len(info) != 2 or info[0] not in ("0", "1", "counters", "trace") or info[1] != "mac-v2":
-        raise ValueError("expected dual MAC firmware (mac-v2)")
+    if len(info) != 2 or info[0] not in ("0", "1", "counters", "trace") or info[1] != "mac-v3":
+        raise ValueError("expected dual MAC firmware (mac-v3)")
     lines = (firmware / "SHA256SUMS").read_text().splitlines()
     hashes = {name: digest for digest, name in map(str.split, lines)}
     for name in ("flint.bit.bin", "flint.dtbo", "flint.xclbin", "shell.json", "build-info"):

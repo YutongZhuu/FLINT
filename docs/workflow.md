@@ -7,7 +7,7 @@ builds the FPGA image. The **KV260** runs inference.
 For a first deployment, start with [one-time setup](#one-time-setup).
 
 **Upgrading to the dual MAC image requires both builds.** The new runtime
-expects `mac-v2` firmware. Follow [Build and run](#build-and-run) before
+expects `mac-v3` firmware. Follow [Build and run](#build-and-run) before
 mixing independent updates. The 6×6 stem is now included by default.
 
 ## Everyday commands

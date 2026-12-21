@@ -53,10 +53,13 @@ extern "C" {
 
 // NCHW input/output and OIHW weights. Four consecutive signed bytes per
 // little-endian word. Bias is in accumulator units, multiplier is FP32 bits.
+// When silu is set, bias[m..m+64) holds 256 INT8 outputs indexed by q+128.
+// output_base counts 32-bit words in the external output buffer.
 void mac_i8(const uint32_t *x, const uint32_t *weight, const int32_t *bias,
     uint32_t *output, int n, int c, int h, int w, int m, int oh, int ow,
     int k, int left, int top, int sh, int sw, int x_zero, int w_zero,
-    uint32_t multiplier, int y_zero, int src_offset, int dst_offset, int stage);
+    uint32_t multiplier, int y_zero, int src_offset, int dst_offset, int stage,
+    int silu, uint32_t output_base);
 
 #ifdef __cplusplus
 }
