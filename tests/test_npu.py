@@ -10,6 +10,7 @@ from native_engine import Engine
 from scripts.npu import machine
 from scripts.npu.isa import ADD_PARAMS, COMMAND, SRAM, Buffer, Command, Op, Program
 from scripts.npu.lower import encode_add, lower
+from scripts.npu.qdq import is_flint_conv, lower_mac_graph
 from scripts.npu.reference import Reference
 from scripts.npu.schedule import schedule
 
@@ -80,6 +81,22 @@ class TestYOLO(unittest.TestCase):
         cls.graph = lower(original)
         cls.ref = Reference(original, cls.graph)
         cls.image = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
+
+    def test_flint_dialect(self):
+        original = onnx.load("models/yolov5n-int8.onnx")
+        model, layers, _, _ = lower_mac_graph(original)
+        onnx.checker.check_model(model)
+        self.assertFalse(any(s.domain == "flint" for s in original.opset_import))
+        self.assertEqual([s.version for s in model.opset_import if s.domain == "flint"], [1])
+        calls = [n for n in model.graph.node if n.domain]
+        self.assertEqual([(n.domain, n.op_type) for n in calls], [("flint", "conv_i8")] * 60)
+        self.assertEqual([n.output[0] for n in calls], [layer.result for layer in layers])
+        with self.assertRaisesRegex(ValueError, "reserved compiler domain"):
+            lower_mac_graph(model)
+
+    def test_conv_requires_full_name(self):
+        for domain, op in [("other", "conv_i8"), ("flint", "other")]:
+            self.assertFalse(is_flint_conv(onnx.helper.make_node(op, ["x"], ["y"], domain=domain)))
 
     def test_native_tiled(self):
         plan = schedule(self.graph, 256 * 1024, 64)
