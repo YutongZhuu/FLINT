@@ -23,8 +23,12 @@ compare memory schedules. See `make help` for the full list.
 
 ## Run on the KV260
 
-Complete the [one-time setup](docs/workflow.md#one-time-setup). The
-following sequence builds the firmware and host software, then tests both
+Complete the [one-time setup](docs/workflow.md#one-time-setup).
+Trusted board administrators can optionally run
+[`make hls-deploy-setup`](docs/workflow.md#optional-passwordless-firmware-deployment)
+to enable passwordless firmware deployment.
+
+The following sequence builds the firmware and host software, then tests both
 compute units and prints sample detections. **Deployment interrupts
 anyone using the FPGA.**
 

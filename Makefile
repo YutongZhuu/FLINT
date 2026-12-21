@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
 
-workflow := hls-build hls-logs hls-fetch hls-deploy health sysroot-jammy clean
+workflow := hls-build hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
 inference := run-local run probe benchmark profile
 .PHONY: help build test simulate sim-sweep $(inference) $(workflow)
 
@@ -18,6 +18,7 @@ help:
 	  'make build           Compile the FLNT program, host endpoints and Arm XRT runner' \
 	  'make hls-logs        Follow the Vitis job until it finishes' \
 	  'make hls-fetch       Download firmware and reports' \
+	  'make hls-deploy-setup  Enable passwordless FLINT deployment on the KV260 once' \
 	  'make hls-deploy      Install and activate firmware on the KV260' \
 	  'make health          Check KV260 readiness without loading an XCLBIN' \
 	  'make probe           Check two frames on every compute unit' \

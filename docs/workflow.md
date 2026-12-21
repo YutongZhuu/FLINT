@@ -28,6 +28,38 @@ Values in `.env` take precedence over exported variables.
   Firmware deployment needs sudo. Health checks use Python 3, GNU
   `timeout` and read access to `xmutil listapps`. Profiling needs GNU time.
 
+### Optional passwordless firmware deployment
+
+For a trusted board administrator, run this once from the Mac after setting
+`KV260_HOST`. Have the board account's sudo password ready.
+
+```sh
+make hls-deploy-setup
+```
+
+Setup installs a root-owned helper at `/usr/local/sbin/flint-hls-deploy`
+and a `visudo`-checked rule in `/etc/sudoers.d/flint-hls-deploy` for the
+SSH account's UID. The [sudoers rule](https://man7.org/linux/man-pages/man5/sudoers.5.html)
+permits only that helper with no arguments.
+Setup leaves the active firmware alone. Rerun it to update the helper.
+
+`make hls-deploy` then streams the archive to the helper using `sudo -n`.
+SSH authentication still applies. Boards without the helper keep the
+interactive sudo prompt. The helper checks the FLINT file list, metadata
+and SHA-256 manifest before unloading the FPGA. It ignores the archive's
+interactive installer. If activation fails it attempts to reload the
+previous FLINT image.
+
+**Only grant this to an account you trust to program the FPGA and load
+device tree overlays.** The manifest detects corruption. Anyone who can
+submit firmware can also generate matching checksums. To restore interactive
+deployment, remove the rule first, then the helper, on the KV260.
+
+```sh
+sudo rm /etc/sudoers.d/flint-hls-deploy
+sudo rm /usr/local/sbin/flint-hls-deploy
+```
+
 ## Build and run
 
 ```sh
