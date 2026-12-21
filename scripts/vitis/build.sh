@@ -15,7 +15,23 @@ done
 
 profile=${VITIS_PROFILE:-0}
 compile_flags=(--report_level 2)
-link_flags=(--connectivity.nk mac_i8:2 --report_level 1
+kernel=mac_i8
+source_file=hw/hls/MacInt8.cpp
+cus=2
+ports=4
+activation_port=0
+abi=mac-v3
+if [[ ${NPU:-0} == 1 ]]; then
+  kernel=flint_npu
+  source_file=hw/hls/Npu.cpp
+  cus=${NPU_CUS:-2}
+  kib=${NPU_KIB:-256}
+  ports=3
+  activation_port=1
+  abi="npu-v1 $kib $cus"
+  compile_flags+=(--define "FLINT_NPU_KIB=$kib")
+fi
+link_flags=(--connectivity.nk "$kernel:$cus" --report_level 1
             --advanced.param compiler.addOutputTypes=hw_export)
 case "$profile" in
   0) ;;
@@ -28,10 +44,11 @@ case "$profile" in
       link_flags+=(--profile.trace_memory FIFO:8K)
     fi
     link_flags+=(--profile.stall "all:all:$monitor")
-    for cu in mac_i8_1 mac_i8_2; do
-      link_flags+=(--profile.data "mac_i8:$cu:m_axi_gmem0:$monitor")
-      for port in 1 2 3; do
-        link_flags+=(--profile.data "mac_i8:$cu:m_axi_gmem$port:counters")
+    for ((i=1; i<=cus; i++)); do
+      for ((port=0; port<ports; port++)); do
+        mode=counters
+        if [[ $port == "$activation_port" ]]; then mode=$monitor; fi
+        link_flags+=(--profile.data "$kernel:${kernel}_$i:m_axi_gmem$port:$mode")
       done
     done
     ;;
@@ -57,11 +74,11 @@ compile_kernel() {
   report=$(find "build/$name" -path "*/hls_reports/${name}_csynth.rpt" -print -quit)
   [[ -s "$report" ]] || { echo "Missing HLS report for $name" >&2; exit 1; }
   cp "$report" result/reports/
-  if [[ $name == mac_i8 ]]; then
+  if [[ $name == "$kernel" ]]; then
     # The non-inlined multiply function can have its own loop/II report.
-    mkdir -p result/reports/mac_i8
+    mkdir -p "result/reports/$name"
     find "build/$name" -name '*_csynth.rpt' ! -name "${name}_csynth.rpt" \
-      -exec cp {} result/reports/mac_i8/ \;
+      -exec cp {} "result/reports/$name/" \;
   fi
 }
 
@@ -70,7 +87,7 @@ if [[ ${MIXED:-0} == 1 ]]; then
   compile_kernel conv1x1_kernel "$fp32/Conv1x1Kernel.cpp"
   compile_kernel conv3x3_kernel "$fp32/Conv3x3Kernel.cpp"
 fi
-compile_kernel mac_i8 hw/hls/MacInt8.cpp
+compile_kernel "$kernel" "$source_file"
 
 run_vitis link --link --clock.defaultFreqHz "${KV260_KERNEL_CLOCK_HZ:-100000000}" \
   "${link_flags[@]}" "${objects[@]}" --output build/flint.xclbin
@@ -88,7 +105,7 @@ export KV260_APP_NAME=flint
 ./scripts/vitis/package_firmware.sh build/flint.xclbin build/flint.dtbo result/firmware
 (
   cd result/firmware
-  printf '%s mac-v3\n' "$profile" > build-info
+  printf '%s %s\n' "$profile" "$abi" > build-info
   sha256sum flint.bit.bin flint.dtbo flint.xclbin shell.json build-info > SHA256SUMS
 )
 touch complete

@@ -5,13 +5,14 @@
 
 workflow := hls-build hls-logs hls-fetch hls-deploy mlir-build mlir-deploy \
             health probe run benchmark profile sysroot-jammy run-local test-fusion clean
-.PHONY: help test test-yolo simulate sim-sweep test-sim $(workflow)
+.PHONY: help test test-yolo simulate sim-sweep test-sim test-npu npu-run $(workflow)
 
 help:
 	@printf '%s\n' \
 	  'Set SSH hosts and Vitis paths in .env (see .env.example).' \
 	  '' \
 	  'make hls-build       Start a dual MAC build (MIXED=1 adds FP32)' \
+	  'make hls-build NPU=1 Build the FLNT v1 executor (NPU_KIB=256 NPU_CUS=2)' \
 	  'make hls-logs        Follow the Vitis build log' \
 	  'make hls-fetch       Download firmware and reports' \
 	  'make hls-deploy      Install and activate firmware on the KV260' \
@@ -30,6 +31,8 @@ help:
 	  'make simulate        Compile and verify one experimental NPU program' \
 	  'make sim-sweep       Compare SRAM, tiling and placement schedules' \
 	  'make test-sim        Check the ISA and simulator against native MACs and ONNX' \
+	  'make test-npu        Execute programs on native NPU kernels and a mock XRT board' \
+	  'make npu-run         Check the NPU firmware on the KV260 with two frames per CU' \
 	  'make test-fusion     Check INT8 lowering with ONNX-MLIR' \
 	  'make clean           Remove local outputs and keep the sysroot' \
 	  'make help            Show these commands'
@@ -53,12 +56,36 @@ simulate: build/bus-input.bin .venv/.onnxruntime
 sim-sweep: .venv/.onnxruntime
 	.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
 
-build/npu/mac.so: hw/hls/MacInt8.cpp hw/hls/MacInt8.h hw/hls/Int8Requantize.h
+mac_headers := hw/hls/MacCore.h hw/hls/MacInt8.h hw/hls/Int8Requantize.h
+npu_sources := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/NpuVectors.h $(mac_headers)
+npu_flags := -std=c++14 -O3 -Wno-unknown-pragmas
+
+build/npu/mac.so: hw/hls/MacInt8.cpp $(mac_headers)
 	@mkdir -p $(@D)
 	$(CXX) -std=c++17 -O3 -Wno-unknown-pragmas -DFLINT_MAC_TEST_IO -fPIC -shared $< -o $@
 
 test-sim: build/bus-input.bin .venv/.onnxruntime build/npu/mac.so
 	.venv/bin/python -m unittest discover -s tests -p 'test_npu.py' -v
+
+build/npu/engine%.so: $(npu_sources)
+	@mkdir -p $(@D)
+	$(CXX) $(npu_flags) -DFLINT_NPU_KIB=$* -DFLINT_MAC_TEST_IO -fPIC -shared $< -o $@
+
+build/npu/second.o: $(npu_sources)
+	@mkdir -p $(@D)
+	$(CXX) $(npu_flags) -Dflint_npu=fake_npu_2 -c $< -o $@
+
+build/npu/runner: driver/npu_runner.cpp $(npu_sources) build/npu/second.o \
+                  tests/npu/native/xrt/xrt_kernel.h tests/myaccel/native/xrt/xrt_bo.h \
+                  tests/myaccel/native/xrt/xrt_device.h
+	$(CXX) -std=c++17 -O3 -Wno-unknown-pragmas -Ihw/hls -Itests/npu/native -Itests/myaccel/native \
+		$< hw/hls/Npu.cpp build/npu/second.o -o $@
+
+test-npu: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so build/npu/runner
+	.venv/bin/python -m unittest discover -s tests -p 'test_npu_hw.py' -v
+
+npu-run: build/bus-input.bin .venv/.onnxruntime
+	@./scripts/flint.sh npu-run $(SIM_ARGS)
 
 .venv/.onnxruntime: .venv/.requirements
 	.venv/bin/python -m pip install --quiet onnxruntime

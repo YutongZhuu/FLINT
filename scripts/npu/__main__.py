@@ -82,11 +82,20 @@ def compile_program(args):
     if args.verify:
         shape = (1, *graph.shapes[graph.image])
         image = np.fromfile(args.verify, np.float32).reshape(shape)
-        x, heads, decoded = Reference(model, graph).check(data, image)
+        ref = Reference(model, graph)
+        x, heads, decoded = ref.check(data, image)
         x.tofile(args.out / "image.i8")
         save_outputs(args.out, heads)
         decoded.tofile(args.out / "output.bin")
         print(f"PASS {len(heads)} INT8 heads and {decoded.size:,} decoded values against ONNX Runtime")
+        if args.board_pair:
+            other, expected, _ = ref.check(data, 1 - image)
+            with (args.out / "images.i8").open("wb") as file:
+                x.tofile(file)
+                other.tofile(file)
+            with (args.out / "expected.i8").open("wb") as file:
+                for head in (*heads, *expected):
+                    head.tofile(file)
     print(f"Program and reports in {args.out}")
 
 
@@ -153,6 +162,8 @@ def main():
     build.add_argument("--rows", type=nonnegative, default=64, help="maximum tile height, 0 disables tiling")
     build.add_argument("--order", choices=["graph", "chain"], default="graph")
     build.add_argument("--policy", choices=["first", "reuse"], default="first")
+    build.add_argument("--board-pair", action="store_true",
+                       help="pack the verified image, its inverse and both sets of heads for board testing")
     build.set_defaults(action=compile_program)
 
     explore = sub.add_parser("sweep", help="compare schedules by logical external traffic")
@@ -178,6 +189,8 @@ def main():
     args = cli.parse_args()
     if args.action == compile_program and args.pin > args.kib:
         cli.error("weight reservation exceeds the SRAM budget")
+    if args.action == compile_program and args.board_pair and not args.verify:
+        cli.error("--board-pair needs --verify")
     if args.action == sweep:
         for options in (args.tiles, args.pins):
             if 0 not in options:

@@ -54,6 +54,12 @@ case "$action" in
     ;;
   hls-build)
     [[ ${MIXED:-0} == 0 || $MIXED == 1 ]] || { echo "MIXED must be 0 or 1." >&2; exit 2; }
+    [[ ${NPU:-0} == 0 || $NPU == 1 ]] || { echo "NPU must be 0 or 1." >&2; exit 2; }
+    if [[ ${NPU:-0} == 1 ]]; then
+      [[ ${MIXED:-0} == 0 ]] || { echo "MIXED and NPU are separate firmware targets." >&2; exit 2; }
+      [[ ${NPU_KIB:-256} =~ ^(256|512)$ && ${NPU_CUS:-2} =~ ^[12]$ ]] ||
+        { echo "Use NPU_KIB=256 or 512 and NPU_CUS=1 or 2." >&2; exit 2; }
+    fi
     require VITIS_HOST VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO
     for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO; do
       [[ ${!name} == /* ]] || { echo "$name must be an absolute path on the Vitis server." >&2; exit 2; }
@@ -61,7 +67,7 @@ case "$action" in
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
   mlir-build) ;;
-  hls-deploy|mlir-deploy|probe|run|benchmark|profile) require KV260_HOST ;;
+  hls-deploy|mlir-deploy|probe|run|benchmark|profile|npu-run) require KV260_HOST ;;
   *) echo "Unknown action: $action. See make help." >&2; exit 2 ;;
 esac
 
@@ -72,14 +78,17 @@ trap 'rm -rf "$tmp"' EXIT
 
 case "$action" in
   hls-build)
-    sources=(hw/hls/MacInt8.{cpp,h} hw/hls/Int8Requantize.h
+    sources=(hw/hls/MacInt8.{cpp,h} hw/hls/Int8Requantize.h hw/hls/MacCore.h
              scripts/vitis/*.sh scripts/vitis/*.tcl)
+    if [[ ${NPU:-0} == 1 ]]; then
+      sources+=(hw/hls/Npu.{cpp,h} hw/hls/NpuVectors.h)
+    fi
     if [[ ${MIXED:-0} == 1 ]]; then
       fp32=third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime
       sources+=("$fp32"/Conv{1x1,3x3}Kernel.{cpp,h})
     fi
     # Send only the server settings, never the Mac's .env.
-    for name in MIXED VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
+    for name in MIXED NPU NPU_KIB NPU_CUS VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
                 VITIS_PROFILE; do
       printf 'export %s=%q\n' "$name" "${!name:-}"
     done > "$tmp/vitis.env"
@@ -127,6 +136,33 @@ case "$action" in
     mv "$tmp/firmware.tar.gz" build/firmware.tar.gz
     rm -f build/.hls-pending
     echo "Firmware ready in build/firmware.tar.gz. Use make hls-deploy to activate it."
+    ;;
+  npu-run)
+    shift
+    .venv/bin/python -m scripts.npu compile "$@" --verify build/bus-input.bin --board-pair --out "$tmp"
+    export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
+    export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
+    AARCH64_OUT_DIR="$tmp" ./scripts/mac/cross_compile.sh --npu
+    result=$(mktemp -d build/npu-board.XXXXXX)
+    mv "$tmp"/{program.flint,images.i8,plan.json,commands.txt,traffic.csv,expected.i8} "$result/"
+    echo "Program, reference and board results in $result"
+    tar -czf - -C "$tmp" npu_runner -C "$PWD/$result" program.flint images.i8 |
+      ssh -- "$KV260_HOST" 'set -e
+        fw=/lib/firmware/xilinx/flint
+        read -r mode abi kib cus < "$fw/build-info"
+        if [ "$abi" != npu-v1 ]; then
+          echo "Expected NPU firmware. Build with NPU=1 and deploy first." >&2
+          exit 2
+        fi
+        work=$(mktemp -d)
+        trap "rm -rf \"$work\"" EXIT
+        cd "$work"
+        tar -xzf -
+        unset XCL_EMULATION_MODE XRT_INI_PATH
+        ./npu_runner "$fw/flint.xclbin" program.flint images.i8 "$kib" "$cus" >&2
+        cat heads.i8' > "$result/actual.i8"
+    cmp "$result/expected.i8" "$result/actual.i8"
+    echo "PASS both frames on every NPU compute unit against ONNX Runtime"
     ;;
   mlir-build)
     export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}

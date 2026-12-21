@@ -51,10 +51,19 @@ def xrt():
     return f"XRT {user}, ZOCL {driver}, device ready"
 
 
-def bundle():
+def firmware_layout():
     info = (firmware / "build-info").read_text().split()
-    if len(info) != 2 or info[0] not in ("0", "1", "counters", "trace") or info[1] != "mac-v3":
-        raise ValueError("expected dual MAC firmware (mac-v3)")
+    if info and info[0] in ("0", "1", "counters", "trace"):
+        if info[1:] == ["mac-v3"]:
+            return "mac_i8", 2
+        if (len(info) == 4 and info[1] == "npu-v1" and
+                info[2] in ("256", "512") and info[3] in ("1", "2")):
+            return "flint_npu", int(info[3])
+    raise ValueError("expected mac-v3 or npu-v1 firmware")
+
+
+def bundle():
+    firmware_layout()
     lines = (firmware / "SHA256SUMS").read_text().splitlines()
     hashes = {name: digest for digest, name in map(str.split, lines)}
     for name in ("flint.bit.bin", "flint.dtbo", "flint.xclbin", "shell.json", "build-info"):
@@ -114,17 +123,22 @@ def live_overlay():
         if len(reg) < 16 or int.from_bytes(reg[:8], "big") != address:
             raise ValueError(f"live device tree does not map {kernel} at {address:#x}")
         kernels[(kernel, instance)] = address
-    required = {("mac_i8", "mac_i8_1"), ("mac_i8", "mac_i8_2")}
+    name, count = firmware_layout()
+    required = {(name, f"{name}_{i + 1}") for i in range(count)}
     missing = required - kernels.keys()
     if missing:
         raise ValueError(f"missing compute units {sorted(missing)}")
     if len({kernels[key] for key in required}) != len(required):
-        raise ValueError("MAC instances share an address")
+        raise ValueError("compute units share an address")
     status = "matches ZOCL" if loaded else "no live UUID to compare"
     return f"{len(kernels)} kernel addresses match, XCLBIN {expected} ({status})"
 
 
 def libraries():
+    if firmware_layout()[0] == "flint_npu":
+        if "libxrt_coreutil.so" not in output("ldconfig", "-p"):
+            raise ValueError("missing board XRT library")
+        return "board XRT library present, make npu-run stages the runner on demand"
     paths = [str(runtime / "runtime-libs"), os.getenv("LD_LIBRARY_PATH", "")]
     env = dict(os.environ, LD_LIBRARY_PATH=":".join(filter(None, paths)))
     system = output("ldconfig", "-p")

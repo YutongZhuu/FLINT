@@ -6,6 +6,10 @@ builds the FPGA image. The **KV260** runs inference.
 
 For a first deployment, start with [one-time setup](#one-time-setup).
 
+For the experimental `NPU=1` firmware, follow the
+[NPU board check](npu-hardware.md#build-and-check-on-the-kv260).
+The remaining instructions here target the default dual MAC image.
+
 **Upgrading to the dual MAC image requires both builds.** The new runtime
 expects `mac-v3` firmware. Follow [Build and run](#build-and-run) before
 mixing independent updates. The 6×6 stem is now included by default.

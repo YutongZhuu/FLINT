@@ -3,9 +3,9 @@
 The experimental compiler lowers the calibrated YOLOv5n graph to one
 serial command stream per image. The interpreter takes an INT8 image and
 the program, then returns three packed INT8 detection heads. Only the host
-quantizer and the detection decoder run outside that stream. The existing
-KV260 firmware and ONNX-MLIR build are unchanged. A future command processor
-and vector unit would be needed to execute this program on the FPGA.
+quantizer and the detection decoder run outside that stream. The optional
+[NPU hardware target](npu-hardware.md) consumes the same program. The
+default KV260 firmware and ONNX-MLIR build keep their per-layer interface.
 
 ## Run locally
 

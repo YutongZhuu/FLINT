@@ -21,6 +21,10 @@ myaccel_use_xrt=${MYACCEL_USE_XRT:-0}
 disable_recompose=${ONNX_MLIR_DISABLE_RECOMPOSE:-0}
 profile_ir=${ONNX_MLIR_PROFILE_IR:-0}
 skip_model_compile=${AARCH64_SKIP_MODEL_COMPILE:-0}
+if [[ ${1:-} == --npu ]]; then
+  myaccel_use_xrt=1
+  skip_model_compile=1
+fi
 
 if [ -z "$sysroot" ]; then
   cat >&2 <<'EOF'
@@ -158,6 +162,15 @@ EOF
   xrt_compile_flags=(-DMYACCEL_USE_XRT -I"$xrt_include_dir")
   xrt_link_flags=(-L"$xrt_lib_dir" "-Wl,-rpath,\$ORIGIN/runtime-libs"
     -lxrt_coreutil -pthread)
+fi
+
+if [[ ${1:-} == --npu ]]; then
+  "$clangxx" "${target_flags[@]}" -std=c++17 -O2 "$linker_flag" \
+    "${xrt_compile_flags[@]}" -Ihw/hls driver/npu_runner.cpp \
+    -Wl,-rpath-link,"$target_lib_dir" "${xrt_link_flags[@]}" \
+    -Wl,--no-as-needed "$sysroot/lib/aarch64-linux-gnu/libm.so.6" -Wl,--as-needed \
+    -o "$out_dir/npu_runner"
+  exit 0
 fi
 
 onnx_mlir_graph_flags=()
