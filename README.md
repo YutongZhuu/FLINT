@@ -1,33 +1,44 @@
 # FLINT
 
-FLINT compiles YOLOv5n for a local CPU or a Kria KV260. On the board, the
-[MyAccel runtime](third_party/onnx-mlir) uses XRT to offload supported
-convolutions to the FPGA. Two instances of the [INT8 MAC array](docs/mac.md)
-can each run all 60 YOLOv5n convolutions and 49 of 57 SiLU activations.
-The [memory planner](docs/residency.md) keeps intermediate values on
-the FPGA or in device DDR between calls. The Arm CPU runs the remaining ops.
+FLINT compiles quantized YOLOv5n into a program for the Kria KV260.
+Each FPGA compute unit runs one frame per launch, from an INT8 image to
+three raw detection heads. The compiler plans activation lifetimes, SRAM
+placement, tiling and optional weight residency. The Mac quantizes the
+input, decodes the heads and prints detections.
 
-## Start here
+## Run locally
 
-Install Git, Make, Bash, patch and Clang with C++17 support. Run these commands
-from the repository root.
+Install Git, Make, Bash, Python 3 with venv and pip, and a C++17 compiler.
+From the repository root, run
 
 ```sh
-git submodule update --init --recursive
-make            # List commands
-make test       # Check the runtime and kernels locally
-make test-yolo  # Replay INT8 layers with ONNX Runtime and count memory requests
-make simulate   # Compile an experimental NPU program and check the bus image
-make sim-sweep  # Compare SRAM budgets, tile heights and scheduling policies
-make test-sim   # Cross-check the simulator with the native MAC kernel
+make test
+make run-local
+make run-local IMAGE=path/to/photo.jpg
 ```
 
-The local tests run without an ONNX-MLIR build, Vitis or a board.
+The local runner executes the HLS C++ source behind a mock XRT interface.
+Use `make simulate` for the Python interpreter and `make sim-sweep` to
+compare memory schedules. See `make help` for the full list.
 
-- [KV260 workflow](docs/workflow.md) covers setup, builds, deployment and board checks from the Mac.
-- [Compiler and inference](docs/build.md) covers MyAccel, local inference and output comparisons.
-- [Instruction set and simulator](docs/simulator.md) covers the software prototype,
-  its binary format, and the memory tradeoffs measured on YOLOv5n.
+## Run on the KV260
 
-`make clean` removes local outputs and keeps the sysroot, package cache,
-Python environment and compiler build.
+Complete the [one-time setup](docs/workflow.md#one-time-setup). The
+following sequence builds the firmware and host software, then tests both
+compute units and prints sample detections. **Deployment interrupts
+anyone using the FPGA.**
+
+```sh
+make hls-build build hls-logs hls-fetch
+make hls-deploy health probe run
+make benchmark ASYNC=1
+```
+
+The HLS source has native coverage. Synthesis, fit, timing and board
+execution still need verification.
+
+- [Build and run](docs/workflow.md) explains deployment, benchmarking and profiling.
+- [Compilation and inference](docs/build.md) describes the program and host artifacts.
+- [Instruction set and simulator](docs/simulator.md) covers the binary format, memory planner and traffic estimates.
+- [Hardware](docs/npu-hardware.md) describes the command processor, transfers and diagnostics.
+- [MAC array](docs/mac.md) explains the convolution datapath and operand reuse.

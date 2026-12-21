@@ -6,7 +6,7 @@ import numpy as np
 import onnxruntime as ort
 from onnx import TensorProto as T, helper, numpy_helper
 
-from scripts.yolo.plan_mac import CALL, DOMAIN, lower_mac_graph, scalar_int8
+from .qdq import CALL, DOMAIN, lower_mac_graph, scalar_int8
 from .isa import ADD_PARAMS, CONV_PARAMS, Op
 
 

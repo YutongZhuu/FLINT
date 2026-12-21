@@ -1,11 +1,7 @@
-#!/usr/bin/env python3
-"""Plan static INT8 transfers before ONNX-MLIR lowers custom ops to krnl.call."""
-import argparse
+"""Recognize static QDQ convolutions and tabulate private SiLU chains."""
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
-from math import prod
-from pathlib import Path
 
 import numpy as np
 import onnx
@@ -14,20 +10,14 @@ from onnx import TensorProto as T, helper, numpy_helper
 
 DOMAIN = "ai.flint"
 CALL = "flint_conv_i8"
-JOIN = "flint_join_i8"
-SRAM_WORDS = 65536  # MacInt8.h, per compute unit
-VERSION = 3
 
 
 @dataclass
 class Layer:
-    name: str
     operands: list
     result: str
     geometry: tuple
-    passes: int
     lut: tuple = ()
-    part: int = 0
 
 
 def scalar_int8(q, params):
@@ -87,7 +77,7 @@ def quantize_routes(model):
 
 
 def lower_convs(graph, types, params):
-    """Retain the existing per-tensor QDQ ABI. Only constant filters are cacheable."""
+    """Represent each static per-tensor QDQ convolution as one internal node."""
     source = {v: node for node in graph.node for v in node.output}
     uses = defaultdict(list)
     for node in graph.node:
@@ -129,10 +119,7 @@ def lower_convs(graph, types, params):
                 k not in (1, 3, 6) or types[y][1] != (n, m, oh, ow) or
                 min(n, c, h, width, m, oh, ow) < 1 or params[b].shape != (m,)):
             raise ValueError(f"unsupported convolution at {node.name}")
-        depth = c * k * k // 4
-        block = 256 if depth <= 128 else 128 if depth <= 256 else 64
-        layers.append(Layer(node.name, operands, y, (left, top, sh, sw),
-                            (m + block - 1) // block))
+        layers.append(Layer(operands, y, (left, top, sh, sw)))
         nodes.append(helper.make_node(CALL, operands, [y], domain=DOMAIN, name=node.name))
 
     # Keep graph outputs and every live CPU path, including residuals and taps.
@@ -212,75 +199,8 @@ def lower_silu(model, layers, params, types):
     graph.node.extend(kept)
 
 
-def lower_joins(graph, layers, types):
-    """Two exclusive NCHW branches can produce consecutive halves of one BO."""
-    producers = {layer.result: layer for layer in layers}
-    uses = defaultdict(list)
-    for node in graph.node:
-        for name in node.input:
-            uses[name].append(node)
-    outputs = {v.name for v in graph.output}
-    for node in graph.node:
-        if node.domain or node.op_type != "Concat" or len(node.input) != 2:
-            continue
-        a, b = node.input
-        y = node.output[0]
-        if (not any(attr.name == "axis" and attr.i == 1 for attr in node.attribute) or
-                any(v not in producers or v in outputs or len(uses[v]) != 1 for v in (a, b)) or
-                types[a] != types[b] or types[a][1][0] != 1 or y in outputs or not uses[y] or
-                any(n.domain != DOMAIN or n.op_type != CALL or n.input[0] != y for n in uses[y])):
-            continue
-        # Keep the dependency and CPU semantics in the graph. The planner
-        # assigns a shared logical tensor ID to both producer destinations.
-        for part, name in enumerate(node.input, 1):
-            producers[name].result = y
-            producers[name].part = part
-        node.domain = DOMAIN
-        node.op_type = JOIN
-        del node.attribute[:]
-
-
-def placements(layers, host, sizes, capacity):
-    """First fit over inclusive producer-to-last-use intervals, in packed words."""
-    readers = defaultdict(list)
-    producers = {}
-    joined = {layer.result for layer in layers if layer.part}
-    for i, layer in enumerate(layers):
-        readers[layer.operands[0]].append(i)
-        producers[layer.result] = i
-    # A DDR tensor can still pass directly between two kernel calls.
-    slots = {}
-    active = []
-    for i, layer in enumerate(layers):
-        active = [(end, start, stop) for end, start, stop in active if end >= i]
-        for name in (layer.operands[0], layer.result):
-            if name in slots:
-                continue
-            slots[name] = -1
-            if name in joined or not readers[name] or (name in producers and name in host):
-                continue
-            if name not in producers and sum(layers[j].passes for j in readers[name]) < 2:
-                continue
-            words = (sizes[name] + 3) // 4
-            offset = 0
-            for _, start, stop in sorted(active, key=lambda entry: entry[1]):
-                if offset + words <= start:
-                    break
-                offset = stop
-            if offset + words <= capacity:
-                slots[name] = offset
-                active.append((readers[name][-1], offset, offset + words))
-    ids = {name: i for i, name in enumerate(slots)}
-    for i, layer in enumerate(layers):
-        x, y = layer.operands[0], layer.result
-        # Field order is shared with driver/mac_plan.h.
-        yield (VERSION, i, ids[x], ids[y], slots[x], slots[y], len(readers[x]),
-               len(readers[y]), int(x in producers), int(y in host), *layer.geometry,
-               int(bool(layer.lut)), layer.part, *layer.lut)
-
-
 def lower_mac_graph(model):
-    """Shared static QDQ and SiLU lowering before target-specific placement."""
+    """Normalize the quantized graph before command selection."""
     model = quantize_routes(model)
     graph = model.graph
     params = {t.name: numpy_helper.to_array(t) for t in graph.initializer}
@@ -292,39 +212,3 @@ def lower_mac_graph(model):
     layers = lower_convs(graph, types, params)
     lower_silu(model, layers, params, types)
     return model, layers, types, params
-
-
-def prepare(model, capacity=SRAM_WORDS):
-    model, layers, types, params = lower_mac_graph(model)
-    graph = model.graph
-    lower_joins(graph, layers, types)
-    host = {v.name for v in graph.output}
-    host.update(v for node in graph.node if node.domain != DOMAIN for v in node.input)
-    sizes = {v: prod(shape) for v, (_, shape) in types.items()}
-    calls = [n for n in graph.node if n.domain == DOMAIN and n.op_type == CALL]
-    plans = list(placements(layers, host, sizes, capacity))
-    for node, plan in zip(calls, plans):
-        key = f"flint_plan_{plan[1]}"
-        if key in types or key in params:
-            raise ValueError(f"reserved tensor name {key}")
-        graph.initializer.append(numpy_helper.from_array(np.array(plan, np.int32), key))
-        node.input.append(key)
-    live = {v for n in graph.node for v in n.input} | {v.name for v in graph.output}
-    for field in (graph.value_info, graph.initializer):
-        keep = [v for v in field if v.name in live]
-        del field[:]
-        field.extend(keep)
-    model.opset_import.append(helper.make_opsetid(DOMAIN, 1))
-    onnx.checker.check_model(model)
-    return model
-
-
-if __name__ == "__main__":
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("model", type=Path)
-    cli.add_argument("output", type=Path)
-    args = cli.parse_args()
-    planned = prepare(onnx.load(args.model))
-    onnx.save(planned, args.output)
-    plans = [v for v in planned.graph.initializer if v.name.startswith("flint_plan_")]
-    print(f"Planned {len(plans)} MAC calls with {sum(numpy_helper.to_array(v)[14] for v in plans)} SiLUs")

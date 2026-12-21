@@ -1,4 +1,4 @@
-"""FLINT v1 experimental single-frame command stream. See docs/simulator.md."""
+"""FLINT v1 single-frame command stream. See docs/simulator.md."""
 from dataclasses import astuple, dataclass
 from enum import IntEnum
 from struct import Struct
@@ -110,7 +110,7 @@ class Command:
 
     @property
     def passes(self):
-        # MacInt8.cpp reads its input once per block of output channels.
+        # The MAC reads its input once per block of output channels.
         if self.op != Op.CONV:
             return 1
         depth = self.c * self.k * self.k // 4

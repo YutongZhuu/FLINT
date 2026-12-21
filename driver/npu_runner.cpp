@@ -1,0 +1,259 @@
+// One program upload per process, one invocation per frame on each active CU.
+#include "Npu.h"
+#include "xrt/xrt_bo.h"
+#include "xrt/xrt_device.h"
+#include "xrt/xrt_kernel.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace flint;
+using Words = std::vector<uint32_t>;
+using Clock = std::chrono::steady_clock;
+constexpr uint32_t MaxBytes = 256U << 20;
+
+void require(bool ok, const std::string &message) {
+  if (!ok)
+    throw std::runtime_error(message);
+}
+
+Words load(const char *path) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  const auto bytes = static_cast<std::streamoff>(file.tellg());
+  require(bytes > 0 && bytes <= MaxBytes && bytes % 4 == 0,
+      std::string("missing or invalid file ") + path);
+  Words data(bytes / 4);
+  file.seekg(0);
+  file.read(reinterpret_cast<char *>(data.data()), bytes);
+  require(file.good(), std::string("short read from ") + path);
+  return data;
+}
+
+struct Plan {
+  Header header;
+  Region input;
+  std::vector<Region> outputs;
+};
+
+// Prove every read comes from this frame, including pitched DMA and aliased
+// channel joins. SRAM from an earlier frame is never a valid activation.
+Plan preflight(const Words &program, uint32_t capacity) {
+  require(program.size() >= 8, "short header");
+  const auto *words = program.data();
+  const Header h = decodeHeader(words);
+  require(h.valid(program.size() * 4, MaxBytes, capacity), "bad header or insufficient SRAM");
+  const Region input = decodeRegion(words + 8);
+  require(!input.local() && input.fits(h), "invalid input");
+  std::vector<Region> outputs;
+  for (unsigned i = 0; i < h.outputs; ++i) {
+    const Region out = decodeRegion(words + 12 + 4 * i);
+    require(!out.local() && out.fits(h) && !input.overlaps(out), "invalid output");
+    for (const auto &prior : outputs)
+      require(!prior.overlaps(out), "overlapping outputs");
+    outputs.push_back(out);
+  }
+
+  std::vector<uint8_t> ready((h.ddr + h.available()) / 4);
+  auto access = [&](Region r, uint32_t pitch, bool write, unsigned pc) {
+    const uint32_t start = r.word() + (r.local() ? h.ddr / 4 : 0);
+    const uint32_t step = (pitch ? pitch : r.plane()) / 4;
+    for (unsigned c = 0; c < r.c; ++c) {
+      auto first = ready.begin() + start + c * step, last = first + r.plane() / 4;
+      if (write)
+        std::fill(first, last, 1);
+      else if (std::find(first, last, 0) != last)
+        throw std::runtime_error("read before write at PC " + std::to_string(pc));
+    }
+  };
+  access(input, 0, true, 0);
+  for (unsigned pc = 0; pc < h.commands; ++pc) {
+    const Command cmd = decodeCommand(words + h.code() + 16 * pc);
+    const Error error = cmd.validate(h);
+    require(error == Success, "invalid command at PC " + std::to_string(pc) +
+        " error " + std::to_string(error));
+    access(cmd.input(), cmd.pitch, false, pc);
+    if (cmd.op == Add)
+      access(cmd.second(), 0, false, pc);
+    access(cmd.output(), cmd.dstPitch(), true, pc);
+  }
+  for (const auto &r : outputs)
+    access(r, 0, false, h.commands);
+  return {h, input, outputs};
+}
+
+struct Worker {
+  xrt::kernel kernel;
+  xrt::bo arena, status;
+  Words heads;
+  unsigned launches = 0;
+  Worker(xrt::device &device, const xrt::uuid &uuid, unsigned id, const Plan &plan)
+      : kernel(device, uuid, "flint_npu:{flint_npu_" + std::to_string(id) + "}"),
+        arena(device, plan.header.ddr, kernel.group_id(1)), status(device, 16, kernel.group_id(2)) {
+    size_t size = 0;
+    for (const auto &out : plan.outputs)
+      size += out.size() / 4;
+    heads.resize(size);
+  }
+
+  void collect(const Plan &plan, unsigned id, uint32_t capacity, bool verbose) {
+    uint32_t info[4];
+    status.sync(XCL_BO_SYNC_BO_FROM_DEVICE, sizeof(info), 0);
+    status.read(info, sizeof(info), 0);
+    const bool cold = launches == 0;
+    const bool valid = info[0] == Success && info[1] == plan.header.commands &&
+        info[2] == (cold ? plan.header.pinned : 0) && info[3] == capacity;
+    if (verbose || !valid)
+      std::fprintf(stderr, "CU %u %s status=%u pc=%u pinned_load=%u capacity=%u\n",
+          id, cold ? "cold" : "warm", info[0], info[1], info[2], info[3]);
+    require(valid, "unexpected NPU status");
+    ++launches;
+    size_t start = 0;
+    for (const Region &out : plan.outputs) {
+      arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE, out.size(), out.offset());
+      arena.read(heads.data() + start, out.size(), out.offset());
+      start += out.size() / 4;
+    }
+  }
+};
+
+struct Options {
+  bool probe, benchmark;
+  unsigned warmup, runs, workers;
+};
+
+unsigned number(const char *value, unsigned min, unsigned max) {
+  const std::string text(value);
+  require(!text.empty() && text.size() <= 6 &&
+      text.find_first_not_of("0123456789") == std::string::npos, "expected a decimal count");
+  const auto n = std::stoul(text);
+  require(n >= min && n <= max, "count out of range");
+  return static_cast<unsigned>(n);
+}
+
+void execute(const char *xclbin, const Words &program, const Words &images,
+    uint32_t capacity, const Options &options) {
+  const unsigned count = options.workers;
+  const auto plan = preflight(program, capacity);
+  const uint32_t bytes = program.size() * 4, size = plan.input.size();
+  require(images.size() * 4 == (options.probe ? 2ULL : 1ULL) * size, "incorrect input length");
+  xrt::device device(0);
+  const auto uuid = device.load_xclbin(xclbin);
+  std::vector<Worker> units;
+  units.reserve(count);
+  for (unsigned i = 0; i < count; ++i)
+    units.emplace_back(device, uuid, i + 1, plan);
+  const auto group = units.front().kernel.group_id(0);
+  for (auto &unit : units)
+    require(unit.kernel.group_id(0) == group, "CUs need shared program memory");
+  xrt::bo code(device, bytes, group);
+  code.write(program.data(), bytes, 0);
+  code.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  std::fprintf(stderr, "Program %u bytes uploaded once, %u CU(s), %u bytes in per frame\n",
+      bytes, count, size);
+
+  Words results[2];
+  const uint64_t tag = (uint64_t(Clock::now().time_since_epoch().count()) & ~Reload) | 1;
+  // A batch submits all active CUs before waiting. Its latency includes
+  // both directions of BO synchronization, including the status record.
+  auto batch = [&](unsigned active, unsigned round, bool verbose) {
+    const auto start = Clock::now();
+    std::vector<xrt::run> runs;
+    runs.reserve(active);
+    for (unsigned i = 0; i < active; ++i) {
+      const unsigned frame = options.probe ? i ^ round : 0;
+      const auto *src = images.data() + frame * (size / 4);
+      units[i].arena.write(src, size, plan.input.offset());
+      units[i].arena.sync(XCL_BO_SYNC_BO_TO_DEVICE, size, plan.input.offset());
+    }
+    unsigned completed = 0;
+    try {
+      for (unsigned i = 0; i < active; ++i) {
+        auto &unit = units[i];
+        runs.emplace_back(unit.kernel(code, unit.arena, unit.status, bytes,
+            plan.header.ddr, unit.launches ? tag : tag | Reload));
+      }
+      for (auto &run : runs) {
+        const auto state = run.wait(60000);
+        require(state == ERT_CMD_STATE_COMPLETED, "XRT state " + std::to_string(int(state)));
+        ++completed;
+      }
+    } catch (...) {
+      // Keep all BOs alive while aborting outstanding commands.
+      for (size_t i = completed; i < runs.size(); ++i)
+        runs[i].abort();
+      throw;
+    }
+    for (unsigned i = 0; i < active; ++i)
+      units[i].collect(plan, i + 1, capacity, verbose);
+    const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    for (unsigned i = 0; i < active; ++i) {
+      auto &saved = results[options.probe ? i ^ round : 0];
+      if (saved.empty())
+        saved = units[i].heads;
+      else
+        require(saved == units[i].heads, "inconsistent heads for the same frame");
+    }
+    return ms;
+  };
+
+  const auto cold = batch(count, 0, true);
+  std::fprintf(stderr, "Cold batch %u frame(s) %.3f ms\n", count, cold);
+  if (options.probe)
+    batch(count, 1, true);
+  if (options.benchmark) {
+    for (unsigned i = 0; i < options.warmup; ++i)
+      batch(count, 0, false);
+    std::vector<double> samples;
+    double total = 0;
+    for (unsigned done = 0; done < options.runs;) {
+      const unsigned active = std::min(count, options.runs - done);
+      const auto elapsed = batch(active, 0, false);
+      samples.push_back(elapsed);
+      total += elapsed;
+      done += active;
+    }
+    std::sort(samples.begin(), samples.end());
+    auto percentile = [&](unsigned percent) {
+      return samples[(samples.size() * percent + 99) / 100 - 1];
+    };
+    std::fprintf(stderr, "YOLO_BENCHMARK runs=%u warmup=%u inflight=%u batches=%zu "
+        "total_ms=%.3f fps=%.3f batch_p50_ms=%.3f batch_p95_ms=%.3f\n",
+        options.runs, options.warmup, count, samples.size(), total,
+        1000.0 * options.runs / total, percentile(50), percentile(95));
+  }
+  std::ofstream out("heads.i8", std::ios::binary);
+  for (unsigned i = 0; i < (options.probe ? 2U : 1U); ++i)
+    out.write(reinterpret_cast<const char *>(results[i].data()), results[i].size() * 4);
+  out.close();
+  require(out.good(), "failed to write heads");
+  std::fprintf(stderr, "%zu bytes of heads + 16 bytes of status per frame\n", results[0].size() * 4);
+}
+} // namespace
+
+int main(int argc, char **argv) try {
+  require(argc == 7 || argc == 10,
+      "usage: npu_runner xclbin program images 256|512 1|2 run|probe|benchmark [warmup runs workers]");
+  const std::string kib = argv[4], mode = argv[6];
+  require(kib == "256" || kib == "512", "bad firmware SRAM capacity");
+  const unsigned available = number(argv[5], 1, 2);
+  Options options{mode == "probe", mode == "benchmark", 0, 1, mode == "probe" ? available : 1};
+  require((options.benchmark && argc == 10) ||
+          ((options.probe || mode == "run") && argc == 7), "bad runner mode or argument count");
+  if (options.benchmark) {
+    options.warmup = number(argv[7], 0, 999999);
+    options.runs = number(argv[8], 1, 999999);
+    options.workers = number(argv[9], 1, available);
+    require(options.workers <= options.runs, "too few frames for requested concurrency");
+  }
+  execute(argv[1], load(argv[2]), load(argv[3]), kib == "256" ? 262144 : 524288, options);
+  return 0;
+} catch (const std::exception &e) {
+  std::fprintf(stderr, "NPU runner failed: %s\n", e.what());
+  return 1;
+}

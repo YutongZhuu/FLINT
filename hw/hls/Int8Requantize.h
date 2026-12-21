@@ -1,5 +1,5 @@
-#ifndef MYACCEL_INT8_REQUANTIZE_H
-#define MYACCEL_INT8_REQUANTIZE_H
+#ifndef FLINT_INT8_REQUANTIZE_H
+#define FLINT_INT8_REQUANTIZE_H
 
 #include <stdint.h>
 
@@ -7,7 +7,7 @@
 #include <ap_int.h>
 #endif
 
-namespace myaccel_int8 {
+namespace flint_int8 {
 
 // Return |value| without overflowing when value is INT64_MIN.
 static inline uint64_t unsignedMagnitude(int64_t value) {
@@ -188,6 +188,6 @@ static inline bool isPositiveNormalMultiplier(uint32_t bits) {
   return (bits >> 31) == 0 && exponent != 0 && exponent != 0xffU;
 }
 
-} // namespace myaccel_int8
+} // namespace flint_int8
 
 #endif

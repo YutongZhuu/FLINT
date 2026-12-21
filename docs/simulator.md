@@ -1,11 +1,10 @@
 # FLINT instruction set and simulator
 
-The experimental compiler lowers the calibrated YOLOv5n graph to one
+The compiler lowers the calibrated YOLOv5n graph to one
 serial command stream per image. The interpreter takes an INT8 image and
 the program, then returns three packed INT8 detection heads. Only the host
-quantizer and the detection decoder run outside that stream. The existing
-KV260 firmware and ONNX-MLIR build are unchanged. A future command processor
-and vector unit would be needed to execute this program on the FPGA.
+quantizer and the detection decoder run outside that stream. The
+[FPGA command processor](npu-hardware.md) consumes the same program.
 
 ## Run locally
 
@@ -13,7 +12,7 @@ From the repository root with Python 3, NumPy and ONNX Runtime managed by Make
 
 ```sh
 make simulate
-make test-sim
+make test
 make sim-sweep
 make simulate SIM_ARGS='--kib 512 --rows 32 --order chain --policy reuse --out build/npu/512'
 make sim-sweep SIM_ARGS='--sizes 256 512 --pins 0 4 8 16 32 48 64 128 256 --out build/npu/weights'
@@ -21,9 +20,9 @@ make sim-sweep SIM_ARGS='--sizes 256 512 --pins 0 4 8 16 32 48 64 128 256 --out 
 
 `make simulate` writes into `build/npu/`. It checks the three INT8 heads of
 the original model and compares every decoded float with ONNX Runtime.
-The decoder receives only the simulator's heads. `make test-sim` also
-builds the native MAC with a C++17 compiler and checks each tiled
-convolution's output and four logical port counts. No board is required.
+The decoder receives only the simulator's heads. `make test` also
+builds the native kernel and checks each tiled convolution and its
+logical memory requests. No board is required.
 
 | File | Contents |
 | --- | --- |
@@ -51,9 +50,9 @@ every schedule and check both the raw heads and the decoded output.
 
 Each frame uploads 1,228,800 image bytes and downloads 2,142,000 bytes
 across the three heads. The modeled **3,370,800 host bytes** exclude the
-one-time program upload. This boundary is the same across schedules. The
-[mac-v3 runtime](residency.md) still needs 10,743,600 warm host bytes with
-compatible port groups because the CPU runs intermediate operations.
+one-time program upload. This boundary is the same across schedules. The runner
+also reads 16 bytes of status per frame. The previous per-layer
+implementation required 10,743,600 warm host bytes on the same graph.
 
 The table reports **logical DDR requests** in decimal MB per frame for the
 new instruction stream. Each entry is the lowest traffic in the indicated
@@ -95,8 +94,8 @@ or whether a configuration fits after routing.
 
 ## Lowering and scheduling
 
-1. [Lowering](../scripts/npu/lower.py) reuses the existing static
-   [MAC planner](../scripts/yolo/plan_mac.py). It preserves the original
+1. [Lowering](../scripts/npu/lower.py) uses the static
+   [QDQ normalization pass](../scripts/npu/qdq.py). It preserves the original
    convolution quantizer and 49 SiLU tables. Four unary maps cover two
    requantizations and two calibrations of a shared SiLU. Seven residual
    operations each fold in one more SiLU. All 57 activations therefore

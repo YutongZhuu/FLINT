@@ -1,4 +1,4 @@
-"""Compile, inspect, replay or sweep experimental FLINT programs."""
+"""Compile, inspect, replay or sweep FLINT programs."""
 import argparse
 import csv
 import json
@@ -79,10 +79,14 @@ def compile_program(args):
                     pin=args.pin * 1024)
     data = save(plan, args.out)
     print(json.dumps(summary(plan), indent=2))
+    if args.host:
+        from .host import export
+        export(model, graph, args.out)
     if args.verify:
         shape = (1, *graph.shapes[graph.image])
         image = np.fromfile(args.verify, np.float32).reshape(shape)
-        x, heads, decoded = Reference(model, graph).check(data, image)
+        ref = Reference(model, graph)
+        x, heads, decoded = ref.check(data, image)
         x.tofile(args.out / "image.i8")
         save_outputs(args.out, heads)
         decoded.tofile(args.out / "output.bin")
@@ -153,6 +157,8 @@ def main():
     build.add_argument("--rows", type=nonnegative, default=64, help="maximum tile height, 0 disables tiling")
     build.add_argument("--order", choices=["graph", "chain"], default="graph")
     build.add_argument("--policy", choices=["first", "reuse"], default="first")
+    build.add_argument("--host", action="store_true",
+                       help="export the input quantizer, output decoder and probe reference")
     build.set_defaults(action=compile_program)
 
     explore = sub.add_parser("sweep", help="compare schedules by logical external traffic")
