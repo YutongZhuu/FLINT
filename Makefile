@@ -35,13 +35,13 @@ build $(inference): .venv/.onnxruntime
 	@./scripts/flint.sh $@ $(SIM_ARGS)
 
 test: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so build/npu/runner
-	.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
+	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 
 simulate: build/bus-input.bin .venv/.onnxruntime
-	.venv/bin/python -m scripts.npu compile --verify build/bus-input.bin $(SIM_ARGS)
+	@.venv/bin/python -m scripts.npu compile --verify build/bus-input.bin $(SIM_ARGS)
 
 sim-sweep: .venv/.onnxruntime
-	.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
+	@.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
 
 kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h
 native_flags := -O3 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-label
@@ -71,4 +71,4 @@ build/npu/runner: driver/npu_runner.cpp $(kernel) build/npu/second.o $(wildcard 
 
 build/bus-input.bin: samples/bus.jpg scripts/yolo/preprocess_yolo.py .venv/.requirements
 	@mkdir -p build
-	.venv/bin/python scripts/yolo/preprocess_yolo.py $< $@
+	@.venv/bin/python scripts/yolo/preprocess_yolo.py $< $@

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from pathlib import Path
+from shlex import quote
 
 import numpy as np
 from PIL import Image
@@ -71,10 +72,14 @@ def main():
     top = (640 - round(h * scale)) // 2
     boxes[:, [0, 2]] = np.clip((boxes[:, [0, 2]] - left) / scale, 0, w)
     boxes[:, [1, 3]] = np.clip((boxes[:, [1, 3]] - top) / scale, 0, h)
+    print(f"FLINT_DETECTIONS count={len(classes)}")
     for cls, score, box in zip(classes, scores, boxes):
-        coords = ", ".join(f"{v:.1f}" for v in box)
-        print(f"{NAMES[cls]:12s} {score:.4f} box=[{coords}]")
+        coords = ",".join(f"{v:.1f}" for v in box)
+        print(f"FLINT_DETECTION class_id={cls} label={quote(NAMES[cls])} score={score:.4f} box_xyxy={coords}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"FLINT_ERROR stage=postprocess {exc}") from exc

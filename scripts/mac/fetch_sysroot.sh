@@ -56,12 +56,12 @@ found = {}
 for pocket in pockets:
     for component in components:
         url = f"{mirror}/dists/{pocket}/{component}/binary-arm64/Packages.gz"
-        print(f"[index] {url}", file=sys.stderr)
+        print(f"FLINT_INFO stage=sysroot Index {url}", file=sys.stderr)
         try:
             with urllib.request.urlopen(url) as r:
                 data = gzip.decompress(r.read()).decode("utf-8", errors="replace")
         except Exception as e:
-            print(f"warning: could not read {url}: {e}", file=sys.stderr)
+            print(f"FLINT_WARN stage=sysroot Could not read {url}: {e}", file=sys.stderr)
             continue
         for stanza in parse_packages(data):
             name = stanza.get("Package")
@@ -70,7 +70,7 @@ for pocket in pockets:
 
 missing = [p for p in wanted if p not in found]
 if missing:
-    raise SystemExit(f"missing packages in Ubuntu ports index: {', '.join(missing)}")
+    raise SystemExit(f"FLINT_ERROR stage=sysroot Missing packages in Ubuntu ports index: {', '.join(missing)}")
 
 for name in wanted:
     pocket, stanza = found[name]
@@ -78,15 +78,15 @@ for name in wanted:
     version = stanza.get("Version", "?")
     url = f"{mirror}/{filename}"
     out = os.path.join(deb_dir, os.path.basename(filename))
-    print(f"[download] {name} {version} from {pocket}")
+    print(f"FLINT_INFO stage=sysroot Package {name} {version} from {pocket}")
     if os.path.exists(out) and os.path.getsize(out) == int(stanza.get("Size", "0")):
-        print(f"  cached {out}")
+        print(f"FLINT_INFO stage=sysroot Cached {out}")
         continue
     urllib.request.urlretrieve(url, out)
 PY
 
 for deb in "$deb_dir"/*.deb; do
-  echo "[unpack] $(basename "$deb")"
+  echo "FLINT_INFO stage=sysroot Unpack $(basename "$deb")"
   tmp=$(mktemp -d)
   (
     cd "$tmp"
@@ -96,6 +96,5 @@ for deb in "$deb_dir"/*.deb; do
   rm -rf "$tmp"
 done
 
-echo
-echo "sysroot ready: $sysroot"
-echo "Use make build to cross-compile for the KV260."
+printf 'FLINT_OUTPUT stage=sysroot path=%q\n' "$sysroot"
+echo "FLINT_INFO stage=sysroot Use make build to cross-compile for the KV260."

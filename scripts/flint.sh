@@ -10,15 +10,27 @@ if [[ -f .env ]]; then
 fi
 set -u
 
+fail() {
+  echo "FLINT_ERROR stage=$action $2" >&2
+  exit "$1"
+}
+
 require() {
   local name missing=""
   for name in "$@"; do
     [[ ${!name:-} =~ [^[:space:]] ]] || missing+=" $name"
   done
   if [[ -n $missing ]]; then
-    echo "Set$missing in .env or the environment (see .env.example)." >&2
-    exit 2
+    fail 2 "Set$missing in .env or the environment (see .env.example)."
   fi
+}
+
+compile_bundle() {
+  local stage=$1
+  shift
+  # Only advertise the final path after the staged files have been published.
+  .venv/bin/python -m scripts.npu compile --kib "${SRAM_KIB:-256}" "$@" --host --out "$stage" |
+    sed '/^FLINT_OUTPUT stage=compile /d'
 }
 
 action=$1
@@ -63,15 +75,15 @@ FLINT_SETUP"
   run-local|build) ;;
   hls-build)
     [[ ${SRAM_KIB:-256} =~ ^(256|512)$ && ${CUS:-2} =~ ^[12]$ ]] ||
-      { echo "Use SRAM_KIB=256 or 512 and CUS=1 or 2." >&2; exit 2; }
+      fail 2 "Use SRAM_KIB=256 or 512 and CUS=1 or 2."
     require VITIS_HOST VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO
     for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO; do
-      [[ ${!name} == /* ]] || { echo "$name must be an absolute path on the Vitis server." >&2; exit 2; }
+      [[ ${!name} == /* ]] || fail 2 "$name must be an absolute path on the Vitis server."
     done
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
   hls-deploy|probe|run|benchmark|profile) require KV260_HOST ;;
-  *) echo "Unknown action: $action. See make help." >&2; exit 2 ;;
+  *) fail 2 "Unknown action. See make help." ;;
 esac
 
 export COPYFILE_DISABLE=1
@@ -95,7 +107,7 @@ case "$action" in
       mkdir -p flint/hls
       cd flint/hls
       exec 9>lock
-      flock -n 9 || { echo "HLS is busy. See make hls-logs." >&2; exit 1; }
+      flock -n 9 || { echo "FLINT_ERROR stage=hls-build HLS is busy. See make hls-logs." >&2; exit 1; }
       stage=$(mktemp -d upload.XXXXXX)
       trap "rm -rf \"$stage\"" EXIT
       tar -xzf - -C "$stage"
@@ -106,23 +118,23 @@ case "$action" in
       nohup bash scripts/vitis/build.sh </dev/null >build.log 2>&1 &
       echo $! >pid' < "$tmp/sources.tar.gz"
     touch build/.hls-pending
-    echo "HLS started. Use make hls-logs to follow it and make hls-fetch when done."
+    echo "FLINT_INFO stage=hls-build Started. Use make hls-logs to follow it and make hls-fetch when done."
     ;;
   hls-logs)
     ssh -- "$VITIS_HOST" 'set -e
-      test -f flint/hls/job/pid || { echo "Run make hls-build first." >&2; exit 1; }
+      test -f flint/hls/job/pid || { echo "FLINT_ERROR stage=hls-logs Run make hls-build first." >&2; exit 1; }
       cd flint/hls/job
       tail -n 80 -f --pid="$(cat pid)" build.log
-      test -f complete || { echo "HLS build failed." >&2; exit 1; }'
+      test -f complete || { echo "FLINT_ERROR stage=hls-logs HLS build failed." >&2; exit 1; }'
     ;;
   hls-fetch)
     ssh -- "$VITIS_HOST" 'set -e
-      test -f flint/hls/job/pid || { echo "Run make hls-build first." >&2; exit 1; }
+      test -f flint/hls/job/pid || { echo "FLINT_ERROR stage=hls-fetch Run make hls-build first." >&2; exit 1; }
       cd flint/hls
       exec 9>lock
-      flock -n 9 || { echo "HLS is still running. See make hls-logs." >&2; exit 1; }
+      flock -n 9 || { echo "FLINT_ERROR stage=hls-fetch HLS is still running. See make hls-logs." >&2; exit 1; }
       cd job
-      test -f complete || { echo "HLS build failed. See make hls-logs." >&2; exit 1; }
+      test -f complete || { echo "FLINT_ERROR stage=hls-fetch HLS build failed. See make hls-logs." >&2; exit 1; }
       tar -czf - -C result .' > "$tmp/result.tar.gz"
     tar -xzf "$tmp/result.tar.gz" -C "$tmp"
     cp scripts/kv260/install.sh "$tmp/firmware/"
@@ -131,18 +143,18 @@ case "$action" in
     mv "$tmp/reports" build/reports
     mv "$tmp/firmware.tar.gz" build/firmware.tar.gz
     rm -f build/.hls-pending
-    echo "Firmware ready in build/firmware.tar.gz. Use make hls-deploy to activate it."
+    echo "FLINT_OUTPUT stage=hls-fetch path=build/firmware.tar.gz"
+    echo "FLINT_INFO stage=hls-fetch Use make hls-deploy to activate the firmware."
     ;;
   hls-deploy)
     [[ ! -e build/.hls-pending && -s build/firmware.tar.gz ]] ||
-      { echo "Run make hls-fetch before deploying firmware." >&2; exit 2; }
+      fail 2 "Run make hls-fetch before deploying firmware."
     # Keep binary data off the PTY. Never retry a failed activation.
     if ssh -T -- "$KV260_HOST" 'test -x /usr/local/sbin/flint-hls-deploy'; then
       exec ssh -T -- "$KV260_HOST" 'sudo -n /usr/local/sbin/flint-hls-deploy && xbutil examine' \
         < build/firmware.tar.gz
     elif [[ $? != 1 ]]; then
-      echo "Could not check the KV260 deployment helper." >&2
-      exit 1
+      fail 1 "Could not check the KV260 deployment helper."
     fi
     ssh -- "$KV260_HOST" 'set -e
       mkdir -p flint
@@ -158,39 +170,38 @@ case "$action" in
     ssh -t -- "$KV260_HOST" 'cd flint/firmware && bash install.sh'
     ;;
   build)
-    .venv/bin/python -m scripts.npu compile --kib "${SRAM_KIB:-256}" "$@" --host --out "$tmp/runtime"
+    compile_bundle "$tmp/runtime" "$@"
     export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
     export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
     AARCH64_OUT_DIR="$tmp/runtime" ./scripts/mac/cross_compile.sh
     if [[ -d build/kv260 ]]; then mv build/kv260 "$tmp/previous"; fi
     mv "$tmp/runtime" build/kv260
-    echo "Compiled program, host graphs and Arm runner in build/kv260"
+    echo "FLINT_OUTPUT stage=build path=build/kv260"
     ;;
   run-local|probe|run|benchmark|profile)
-    [[ ${CPU:-0} == 0 ]] || { echo "Use make run-local for native inference." >&2; exit 2; }
+    [[ ${CPU:-0} == 0 ]] || fail 2 "Use make run-local for native inference."
     warmup=${WARMUP:-1}
     runs=${RUNS:-10}
     workers=1
     if [[ $action == benchmark || $action == profile ]]; then
       [[ $warmup =~ ^[0-9]{1,6}$ && $runs =~ ^[1-9][0-9]{0,5}$ && ${ASYNC:-0} =~ ^[01]$ ]] ||
-        { echo "Use WARMUP=0..999999, RUNS=1..999999 and ASYNC=0 or 1." >&2; exit 2; }
+        fail 2 "Use WARMUP=0..999999, RUNS=1..999999 and ASYNC=0 or 1."
       if [[ ${ASYNC:-0} == 1 ]]; then
-        [[ $runs -ge 2 ]] || { echo "ASYNC=1 requires RUNS >= 2." >&2; exit 2; }
+        [[ $runs -ge 2 ]] || fail 2 "ASYNC=1 requires RUNS >= 2."
         workers=2
       fi
     fi
     bundle=$PWD/build/kv260
     if [[ $action != run-local && ! -x $bundle/npu_runner ]]; then
-      echo "Run make build to compile the program and Arm runner." >&2
-      exit 2
+      fail 2 "Run make build to compile the program and Arm runner."
     fi
     # An explicit schedule overrides the compiled program just for this run.
     if [[ $action == run-local || $# -gt 0 ]]; then
       bundle="$tmp/program"
-      .venv/bin/python -m scripts.npu compile --kib "${SRAM_KIB:-256}" "$@" --host --out "$bundle"
+      compile_bundle "$bundle" "$@"
     fi
     result=$(mktemp -d "$PWD/build/run.XXXXXX")
-    echo "Results in $result"
+    printf 'FLINT_OUTPUT stage=%s path=%q\n' "$action" "$result"
     cp "$bundle"/{program.flint,commands.txt,plan.json,traffic.csv} "$result/"
     image=${IMAGE:-samples/bus.jpg}
     .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$result/input.bin"
@@ -199,7 +210,7 @@ case "$action" in
     .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" ${options[@]+"${options[@]}"}
     if [[ $action == run-local ]]; then
       runner=$PWD/build/npu/runner
-      (cd "$result" && "$runner" native program.flint images.i8 512 1 run) 2>&1 | tee "$result/run.log"
+      (cd "$result" && "$runner" native program.flint images.i8 512 1 run) 2>&1 | tee "$result/run.log" >&2
     else
       printf '%s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" > "$tmp/request"
       tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
@@ -212,8 +223,12 @@ case "$action" in
           bash run.sh' | tar -xzf - -C "$result"
     fi
     if [[ $action == benchmark || $action == profile ]]; then
-      grep -q "^YOLO_BENCHMARK runs=$runs .* inflight=$workers " "$result/run.log" ||
-        { echo "Missing requested benchmark results." >&2; exit 1; }
+      batches=$(( (runs + workers - 1) / workers ))
+      expected="runs=$runs warmup=$((10#$warmup)) inflight=$workers batches=$batches"
+      number='[0-9]+[.][0-9]+'
+      metrics="total_ms=$number fps=$number batch_p50_ms=$number batch_p95_ms=$number"
+      grep -Eq "^FLINT_BENCHMARK $expected $metrics$" "$result/run.log" ||
+        fail 1 "Missing or invalid benchmark results. Run make build to refresh the runner."
     fi
     .venv/bin/python -m scripts.npu.host finish "$bundle" "$result" ${options[@]+"${options[@]}"}
     .venv/bin/python scripts/yolo/postprocess_yolo.py "$image" "$result/output.bin"

@@ -5,24 +5,24 @@ runtime=$PWD
 fw=/lib/firmware/xilinx/flint
 read -r mode abi kib cus < "$fw/build-info"
 [[ $abi == npu-v1 && $kib =~ ^(256|512)$ && $cus =~ ^[12]$ ]] ||
-  { echo "Expected FLNT v1 firmware. Build and deploy it first." >&2; exit 2; }
+  { echo "FLINT_ERROR stage=runner Expected FLNT v1 firmware. Build and deploy it first." >&2; exit 2; }
 unset XCL_EMULATION_MODE XRT_INI_PATH
 read -r action warmup runs workers < request
 command=("$runtime/npu_runner" "$fw/flint.xclbin" "$runtime/program.flint" "$runtime/images.i8" "$kib" "$cus")
 case "$action" in
   run|probe) command+=("$action") ;;
   benchmark|profile)
-    [[ $workers -le $cus ]] || { echo "ASYNC=1 requires two CUs." >&2; exit 2; }
+    [[ $workers -le $cus ]] || { echo "FLINT_ERROR stage=runner ASYNC=1 requires two CUs." >&2; exit 2; }
     command+=(benchmark "$warmup" "$runs" "$workers")
     ;;
-  *) echo "Unknown action $action" >&2; exit 2 ;;
+  *) echo "FLINT_ERROR stage=runner Unknown action $action" >&2; exit 2 ;;
 esac
 if [[ $action == profile ]]; then
   case "$mode" in
     0) export XRT_INI_PATH="$runtime/xrt-host-profile.ini" ;;
     1|counters) export XRT_INI_PATH="$runtime/xrt-counters.ini" ;;
     trace) export XRT_INI_PATH="$runtime/xrt-profile.ini" ;;
-    *) echo "Unknown profiling mode $mode" >&2; exit 2 ;;
+    *) echo "FLINT_ERROR stage=runner Unknown profiling mode $mode" >&2; exit 2 ;;
   esac
   command=(/usr/bin/time -v "${command[@]}")
 fi
@@ -38,13 +38,13 @@ fi
 if [[ $action == profile ]]; then
   mv heads.i8 ..
   [[ -s xrt.run_summary && ( -s summary.csv || -s profile_summary.csv ) ]] ||
-    { echo "Missing XRT summary" >&2; exit 1; }
+    { echo "FLINT_ERROR stage=runner Missing XRT summary" >&2; exit 1; }
   if [[ $mode == trace ]]; then
     awk '/^EVENTS$/ { events=1; next } /^DEPENDENCIES$/ { events=0 }
          events && NF { found=1 } END { exit !found }' device_trace_*.csv ||
-      { echo "Missing XRT device trace events" >&2; exit 1; }
+      { echo "FLINT_ERROR stage=runner Missing XRT device trace events" >&2; exit 1; }
   elif [[ ! -s native_trace.csv && ! -s timeline_trace.csv ]]; then
-    echo "Missing XRT host trace" >&2
+    echo "FLINT_ERROR stage=runner Missing XRT host trace" >&2
     exit 1
   fi
 fi

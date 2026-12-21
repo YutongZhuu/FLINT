@@ -9,11 +9,11 @@ output=$2
 dtg_repo=$DEVICE_TREE_REPO
 
 if [[ ! "$app_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-  echo "error: invalid KV260_APP_NAME: $app_name" >&2
+  echo "FLINT_ERROR stage=overlay invalid KV260_APP_NAME: $app_name" >&2
   exit 2
 fi
 if [ ! -f "$xsa_input" ]; then
-  echo "error: linked XSA not found: $xsa_input" >&2
+  echo "FLINT_ERROR stage=overlay linked XSA not found: $xsa_input" >&2
   exit 2
 fi
 
@@ -53,11 +53,11 @@ EOF
 
 generated_dts=$(find "$KV260_DTG_OUT" -type f -name pl.dtsi -print -quit)
 if [ -z "$generated_dts" ] || [ ! -s "$generated_dts" ]; then
-  echo "error: XSCT did not generate a non-empty pl.dtsi" >&2
+  echo "FLINT_ERROR stage=overlay XSCT did not generate a non-empty pl.dtsi" >&2
   exit 1
 fi
 if ! grep -q 'firmware-name' "$generated_dts"; then
-  echo "error: generated pl.dtsi has no firmware-name property" >&2
+  echo "FLINT_ERROR stage=overlay generated pl.dtsi has no firmware-name property" >&2
   exit 1
 fi
 
@@ -68,7 +68,7 @@ sed -E \
 
 dtc -@ -I dts -O dtb -o "$output" "$patched_dts"
 if [ ! -s "$output" ]; then
-  echo "error: dtc did not produce a non-empty DTBO: $output" >&2
+  echo "FLINT_ERROR stage=overlay dtc did not produce a non-empty DTBO: $output" >&2
   exit 1
 fi
 
@@ -80,12 +80,10 @@ verification_dts=$temporary_dir/verify.dts
 dtc -Wno-interrupts_property -I dtb -O dts \
   -o "$verification_dts" "$output"
 if ! grep -Fq "firmware-name = \"$app_name.bit.bin\"" "$verification_dts"; then
-  echo "error: compiled DTBO firmware-name verification failed" >&2
+  echo "FLINT_ERROR stage=overlay compiled DTBO firmware-name verification failed" >&2
   exit 1
 fi
 
 cp "$patched_dts" "$output_dir/$app_name.dts"
 
-printf 'Generated %s\n' "$output"
-printf 'Source XSA: %s\n' "$xsa_input"
-printf 'Firmware name: %s.bit.bin\n' "$app_name"
+printf 'FLINT_OUTPUT stage=overlay path=%q xsa=%q firmware=%s.bit.bin\n' "$output" "$xsa_input" "$app_name"

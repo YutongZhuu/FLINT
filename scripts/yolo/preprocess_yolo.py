@@ -10,7 +10,10 @@ p.add_argument("image", type=Path)
 p.add_argument("output", type=Path)
 args = p.parse_args()
 
-image = Image.open(args.image).convert("RGB")
+try:
+    image = Image.open(args.image).convert("RGB")
+except OSError as exc:
+    raise SystemExit(f"FLINT_ERROR stage=preprocess {exc}") from exc
 w, h = image.size
 scale = min(640 / w, 640 / h)
 nw, nh = round(w * scale), round(h * scale)
@@ -24,4 +27,4 @@ left, top = (640 - nw) // 2, (640 - nh) // 2
 canvas.paste(resized, (left, top))
 array = np.asarray(canvas, dtype=np.float32) / 255.0
 array.transpose(2, 0, 1)[None].tofile(args.output)
-print(f"original={w}x{h} resized={nw}x{nh} pad=({left},{top}) scale={scale}")
+print(f"FLINT_INPUT original={w}x{h} resized={nw}x{nh} pad_left={left} pad_top={top} scale={scale:.9g}")

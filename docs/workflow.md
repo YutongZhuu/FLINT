@@ -116,6 +116,29 @@ defaults plus the supplied arguments. Use `--kib 512` explicitly for a
 options also include `KV260_KERNEL_CLOCK_HZ` (default 100000000) and
 `VITIS_PROFILE`.
 
+## Reading FLINT output
+
+FLINT prefixes each record with `FLINT_<EVENT>`. Performance records use
+space-separated `key=value` fields. Times use milliseconds (`_ms`), routed
+slack uses nanoseconds (`_ns`) and transfer counts use bytes (`_bytes`).
+SRAM budgets use `_kib`. Paths and labels with spaces use shell quoting.
+For diagnostics, `FLINT_INFO`, `FLINT_WARN` and `FLINT_ERROR` give the stage
+and a human-readable message.
+
+| Record | What to check |
+| --- | --- |
+| `FLINT_OUTPUT` | The final path to the build, report or run directory |
+| `FLINT_PLAN`, `FLINT_COMPUTE`, `FLINT_SWEEP` | Schedule, MAC count and useful MACs per modeled DDR byte |
+| `FLINT_MEMORY`, `FLINT_TRAFFIC`, `FLINT_DDR`, `FLINT_SPILL`, `FLINT_SRAM` | Compiler estimates per frame. DDR totals include commands and constants. |
+| `FLINT_PROGRAM`, `FLINT_IO` | One-time program upload and per-frame input, head and status sizes |
+| `FLINT_CU`, `FLINT_BATCH` | Per-CU status and elapsed time for the cold batch and the probe's second batch |
+| `FLINT_VERIFY`, `FLINT_DETECTIONS`, `FLINT_DETECTION` | Correctness checks, detection count and individual boxes in original image pixels |
+
+The runner writes to stderr. Local and board runs save its output in
+`run.log` inside the run directory. On the board, stdout carries the
+result archive. Tools such as Vitis, XRT and GNU time keep their native
+output. The disassembler, JSON reports and CSV files keep their data formats.
+
 ## Benchmark and profile
 
 ```sh
@@ -131,11 +154,17 @@ It requires two CUs and at least two measured frames. `RUNS` counts total
 measured frames. An odd count ends with one frame. All frames use the same
 image and the runner checks each result against the first.
 
-`YOLO_BENCHMARK` reports aggregate FPS and median and p95 **batch**
+`FLINT_BENCHMARK` reports aggregate FPS and median and p95 **batch**
 latencies. Timing covers writes, synchronization, launch, completion and
-head readback. It excludes program setup, result comparison, SSH and Mac
+head readback. It excludes program setup, logging, result comparison, SSH and Mac
 preprocessing and decoding. For XRT counter totals include cold and warmup
 frames, giving `(1 + WARMUP) * inflight + RUNS` launches.
+
+Run `make build` once to refresh the Arm runner after updating the log format.
+No firmware change is required. To compare runs, extract the summary from
+each saved log with `grep -H '^FLINT_BENCHMARK ' build/run.*/run.log`.
+The fields are `runs`, `warmup`, `inflight`, `batches`, `total_ms`, `fps`,
+`batch_p50_ms` and `batch_p95_ms`. Throughput is `1000 * runs / total_ms`.
 
 `make profile` records native XRT calls and GNU time output. For device
 counters build with `make hls-build VITIS_PROFILE=counters` then fetch and

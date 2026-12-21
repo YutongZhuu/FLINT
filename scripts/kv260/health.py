@@ -3,9 +3,11 @@ from pathlib import Path
 import hashlib
 import os
 import re
+from shlex import quote
 import shutil
 import struct
 import subprocess
+import sys
 import uuid
 
 firmware = Path("/lib/firmware/xilinx/flint")
@@ -136,17 +138,19 @@ def libraries():
     return "board XRT library present"
 
 
-print(f"{os.uname().nodename}  {os.uname().release}  {os.uname().machine}")
-print(f"Free disk {shutil.disk_usage(Path.home()).free // 2**20} MiB")
+system = os.uname()
+print(f"FLINT_BOARD host={system.nodename} kernel={system.release} arch={system.machine} "
+      f"disk_free_bytes={shutil.disk_usage(Path.home()).free}")
 for line in Path("/proc/meminfo").read_text().splitlines():
     if line.startswith(("MemAvailable:", "CmaFree:")):
-        print(line)
+        key = "available" if line.startswith("MemAvailable:") else "cma_free"
+        print(f"FLINT_BOARD_MEMORY kind={key} size_bytes={int(line.split()[1]) * 1024}")
 failed = False
-for label, check in [("FPGA", active_app), ("XRT", xrt), ("Firmware", bundle),
-                     ("Overlay", live_overlay), ("Runtime", libraries)]:
+for label, check in [("fpga", active_app), ("xrt", xrt), ("firmware", bundle),
+                     ("overlay", live_overlay), ("runtime", libraries)]:
     try:
-        print(f"PASS {label}  {check()}")
+        print(f"FLINT_VERIFY stage=health check={label} status=pass detail={quote(check())}")
     except (OSError, ValueError, IndexError, struct.error, subprocess.SubprocessError) as error:
-        print(f"FAIL {label}  {error}")
+        print(f"FLINT_ERROR stage=health check={label} {error}", file=sys.stderr)
         failed = True
 raise SystemExit(int(failed))

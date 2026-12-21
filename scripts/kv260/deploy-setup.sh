@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sent over SSH by make hls-deploy-setup. Only the administrator runs this.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -7,11 +8,11 @@ install_deployer() {
   local helper=/usr/local/sbin/flint-hls-deploy rule=/etc/sudoers.d/flint-hls-deploy
   local parent
   [[ $EUID == 0 && ${SUDO_UID:-} =~ ^[1-9][0-9]*$ ]] ||
-    { echo "Run setup using sudo from the board deployment account." >&2; exit 1; }
+    { echo "FLINT_ERROR stage=hls-deploy-setup Run setup using sudo from the board deployment account." >&2; exit 1; }
   for parent in /usr/local /usr/local/sbin /etc/sudoers.d; do
     if [[ ! -d $parent || -L $parent || $(stat -c %u "$parent") != 0 ]] ||
         (( (8#$(stat -c %a "$parent") & 022) != 0 )); then
-      echo "Expected a root-owned directory without group or other write access at $parent" >&2
+      echo "FLINT_ERROR stage=hls-deploy-setup Expected a root-owned directory without group or other write access at $parent" >&2
       exit 1
     fi
   done
@@ -27,7 +28,7 @@ install_deployer() {
   chmod 0440 "$work/rule"
   visudo -cf "$work/rule"
   if [[ -e $rule ]] && ! cmp -s "$work/rule" "$rule"; then
-    echo "Refusing to replace an existing deployment rule for another account." >&2
+    echo "FLINT_ERROR stage=hls-deploy-setup Refusing to replace an existing deployment rule for another account." >&2
     exit 1
   fi
   install -T -o root -g root -m 0755 "$work/helper" "$helper"
@@ -36,5 +37,5 @@ install_deployer() {
     rm -f -- "$rule"
     exit 1
   fi
-  echo "Passwordless FLINT deployment configured for UID $SUDO_UID."
+  echo "FLINT_INFO stage=hls-deploy-setup Passwordless deployment configured for UID $SUDO_UID."
 }

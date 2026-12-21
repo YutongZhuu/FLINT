@@ -95,8 +95,9 @@ def deploy(stream):
 
 if __name__ == "__main__":
     if len(sys.argv) != 1 or os.geteuid() != 0:
-        sys.exit("Expected root and no arguments")
+        sys.exit("FLINT_ERROR stage=hls-deploy Expected root and no arguments")
     try:
         deploy(sys.stdin.buffer)
     except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as exc:
-        sys.exit(f"FLINT deployment failed: {exc}")
+        sys.exit(f"FLINT_ERROR stage=hls-deploy {exc}")
+    print("FLINT_INFO stage=hls-deploy Activated firmware.")

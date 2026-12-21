@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import asdict
 from itertools import product
 from pathlib import Path
+from shlex import quote
 
 import numpy as np
 
@@ -55,7 +56,7 @@ def save(plan, directory):
         for i, cmd in enumerate(p.commands):
             counts = traffic(cmd, p.constants, p.resident)
             writer.writerow([i, plan.origins[i], cmd.op.name, *(counts[k] for k in cols[3:])])
-    return data
+    return data, report["summary"]
 
 
 def save_outputs(folder, heads):
@@ -71,14 +72,31 @@ def load_model(path):
     return model, lower(model)
 
 
+def print_plan(args, stats):
+    print(f"FLINT_PLAN sram_kib={args.kib} pin_kib={args.pin} order={args.order} policy={args.policy} "
+          f"rows={args.rows} copy={int(args.copy)} commands={stats['commands']} "
+          f"pairs={stats['pairs']} tiles={stats['tiles']}")
+    print(f"FLINT_COMPUTE macs={stats['macs']} extra_macs={stats['extra_macs']} "
+          f"useful_mac_per_byte={stats['useful_mac_per_byte']:.3f}")
+    print(f"FLINT_MEMORY activation_peak_bytes={stats['activation_watermark']} "
+          f"pinned_bytes={stats['pinned']} ddr_arena_bytes={stats['ddr_arena']}")
+    print(f"FLINT_TRAFFIC ddr_bytes={stats['ddr_total']} ddr_cold_bytes={stats['ddr_cold']} "
+          f"host_input_bytes={stats['host_input']} host_output_bytes={stats['host_output']}")
+    print(f"FLINT_DDR activation_read_bytes={stats['ddr_read']} activation_write_bytes={stats['ddr_write']} "
+          f"constant_bytes={stats['constants']} command_bytes={stats['command_bytes']}")
+    print(f"FLINT_SPILL read_bytes={stats['spill_read']} write_bytes={stats['spill_write']}")
+    print(f"FLINT_SRAM read_bytes={stats['sram_read']} write_bytes={stats['sram_write']} "
+          f"pinned_read_bytes={stats['pinned_read']}")
+
+
 def compile_program(args):
     from .reference import Reference
     from .schedule import schedule
     model, graph = load_model(args.model)
     plan = schedule(graph, args.kib * 1024, args.rows, args.order, not args.copy, args.policy,
                     pin=args.pin * 1024)
-    data = save(plan, args.out)
-    print(json.dumps(summary(plan), indent=2))
+    data, stats = save(plan, args.out)
+    print_plan(args, stats)
     if args.host:
         from .host import export
         export(model, graph, args.out)
@@ -90,8 +108,8 @@ def compile_program(args):
         x.tofile(args.out / "image.i8")
         save_outputs(args.out, heads)
         decoded.tofile(args.out / "output.bin")
-        print(f"PASS {len(heads)} INT8 heads and {decoded.size:,} decoded values against ONNX Runtime")
-    print(f"Program and reports in {args.out}")
+        print(f"FLINT_VERIFY stage=simulate status=pass heads={len(heads)} decoded_values={decoded.size}")
+    print(f"FLINT_OUTPUT stage=compile path={quote(str(args.out))}")
 
 
 def sweep(args):
@@ -103,7 +121,6 @@ def sweep(args):
         image = np.fromfile(args.verify, np.float32).reshape(1, *graph.shapes[graph.image])
     args.out.mkdir(parents=True, exist_ok=True)
     results = []
-    print(" KiB  pin  order  policy  rows  tiles   MACs (M)   DDR (MB)   whole (MB)")
     for kib in args.sizes:
         variants = []
         for order, policy, rows, pin in product(("graph", "chain"), ("first", "reuse"), args.tiles, args.pins):
@@ -117,16 +134,18 @@ def sweep(args):
             variants.append(row)
         best = min(variants, key=lambda r: (r["ddr_total"], r["macs"], r["commands"]))
         whole = min(r["ddr_total"] for r in variants if not r["rows"])
-        print(f"{kib:4}  {best['pin']:3}  {best['order']:5}  {best['policy']:6}  {best['rows']:4}"
-              f"  {best['tiles']:5}  {best['macs']/1e6:9.2f}  {best['ddr_total']/1e6:9.3f}"
-              f"  {whole/1e6:11.3f}", flush=True)
+        print(f"FLINT_SWEEP sram_kib={kib} pin_kib={best['pin']} order={best['order']} "
+              f"policy={best['policy']} rows={best['rows']} copy={int(args.copy)} "
+              f"tiles={best['tiles']} macs={best['macs']} "
+              f"ddr_bytes={best['ddr_total']} whole_ddr_bytes={whole} "
+              f"useful_mac_per_byte={best['useful_mac_per_byte']:.3f}", flush=True)
     with (args.out / "sweep.csv").open("w", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=list(results[0]))
         writer.writeheader()
         writer.writerows(results)
-    print(f"{len(results)} schedules in {args.out / 'sweep.csv'}")
+    print(f"FLINT_OUTPUT stage=sweep schedules={len(results)} path={quote(str(args.out / 'sweep.csv'))}")
     if args.verify:
-        print("PASS every schedule against ONNX Runtime")
+        print(f"FLINT_VERIFY stage=sweep status=pass schedules={len(results)}")
 
 
 def replay(args):
@@ -134,7 +153,7 @@ def replay(args):
     shape = Program.decode(data).image.shape
     heads = run(data, np.fromfile(args.image, np.int8).reshape(shape))
     save_outputs(args.out, heads)
-    print(f"Wrote {len(heads)} INT8 outputs to {args.out}")
+    print(f"FLINT_OUTPUT stage=replay heads={len(heads)} path={quote(str(args.out))}")
 
 
 def inspect(args):
@@ -150,7 +169,7 @@ def nonnegative(value):
 
 def main():
     cli = argparse.ArgumentParser(prog="python -m scripts.npu", description=__doc__)
-    sub = cli.add_subparsers(required=True)
+    sub = cli.add_subparsers(required=True, dest="stage")
     build = sub.add_parser("compile", help="lower the INT8 graph to a program")
     build.add_argument("--kib", type=nonnegative, default=256, help="shared SRAM per worker in KiB")
     build.add_argument("--pin", type=nonnegative, default=0, help="KiB reserved for convolution constants")
@@ -188,7 +207,10 @@ def main():
         for options in (args.tiles, args.pins):
             if 0 not in options:
                 options.insert(0, 0)
-    args.action(args)
+    try:
+        args.action(args)
+    except (OSError, ValueError, AssertionError) as exc:
+        raise SystemExit(f"FLINT_ERROR stage={args.stage} {exc}") from exc
 
 
 if __name__ == "__main__":

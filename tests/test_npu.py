@@ -1,5 +1,11 @@
 """ISA, memory planner, native MAC and full quantized graph checks."""
 from dataclasses import replace
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -97,6 +103,27 @@ class TestYOLO(unittest.TestCase):
     def test_conv_requires_full_name(self):
         for domain, op in [("other", "conv_i8"), ("flint", "other")]:
             self.assertFalse(is_flint_conv(onnx.helper.make_node(op, ["x"], ["y"], domain=domain)))
+
+    def test_compiler_output(self):
+        cli = [sys.executable, "-m", "scripts.npu"]
+        with TemporaryDirectory(prefix="flint results ") as folder:
+            out = Path(folder)
+            result = subprocess.run([*cli, "compile", "--out", out], capture_output=True, text=True, check=True)
+            records = {}
+            for line in result.stdout.splitlines():
+                tag, *fields = shlex.split(line)
+                self.assertTrue(tag.startswith("FLINT_"))
+                records[tag] = dict(field.split("=", 1) for field in fields)
+            stats = json.loads((out / "plan.json").read_text())["summary"]
+            self.assertEqual(records["FLINT_OUTPUT"], {"stage": "compile", "path": folder})
+            self.assertEqual(int(records["FLINT_PLAN"]["commands"]), stats["commands"])
+            self.assertEqual(int(records["FLINT_TRAFFIC"]["ddr_bytes"]), stats["ddr_total"])
+            self.assertEqual(sum(map(int, records["FLINT_DDR"].values())), stats["ddr_total"])
+            self.assertEqual(float(records["FLINT_COMPUTE"]["useful_mac_per_byte"]), stats["useful_mac_per_byte"])
+            # Disassembly is a data stream and must remain free of log records.
+            listing = subprocess.check_output([*cli, "disasm", out / "program.flint"], text=True)
+            self.assertEqual(len(listing.splitlines()), stats["commands"])
+            self.assertTrue(listing.startswith("0000 LOAD"))
 
     def test_native_tiled(self):
         plan = schedule(self.graph, 256 * 1024, 64)

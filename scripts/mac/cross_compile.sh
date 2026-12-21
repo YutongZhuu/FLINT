@@ -13,7 +13,7 @@ gcc_toolchain=${AARCH64_GCC_TOOLCHAIN:-$sysroot/usr}
 target_lib_dir=${AARCH64_TARGET_LIB_DIR:-$sysroot/usr/lib/aarch64-linux-gnu}
 if [ -z "$sysroot" ]; then
   cat >&2 <<'EOF'
-error: AARCH64_SYSROOT is not set.
+FLINT_ERROR stage=build AARCH64_SYSROOT is not set.
 
 Set it to a Linux/aarch64 sysroot, for example:
 
@@ -26,7 +26,7 @@ EOF
 fi
 
 if [ ! -d "$sysroot" ]; then
-  echo "error: AARCH64_SYSROOT does not exist: $sysroot" >&2
+  echo "FLINT_ERROR stage=build AARCH64_SYSROOT does not exist: $sysroot" >&2
   exit 2
 fi
 
@@ -35,7 +35,7 @@ if [ -n "${AARCH64_GCC_LIB_DIR:-}" ]; then
 else
   gcc_lib_dir=$(find "$sysroot/usr/lib/gcc/aarch64-linux-gnu" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
   if [ -z "$gcc_lib_dir" ]; then
-    echo "error: could not find GCC runtime directory under $sysroot/usr/lib/gcc/aarch64-linux-gnu" >&2
+    echo "FLINT_ERROR stage=build could not find GCC runtime directory under $sysroot/usr/lib/gcc/aarch64-linux-gnu" >&2
     exit 2
   fi
 fi
@@ -60,7 +60,7 @@ if ! printf 'int main(void) { return 0; }\n' | \
   "$clang" "${target_flags[@]}" "$linker_flag" \
     -x c -Wl,--no-undefined -o "$out_dir/aarch64/probe" - >/dev/null 2>&1; then
   cat >&2 <<EOF
-error: clang cannot link a trivial $target program with this sysroot.
+FLINT_ERROR stage=build clang cannot link a trivial $target program with this sysroot.
 
 Check that AARCH64_SYSROOT points at a complete Linux/aarch64 sysroot and that
 lld is available. Current values:
@@ -104,7 +104,7 @@ fi
 
 if [ -z "$xrt_include_dir" ] || [ ! -f "$xrt_include_dir/xrt/xrt_bo.h" ]; then
   cat >&2 <<EOF
-error: XRT headers were not found.
+FLINT_ERROR stage=build XRT headers were not found.
 
 Set one of:
 
@@ -118,7 +118,7 @@ fi
 
 if [ -z "$xrt_lib_dir" ] || { [ ! -e "$xrt_lib_dir/libxrt_coreutil.so" ] && [ ! -e "$xrt_lib_dir/libxrt_coreutil.a" ]; }; then
   cat >&2 <<EOF
-error: libxrt_coreutil was not found.
+FLINT_ERROR stage=build libxrt_coreutil was not found.
 
 Set one of:
 
