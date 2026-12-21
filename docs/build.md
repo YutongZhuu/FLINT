@@ -36,8 +36,10 @@ for `my_conv_f32` in the LLVM IR. The [driver](../driver/yolo_driver.cpp) runs
 on `samples/bus.jpg`. Results go to `build/bus-myaccel.bin`.
 
 `make test-fusion` and `make mlir-build` use the calibrated quantize/dequantize
-graph in `models/yolov5n-int8.onnx`. The test expects 60 `my_conv_qdq_i8`
-calls with INT8 outputs and zero FP32 convolution fallbacks.
+graph in `models/yolov5n-int8.onnx`. The [planner](residency.md)
+creates a temporary model with explicit transfer decisions. The lowering
+test expects 60 `flint_conv_i8` calls with INT8 outputs and zero FP32
+convolution fallbacks.
 
 After a local run on macOS, `./scripts/yolo/profile_ops.sh` saves FP32 operation
 timings to `build/profile/`. Export `ONNX_MLIR_BIN` for a custom compiler

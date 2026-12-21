@@ -6,6 +6,22 @@
 #define FLINT_MAC_CU1 "mac_i8:{mac_i8_1}"
 #define FLINT_MAC_CU2 "mac_i8:{mac_i8_2}"
 #define FLINT_LINE_DEPTH 1024
+#define FLINT_SRAM_WORDS 65536
+
+// -1 selects the external port. Otherwise use a word offset in this CU's
+// persistent activation store. Stage copies an external input before use.
+static inline int flint_mac_region(int offset, uint32_t words) {
+  return offset == -1 || (offset >= 0 && offset < FLINT_SRAM_WORDS &&
+      words <= (uint32_t)(FLINT_SRAM_WORDS - offset));
+}
+
+static inline int flint_mac_layout(int src, uint32_t xwords, int dst,
+    uint32_t ywords, int stage) {
+  return flint_mac_region(src, xwords) && flint_mac_region(dst, ywords) &&
+      (stage == 0 || (stage == 1 && src >= 0)) &&
+      (src < 0 || dst < 0 || (uint32_t)src + xwords <= (uint32_t)dst ||
+          (uint32_t)dst + ywords <= (uint32_t)src);
+}
 
 // Shared by the C dispatcher, XRT and hardware. Bound all address arithmetic
 // before narrowing to 32-bit offsets. Other shapes use the host convolution.
@@ -40,7 +56,7 @@ extern "C" {
 void mac_i8(const uint32_t *x, const uint32_t *weight, const int32_t *bias,
     uint32_t *output, int n, int c, int h, int w, int m, int oh, int ow,
     int k, int left, int top, int sh, int sw, int x_zero, int w_zero,
-    uint32_t multiplier, int y_zero);
+    uint32_t multiplier, int y_zero, int src_offset, int dst_offset, int stage);
 
 #ifdef __cplusplus
 }

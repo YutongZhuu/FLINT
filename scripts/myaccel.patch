@@ -22,21 +22,21 @@
 +  mac_i8(packedX.data(), packedWeight.data(), bias.data(), packedActual.data(),
 +      test.n, test.c, test.h, test.w, test.m, ohSize, owSize, test.kernel,
 +      test.pad, test.pad, test.stride, test.stride, test.xZeroPoint,
-+      test.wZeroPoint, test.multiplierBits, test.outputZeroPoint);
++      test.wZeroPoint, test.multiplierBits, test.outputZeroPoint, -1, -1, 0);
    const std::vector<int8_t> actual =
 @@ -310,4 +301,4 @@
 
 -  conv1x1_i8_kernel(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
 -      1, 3, 4, 0, 0, 0x3f000000U, 0);
 +  mac_i8(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
-+      1, 3, 4, 1, 3, 1, 0, 0, 1, 1, 0, 0, 0x3f000000U, 0);
++      1, 3, 4, 1, 3, 1, 0, 0, 1, 1, 0, 0, 0x3f000000U, 0, -1, -1, 0);
    for (uint32_t value : output)
 @@ -318,4 +309,4 @@
 
 -  conv3x3_i8_kernel(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
 -      4, 5, 4, 4, 4, 1, 1, 1, 1, 0, 0, 0x3f000000U, 0);
 +  mac_i8(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
-+      4, 5, 4, 4, 4, 3, 1, 1, 1, 1, 0, 0, 0x3f000000U, 0);
++      4, 5, 4, 4, 4, 3, 1, 1, 1, 1, 0, 0, 0x3f000000U, 0, -1, -1, 0);
    for (uint32_t value : output)
 @@ -326,2 +317,8 @@
 
@@ -47,7 +47,19 @@
 +    return false;
 +  }
    std::printf("PASS %-30s\n", "INT8 packed-shape guards");
-@@ -334,2 +331,3 @@
+@@ -332,4 +329,15 @@
+
++#include "residency_probe.inc"
++
+ int main() {
++  if (!checkResidentChain([](auto x, auto w, auto b, auto y, int src, int dst, int stage) {
++        mac_i8(x, w, b, y, 1, 4, 1, 4, 4, 1, 4, 1, 0, 0, 1, 1,
++            0, 0, 0x3f800000U, 0, src, dst, stage);
++        return true;
++      }) || flint_mac_layout(0, 4, 3, 4, 0) ||
++      flint_mac_layout(-1, 4, FLINT_SRAM_WORDS - 3, 4, 0) ||
++      flint_mac_layout(-1, 4, -1, 4, 1))
++    return 1;
    const ConvCase tests[] = {
 +#include "int8_cases.inc"
        {"INT8 1x1 nonzero zero-points", 2, 8, 3, 4, 7, 1, 0, 1, 3, -5,
@@ -78,12 +90,43 @@
 +  auto run = kernel(xBo, weightBo, biasBo, outputBo, test.n, test.c, test.h,
 +      test.w, test.m, ohSize, owSize, test.kernel, test.pad, test.pad,
 +      test.stride, test.stride, test.xZeroPoint, test.wZeroPoint,
-+      test.multiplierBits, test.outputZeroPoint);
++      test.multiplierBits, test.outputZeroPoint, -1, -1, 0);
 +  const auto state = run.wait(runTimeoutMs);
 +  if (state == ERT_CMD_STATE_TIMEOUT)
 +    (void)run.abort();
    const auto waitEnd = Clock::now();
-@@ -472,9 +463,5 @@
+@@ -412,2 +403,30 @@
+   return true;
++}
++
++#include "residency_probe.inc"
++
++bool probeResident(xrt::device &device, xrt::kernel &kernel, unsigned timeout) {
++  xrt::bo x(device, 16, kernel.group_id(0)), w(device, 16, kernel.group_id(1)),
++      b(device, 16, kernel.group_id(2)), y(device, 16, kernel.group_id(3));
++  return checkResidentChain([&](auto input, auto weights, auto bias, auto output,
++                                int src, int dst, int stage) {
++    x.write(input, 16, 0);
++    w.write(weights, 16, 0);
++    b.write(bias, 16, 0);
++    x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
++    w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
++    b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
++    auto run = kernel(x, w, b, y, 1, 4, 1, 4, 4, 1, 4, 1, 0, 0, 1, 1,
++        0, 0, 0x3f800000U, 0, src, dst, stage);
++    auto state = run.wait(timeout);
++    if (state == ERT_CMD_STATE_TIMEOUT)
++      (void)run.abort();
++    if (state != ERT_CMD_STATE_COMPLETED)
++      return false;
++    if (dst < 0) {
++      y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
++      y.read(output, 16, 0);
++    }
++    return true;
++  });
+ }
+@@ -472,9 +491,5 @@
      if (probeOnly) {
 -      xrt::kernel conv1x1(device, uuid, "conv1x1_kernel");
 -      xrt::kernel conv3x3(device, uuid, "conv3x3_kernel");
@@ -96,7 +139,7 @@
 +      xrt::kernel mac2(device, uuid, FLINT_MAC_CU2);
 +      std::printf("PASS loaded xclbin and opened both MAC instances\n");
        alarm(0);
-@@ -498,28 +485,27 @@
+@@ -498,28 +513,31 @@
      }
 -    if (runInt8_1x1) {
 -      xrt::kernel kernel(device, uuid, "conv1x1_i8_kernel");
@@ -137,6 +180,10 @@
 +      for (const char *name : names) {
 +        std::printf("Opening %s\n", name);
 +        xrt::kernel kernel(device, uuid, name);
++        if (!trace && !probeResident(device, kernel, runTimeoutMs)) {
++          std::fprintf(stderr, "FAIL persistent SRAM on %s\n", name);
++          return 1;
++        }
 +        for (const auto &test : tests) {
 +          const bool selected = (test.kernel == 1 && runInt8_1x1) ||
 +              (test.kernel == 3 && runInt8_3x3) ||
@@ -162,6 +209,11 @@
  #include "MyAccelXrt.h"
 +#include "conv_metrics.h"
  #include "onnx-mlir/Runtime/OMTensor.h"
+@@ -75,3 +74,3 @@
+   const char *cpu = getenv("CPU");
+-  return (cpu && strcmp(cpu, "1") == 0) || getenv("MYACCEL_FORCE_CPU");
++  return flint_frame_cpu() || (cpu && strcmp(cpu, "1") == 0) || getenv("MYACCEL_FORCE_CPU");
+ }
 @@ -219,38 +218,6 @@
 
 -  const int is1x1 = ws[2] == 1 && ws[3] == 1;
@@ -220,16 +272,26 @@
 -  const int profile = getenv("MYACCEL_PROFILE") != NULL;
 +  const int profile = env_flag_enabled("MYACCEL_PROFILE");
    if (profile)
-@@ -475,2 +439,3 @@
+@@ -475,2 +439,9 @@
 
++  if (flint_plan()) {
++    // This input may exist only on the device. Replay from the graph input.
++    flint_fail_frame();
++    memset(y, 0, omTensorGetNumElems(yTensor));
++    return;
++  }
 +  const double hostStart = now_seconds();
    int8_t *columns = 0;
-@@ -566,2 +531,4 @@
+@@ -566,3 +537,7 @@
    free(columns);
+-}
 +  flint_record_host(khSize == kwSize ? (int)khSize : 0,
 +      (now_seconds() - hostStart) * 1000.0);
- }
-@@ -574,2 +541,4 @@
++}
++
++#include "planned_conv.inc"
+
+@@ -574,2 +549,4 @@
      int64_t sh, int64_t sw) {
 +  // An FP32 call is unexpected in the INT8 benchmark.
 +  flint_record_host(0, 0.0);
@@ -244,23 +306,30 @@
 +#include "conv_metrics.h"
 +#include "MacInt8.h"
  #include <cstdlib>
-@@ -32,3 +31,3 @@
+@@ -29,2 +28,3 @@
+ #include <exception>
++#include <map>
+ #include <memory>
+@@ -32,3 +32,3 @@
  #include <stdexcept>
 -#include <vector>
 +#include <utility>
 
-@@ -150,2 +149,10 @@
+@@ -150,2 +150,13 @@
 
++#include "mac_storage.inc"
++
 +struct KernelSlot {
 +  explicit KernelSlot(const char *name) : name(name) {}
 +  const char *name;
 +  std::mutex mutex;
 +  std::unique_ptr<xrt::kernel> kernel;
 +  KernelBufferPool buffers, quarantined;
++  MacStorage storage;
 +};
 +
  struct XrtContext {
-@@ -153,15 +160,15 @@
+@@ -153,15 +164,15 @@
    xrt::uuid uuid;
 -  std::unique_ptr<xrt::kernel> conv1x1Kernel;
 -  std::unique_ptr<xrt::kernel> conv3x3Kernel;
@@ -289,7 +358,7 @@
 +    return slot.kernel.get();
 +  }
 
-@@ -171,2 +178,39 @@
+@@ -171,2 +182,39 @@
 
 +// Both precisions must confirm completion before touching the output BO.
 +template <typename Launch>
@@ -329,7 +398,7 @@
 +}
 +
  std::unique_ptr<XrtContext> g_ctx;
-@@ -177,4 +221,5 @@
+@@ -177,4 +225,5 @@
    if (g_ctx) {
 -    std::lock_guard<std::mutex> executionLock(g_ctx->executionMutex);
 -    if (g_ctx->int8ExecutionPoisoned) {
@@ -337,12 +406,12 @@
 +        g_ctx->mac1.mutex, g_ctx->mac2.mutex);
 +    if (g_ctx->executionPoisoned) {
        fprintf(stderr, "MYACCEL: retaining quarantined XRT buffers until "
-@@ -227,2 +272,4 @@
+@@ -227,2 +276,4 @@
          !envFlagEnabled("MYACCEL_DISABLE_BO_POOL");
 +    const unsigned int runTimeoutMs =
 +        envPositiveUInt("MYACCEL_XRT_RUN_TIMEOUT_MS", 30000);
      const auto totalStart = Clock::now();
-@@ -237,16 +284,6 @@
+@@ -237,16 +288,6 @@
 
 -    std::unique_ptr<xrt::kernel> *kernelSlot = nullptr;
 -    KernelBufferPool *persistentPool = nullptr;
@@ -363,7 +432,7 @@
 +    KernelSlot &slot = kh_size == 1 ? ctx->conv1x1 : ctx->conv3x3;
 +    const char *kernelName = slot.name;
 
-@@ -265,14 +302,8 @@
+@@ -265,14 +306,8 @@
      const auto queueStart = Clock::now();
 -    std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
 +    std::unique_lock<std::mutex> executionLock(slot.mutex);
@@ -382,12 +451,12 @@
 +    if (!kernel)
 +      return 0;
      const auto kernelOpenEnd = Clock::now();
-@@ -283,3 +314,3 @@
+@@ -283,3 +318,3 @@
      KernelBufferPool &buffers =
 -        useBufferPool ? *persistentPool : transientPool;
 +        useBufferPool ? slot.buffers : transientPool;
 
-@@ -335,18 +366,13 @@
+@@ -335,18 +370,13 @@
      fprintf(stderr, "MYACCEL: XRT kernel launch start\n");
 -    if (kh_size == 1) {
 -      auto run = (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
@@ -415,11 +484,11 @@
 +            submitEnd, waitStart, waitEnd))
 +      return 0;
      fprintf(stderr, "MYACCEL: XRT kernel wait complete in %.3f ms\n",
-@@ -360,2 +386,3 @@
+@@ -360,2 +390,3 @@
      const auto readEnd = Clock::now();
 +    executionLock.unlock();
      fprintf(stderr, "MYACCEL: XRT output sync/read complete in %.3f ms\n",
-@@ -421,21 +448,5 @@
+@@ -421,21 +452,5 @@
 
 -    const bool is1x1 = kh_size == 1 && kw_size == 1 &&
 -        c_size <= MYACCEL_CONV1X1_INT8_MAX_INPUT_CHANNELS &&
@@ -444,7 +513,7 @@
 +        !flint_mac_supports(n_size, c_size, h_size, input_w_size, m_size,
 +            oh_size, ow_size, kh_size, pad_left, pad_top, stride_h, stride_w))
        return 0;
-@@ -448,18 +459,6 @@
+@@ -448,18 +463,6 @@
 
 -    std::unique_ptr<xrt::kernel> *kernelSlot = nullptr;
 -    KernelBufferPool *persistentPool = nullptr;
@@ -467,7 +536,7 @@
 +    KernelSlot &slot = flint_mac_worker() == 0 ? ctx->mac1 : ctx->mac2;
 +    const char *kernelName = slot.name;
 
-@@ -473,14 +472,8 @@
+@@ -473,14 +476,8 @@
      const auto queueStart = Clock::now();
 -    std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
 +    std::unique_lock<std::mutex> executionLock(slot.mutex);
@@ -486,12 +555,83 @@
 +    if (!kernel)
 +      return 0;
      const auto kernelOpenEnd = Clock::now();
-@@ -489,3 +482,3 @@
+@@ -489,13 +486,15 @@
      KernelBufferPool &buffers =
 -        useBufferPool ? *persistentPool : transientPool;
 +        useBufferPool ? slot.buffers : transientPool;
 
-@@ -532,41 +525,11 @@
+     const auto allocationStart = Clock::now();
++    MacTransfer io(buffers, slot.storage, *kernel, xBytes, yBytes);
+     int allocationMask = 0;
+-    if (buffers.input.ensure(ctx->device, xBytes, kernel->group_id(0)))
++    if (io.input->ensure(ctx->device, io.src < 0 || io.stage ? xBytes : 4,
++            kernel->group_id(0)))
+       allocationMask |= 1;
+-    if (buffers.weight.ensure(ctx->device, wBytes, kernel->group_id(1)))
++    if (io.weight->ensure(ctx->device, wBytes, kernel->group_id(1)))
+       allocationMask |= 2;
+-    if (buffers.bias.ensure(ctx->device, bBytes, kernel->group_id(2)))
++    if (io.bias->ensure(ctx->device, bBytes, kernel->group_id(2)))
+       allocationMask |= 4;
+-    if (buffers.output.ensure(ctx->device, yBytes, kernel->group_id(3)))
++    if (io.output->ensure(ctx->device, io.dst < 0 ? yBytes : 4, kernel->group_id(3)))
+       allocationMask |= 8;
+@@ -503,15 +502,23 @@
+
+-    xrt::bo &xBo = buffers.input.get();
+-    xrt::bo &wBo = buffers.weight.get();
+-    xrt::bo &bBo = buffers.bias.get();
+-    xrt::bo &yBo = buffers.output.get();
++    xrt::bo &xBo = io.input->get();
++    xrt::bo &wBo = io.weight->get();
++    xrt::bo &bBo = io.bias->get();
++    xrt::bo &yBo = io.output->get();
++    auto *cached = io.constants;
++    const bool loadConstants = !cached || (allocationMask & 6) || cached->w != weight ||
++        cached->b != bias || cached->weightBytes != wBytes || cached->biasBytes != bBytes;
++    if (loadConstants && cached)
++      cached->w = nullptr;
+
+     const auto xWriteStart = Clock::now();
+-    xBo.write(x, xBytes, 0);
++    if (io.upload)
++      xBo.write(x, xBytes, 0);
+     const auto xWriteEnd = Clock::now();
+     const auto wWriteStart = Clock::now();
+-    wBo.write(weight, wBytes, 0);
++    if (loadConstants)
++      wBo.write(weight, wBytes, 0);
+     const auto wWriteEnd = Clock::now();
+     const auto bWriteStart = Clock::now();
+-    bBo.write(bias, bBytes, 0);
++    if (loadConstants)
++      bBo.write(bias, bBytes, 0);
+     const auto bWriteEnd = Clock::now();
+@@ -519,11 +526,20 @@
+     const auto xSyncStart = Clock::now();
+-    xBo.sync(XCL_BO_SYNC_BO_TO_DEVICE, xBytes, 0);
++    if (io.upload)
++      xBo.sync(XCL_BO_SYNC_BO_TO_DEVICE, xBytes, 0);
+     const auto xSyncEnd = Clock::now();
+     const auto wSyncStart = Clock::now();
+-    wBo.sync(XCL_BO_SYNC_BO_TO_DEVICE, wBytes, 0);
++    if (loadConstants)
++      wBo.sync(XCL_BO_SYNC_BO_TO_DEVICE, wBytes, 0);
+     const auto wSyncEnd = Clock::now();
+     const auto bSyncStart = Clock::now();
+-    bBo.sync(XCL_BO_SYNC_BO_TO_DEVICE, bBytes, 0);
++    if (loadConstants)
++      bBo.sync(XCL_BO_SYNC_BO_TO_DEVICE, bBytes, 0);
+     const auto bSyncEnd = Clock::now();
+
++    if (loadConstants && cached) {
++      cached->w = weight;
++      cached->b = bias;
++      cached->weightBytes = wBytes;
++      cached->biasBytes = bBytes;
++    }
+     const auto submitStart = Clock::now();
+@@ -532,49 +548,27 @@
      Clock::time_point waitEnd;
 -    ert_cmd_state runState = ERT_CMD_STATE_NEW;
 -    auto quarantineExecution = [&]() {
@@ -502,7 +642,7 @@
 +      return (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
 +          input_w_size, m_size, oh_size, ow_size, kh_size, pad_left,
 +          pad_top, stride_h, stride_w, x_zero_point, w_zero_point,
-+          requant_multiplier_bits, output_zero_point);
++          requant_multiplier_bits, output_zero_point, io.src, io.dst, io.stage);
      };
 -    try {
 -      if (is1x1) {
@@ -541,12 +681,34 @@
 +            submitEnd, waitStart, waitEnd))
 +      return 0;
 
-@@ -578,3 +541,7 @@
+     const auto ySyncStart = Clock::now();
+-    yBo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, yBytes, 0);
++    if (io.readback)
++      yBo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, yBytes, 0);
+     const auto ySyncEnd = Clock::now();
+     const auto readStart = Clock::now();
+-    yBo.read(y, yBytes, 0);
++    if (io.readback)
++      yBo.read(y, yBytes, 0);
      const auto readEnd = Clock::now();
 -
 +    executionLock.unlock();
 +
++    flint_record_io(io.upload ? xBytes : 0, loadConstants ? wBytes + bBytes : 0,
++        io.readback ? yBytes : 0, io.src >= 0 ? xBytes : 0, io.dst >= 0 ? yBytes : 0);
 +    flint_record_device(kh_size, milliseconds(waitStart, waitEnd),
 +        milliseconds(xWriteStart, bSyncEnd) + milliseconds(ySyncStart, readEnd),
 +        milliseconds(queueStart, queueEnd));
      if (profile) {
+@@ -583,3 +577,3 @@
+           "shape=%dx%dx%dx%d->%dx%dx%d kernel_shape=%dx%d "
+-          "bytes=x:%zu,w:%zu,b:%zu,y:%zu pool=%s alloc_mask=0x%x "
++          "src=%d dst=%d stage=%d bytes=x:%zu,w:%zu,b:%zu,y:%zu pool=%s alloc_mask=0x%x "
+           "context=%.3f queue=%.3f kernel_open=%.3f alloc=%.3f "
+@@ -590,3 +584,5 @@
+           kernelName, n_size, c_size, h_size, input_w_size, m_size, oh_size,
+-          ow_size, kh_size, kw_size, xBytes, wBytes, bBytes, yBytes,
++          ow_size, kh_size, kw_size, io.src, io.dst, io.stage,
++          io.upload ? xBytes : 0, loadConstants ? wBytes : 0,
++          loadConstants ? bBytes : 0, io.readback ? yBytes : 0,
+           useBufferPool ? "on" : "off", allocationMask,

@@ -9,6 +9,9 @@ expected_calls=${MYACCEL_EXPECTED_FUSED_CONVS:-60}
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/myaccel-qdq-fusion.XXXXXX")
 trap 'rm -rf "$test_dir"' EXIT
 
+.venv/bin/python scripts/yolo/plan_mac.py "$model" "$test_dir/planned.onnx"
+model="$test_dir/planned.onnx"
+
 check_fusion() {
   local label=$1 output="$test_dir/$1"
   shift
@@ -18,11 +21,11 @@ check_fusion() {
   # KrnlCall puts the destination first. Later operands include INT8 inputs
   # even if the destination has incorrectly reverted to float.
   awk -v expected="$expected_calls" -v label="$label" '
-    /funcName = "my_conv_qdq_i8"/ {
+    /funcName = "flint_conv_i8"/ {
       fused++
       if ($0 ~ /: *\(memref<[^,>]*xi8[,>]/ && $0 ~ /numOfOutput = 1 :/) int8++
     }
-    /funcName = "my_conv_(qdq_i8_f32|f32)"/ { fp32++ }
+    /funcName = "my_conv_(qdq_i8|qdq_i8_f32|f32)"/ { fp32++ }
     END {
       ok = fused == expected && int8 == expected && !fp32
       printf "%s %s fused_qdq_conv_calls=%d int8_outputs=%d fp32_fallbacks=%d\n",

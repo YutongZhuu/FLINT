@@ -118,15 +118,21 @@ PackWeights:
 
 // Read only complete AXI words. A partial final 64-bit entry is padded
 // locally and never causes a read into the next row or past the buffer.
-static void loadRow(const uint32_t *src, int count,
+static void loadRow(const uint32_t *x, const uint32_t sram[FLINT_SRAM_WORDS],
+    int src_offset, uint32_t start, int count,
     uint64_t lines[R][FLINT_LINE_DEPTH], int bank, int base) {
 #pragma HLS INLINE
   uint32_t low = 0;
 LoadWords:
   for (int i = 0; i < count; ++i) {
 #pragma HLS PIPELINE II=1
-    const uint32_t value = src[i];
-    COUNT_WORD(0);
+    uint32_t value;
+    if (src_offset < 0) {
+      value = x[start + i];
+      COUNT_WORD(0);
+    } else {
+      value = sram[src_offset + start + i];
+    }
     if (!(i & 1))
       low = value;
     if ((i & 1) || i + 1 == count)
@@ -196,7 +202,7 @@ GatherWords:
 extern "C" void mac_i8(const uint32_t *x, const uint32_t *weight,
     const int32_t *bias, uint32_t *output, int n, int c, int h, int w, int m,
     int oh, int ow, int k, int left, int top, int sh, int sw, int x_zero,
-    int w_zero, uint32_t multiplier, int y_zero) {
+    int w_zero, uint32_t multiplier, int y_zero, int src_offset, int dst_offset, int stage) {
 #pragma HLS INTERFACE m_axi port=x offset=slave bundle=gmem0 max_read_burst_length=64 num_read_outstanding=16
 #pragma HLS INTERFACE m_axi port=weight offset=slave bundle=gmem1 max_read_burst_length=64 num_read_outstanding=16
 #pragma HLS INTERFACE m_axi port=bias offset=slave bundle=gmem2
@@ -221,12 +227,34 @@ extern "C" void mac_i8(const uint32_t *x, const uint32_t *weight,
 #pragma HLS INTERFACE s_axilite port=w_zero bundle=control
 #pragma HLS INTERFACE s_axilite port=multiplier bundle=control
 #pragma HLS INTERFACE s_axilite port=y_zero bundle=control
+#pragma HLS INTERFACE s_axilite port=src_offset bundle=control
+#pragma HLS INTERFACE s_axilite port=dst_offset bundle=control
+#pragma HLS INTERFACE s_axilite port=stage bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
 
   if (!x || !weight || !bias || !output ||
       !flint_mac_supports(n, c, h, w, m, oh, ow, k, left, top, sh, sw) ||
       !myaccel_int8::isPositiveNormalMultiplier(multiplier))
     return;
+
+  const uint32_t xwords = (uint32_t)n * c * h * w / 4;
+  const uint32_t ywords = (uint32_t)n * m * oh * ow / 4;
+  if (!flint_mac_layout(src_offset, xwords, dst_offset, ywords, stage))
+    return;
+
+  // One private store per linked instance. The runtime tracks live regions
+  // and never consumes a word until the producing launch has completed.
+  static uint32_t sram[FLINT_SRAM_WORDS];
+#pragma HLS BIND_STORAGE variable=sram type=ram_1p impl=uram
+#pragma HLS RESET variable=sram off
+  if (stage) {
+  StageInput:
+    for (uint32_t i = 0; i < xwords; ++i) {
+#pragma HLS PIPELINE II=1
+      sram[src_offset + i] = x[i];
+      COUNT_WORD(0);
+    }
+  }
 
   const bool point = k == 1;
   const bool stem = k == 6;
@@ -308,7 +336,7 @@ OutputBlocks:
               const int bank = stem ? iy % 2 : ic % R;
               const int group = stem ? ic : ic / R;
               const uint32_t offset = ((uint32_t)batch * c + ic) * input_words;
-              loadRow(x + offset + iy * (w / 4), w / 4, lines, bank,
+              loadRow(x, sram, src_offset, offset + iy * (w / 4), w / 4, lines, bank,
                   (slot * channels + group) * pitch);
             }
           }
@@ -321,7 +349,8 @@ OutputBlocks:
           LoadPoint:
             for (int ic = 0; ic < c; ++ic) {
               const uint32_t offset = ((uint32_t)batch * c + ic) * input_words;
-              loadRow(x + offset + x0, words, lines, ic % R, (ic / R) * (stripe / 2));
+              loadRow(x, sram, src_offset, offset + x0, words, lines, ic % R,
+                  (ic / R) * (stripe / 2));
             }
           }
         ReductionGroups:
@@ -362,8 +391,13 @@ OutputBlocks:
                 const int8_t q = myaccel_int8::requantize(sum, b, multiplier, y_zero);
                 packed |= (uint32_t)(uint8_t)q << (8 * p);
               }
-              output[offset + y * row_words + x0 + i] = packed;
-              COUNT_WORD(3);
+              const uint32_t index = offset + y * row_words + x0 + i;
+              if (dst_offset < 0) {
+                output[index] = packed;
+                COUNT_WORD(3);
+              } else {
+                sram[dst_offset + index] = packed;
+              }
             }
           }
         }

@@ -31,6 +31,8 @@ help:
 	  'make clean           Remove local outputs and keep the sysroot' \
 	  'make help            Show these commands'
 
+mlir-build test-fusion: .venv/.requirements
+
 $(workflow):
 	@./scripts/flint.sh $@
 
@@ -40,6 +42,7 @@ test:
 
 test-yolo: build/bus-input.bin .venv/.onnxruntime
 	.venv/bin/python tests/test_yolo.py
+	./tests/myaccel/test_residency.sh
 
 .venv/.onnxruntime: .venv/.requirements
 	.venv/bin/python -m pip install --quiet onnxruntime

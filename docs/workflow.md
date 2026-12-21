@@ -7,7 +7,7 @@ builds the FPGA image. The **KV260** runs inference.
 For a first deployment, start with [one-time setup](#one-time-setup).
 
 **Upgrading to the dual MAC image requires both builds.** The new runtime
-expects `mac-v1` firmware. Follow [Build and run](#build-and-run) before
+expects `mac-v2` firmware. Follow [Build and run](#build-and-run) before
 mixing independent updates. The 6×6 stem is now included by default.
 
 ## Everyday commands
@@ -99,6 +99,7 @@ p95 and mean after `WARMUP=1` and `RUNS=10` by default. It rejects unexpected
 CPU fallback. With `ASYNC=1`, use at least one warmup to initialize both
 instances and at least two timed frames. Compare wall-clock FPS across
 modes. Use `make profile` for XRT traces, which add timing overhead.
+Use `RESIDENCY=0` for a [host transfer baseline](residency.md).
 See the [MAC validation steps](mac.md#hardware-validation) for what to collect.
 
 ## Hardware options

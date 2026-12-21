@@ -35,7 +35,10 @@ need multiple passes. The [shared shape checks](../hw/hls/MacInt8.h) cap
 the line buffer and guard packed accesses. Unsupported shapes, groups,
 dilations and incompatible bias scales fall back to the CPU.
 
-## Memory requests per 640×640 frame
+The [activation residency plan](residency.md) adds a separate persistent
+256 KiB SRAM per CU and determines which transfers are required.
+
+## Memory requests per 640×640 frame without residency
 
 `make test-yolo` compares each native layer with ONNX Runtime and counts
 32-bit words at the four kernel ports. One MAC is one multiply-accumulate.

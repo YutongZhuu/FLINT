@@ -1,5 +1,6 @@
 #include "conv_metrics.h"
 #include <stddef.h>
+#include <stdatomic.h>
 
 // MyAccel records on the graph caller, outside the OpenMP compute loops.
 static _Thread_local FlintConvStats stats;
@@ -7,6 +8,44 @@ static _Thread_local unsigned mac_worker;
 
 void flint_set_mac_worker(unsigned index) { mac_worker = index; }
 unsigned flint_mac_worker(void) { return mac_worker; }
+
+static atomic_uint_fast64_t next_id;
+static _Thread_local uint64_t frame_id;
+static _Thread_local int failed, cpu;
+static _Thread_local const int32_t *plan;
+
+void flint_begin_frame(int force_cpu) {
+  frame_id = atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed) + 1;
+  cpu = force_cpu;
+  failed = 0;
+  plan = NULL;
+}
+
+int flint_end_frame(void) {
+  frame_id = 0;
+  cpu = 0;
+  plan = NULL;
+  const int ok = !failed;
+  failed = 0;
+  return ok;
+}
+
+uint64_t flint_frame_id(void) { return frame_id; }
+int flint_frame_cpu(void) { return cpu; }
+int flint_frame_failed(void) { return failed; }
+void flint_fail_frame(void) { failed = 1; }
+void flint_set_plan(const int32_t *value) { plan = value; }
+const int32_t *flint_plan(void) { return plan; }
+
+void flint_record_io(uint64_t input, uint64_t constants, uint64_t output,
+    uint64_t local_reads, uint64_t local_writes) {
+  stats.input_bytes += input;
+  stats.constant_bytes += constants;
+  stats.output_bytes += output;
+  stats.local_reads += local_reads;
+  stats.local_writes += local_writes;
+  stats.planned += plan != NULL;
+}
 
 static FlintKernelStats *bucket(int kernel) {
   switch (kernel) {
