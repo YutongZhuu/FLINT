@@ -16,7 +16,7 @@ else
     exit 2
   fi
   read -r mode abi < "$firmware/build-info"
-  if [[ $abi != mac-v1 ]]; then
+  if [[ $abi != mac-v2 ]]; then
     echo "Expected dual MAC firmware. Rebuild and deploy HLS and runtime together." >&2
     exit 2
   fi

@@ -104,7 +104,7 @@ bool runCase(const StemCase &test, std::mt19937 &generator) {
       packedOutput.data(), test.n, test.c, test.h, test.inputW, test.m,
       test.oh, test.ow, 6, test.padLeft, test.padTop, test.strideH,
       test.strideW, test.xZeroPoint, test.wZeroPoint, test.multiplierBits,
-      test.outputZeroPoint);
+      test.outputZeroPoint, -1, -1, 0);
 
   for (size_t i = 0; i < outputCount; ++i) {
     const int8_t actual = unpackInt8(packedOutput, i);
@@ -127,13 +127,13 @@ bool testInvalidAlignmentNoWrite() {
   std::vector<uint32_t> output(64, 0x5a5a5a5aU);
 
   mac_i8(x.data(), weight.data(), bias.data(), output.data(),
-      1, 3, 6, 6, 5, 1, 4, 6, 0, 0, 1, 1, 0, 0, 0x3f800000U, 0);
+      1, 3, 6, 6, 5, 1, 4, 6, 0, 0, 1, 1, 0, 0, 0x3f800000U, 0, -1, -1, 0);
   for (uint32_t value : output)
     if (value != 0x5a5a5a5aU)
       return false;
 
   mac_i8(x.data(), weight.data(), bias.data(), output.data(),
-      1, 3, 6, 8, 5, 1, 6, 6, 0, 0, 1, 1, 0, 0, 0x3f800000U, 0);
+      1, 3, 6, 8, 5, 1, 6, 6, 0, 0, 1, 1, 0, 0, 0x3f800000U, 0, -1, -1, 0);
   for (uint32_t value : output)
     if (value != 0x5a5a5a5aU)
       return false;

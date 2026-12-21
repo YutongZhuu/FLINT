@@ -121,6 +121,10 @@ void checkRoutes(int64_t index, int64_t warmup, double elapsed) {
       << " inference_ms=" << elapsed << " worker=" << flint_mac_worker() << "\n";
   const FlintConvStats s = flint_take_stats();
   const bool cpu = enabled("CPU");
+  log << "YOLO_IO planned=" << s.planned << " input_bytes=" << s.input_bytes
+      << " constants_bytes=" << s.constant_bytes << " output_bytes=" << s.output_bytes
+      << " sram_input_bytes=" << s.local_reads << " sram_output_bytes=" << s.local_writes
+      << "\n";
   auto report = [&](const char *name, const FlintKernelStats &k) {
     log << "YOLO_CONV kernel=" << name << " completed=" << k.device
         << " host=" << k.host << " wait_ms=" << k.wait_ms
@@ -134,6 +138,9 @@ void checkRoutes(int64_t index, int64_t warmup, double elapsed) {
   auto matches = [](const FlintKernelStats &k, unsigned count, bool device) {
     return k.device == (device ? count : 0) && k.host == (device ? 0 : count);
   };
+  if (!cpu && !enabled("FLINT_DISABLE_RESIDENCY") && !enabled("MYACCEL_DISABLE_BO_POOL") &&
+      s.planned != 60)
+    throw std::runtime_error("missing FLINT memory plan, benchmark rejected");
   if (s.other || !matches(s.conv1, 42, !cpu) || !matches(s.conv3, 17, !cpu) ||
       !matches(s.stem, 1, !cpu))
     throw std::runtime_error("unexpected YOLOv5n routing, benchmark rejected");
@@ -207,7 +214,25 @@ int main(int argc, char **argv) {
     auto infer = [&](OMTensorList *in, TensorList &out, int64_t i) {
       out.reset();
       const auto start = Clock::now();
+#ifdef FLINT_CONV_METRICS
+      flint_begin_frame(0);
+#endif
       out.reset(run_main_graph(in));
+#ifdef FLINT_CONV_METRICS
+      if (!flint_end_frame()) {
+        // A failed consumer may have no valid host input. Discard the
+        // complete frame before retrying, including any CPU branch results.
+        out.reset();
+        if (runs)
+          throw std::runtime_error("resident graph failed, benchmark rejected");
+        std::cerr << "Resident graph failed, replaying on CPU\n";
+        flint_take_stats();
+        flint_begin_frame(1);
+        out.reset(run_main_graph(in));
+        if (!flint_end_frame())
+          throw std::runtime_error("CPU replay failed");
+      }
+#endif
       const double elapsed = milliseconds(start, Clock::now());
       if (i == 0)
         cold = elapsed;

@@ -37,7 +37,7 @@ def replay(model, image, folder):
     kernels = ct.CDLL(str(lib))
     fn = kernels.mac_i8
     fn.restype = None
-    fn.argtypes = [ct.c_void_p] * 4 + [ct.c_int] * 14 + [ct.c_uint32, ct.c_int]
+    fn.argtypes = [ct.c_void_p] * 4 + [ct.c_int] * 14 + [ct.c_uint32] + [ct.c_int] * 4
     words = (ct.c_uint64 * 4).in_dll(kernels, "mac_words")
     counts = {1: 0, 3: 0, 6: 0}
     input_bytes = dict.fromkeys(counts, 0)
@@ -71,7 +71,7 @@ def replay(model, image, folder):
         arrays = (x, weight, bias, actual)
         assert all(v.flags.c_contiguous and v.ctypes.data % 4 == 0 for v in arrays)
         words[:] = [0] * 4
-        fn(*(v.ctypes.data for v in arrays), *dims, xz, wz, int(multiplier), yz)
+        fn(*(v.ctypes.data for v in arrays), *dims, xz, wz, int(multiplier), yz, -1, -1, 0)
         np.testing.assert_array_equal(actual, expected, err_msg=node.name)
         # Every layer reads its constants once and writes its output once.
         assert [4 * v for v in words[1:]] == [v.nbytes for v in arrays[1:]], node.name

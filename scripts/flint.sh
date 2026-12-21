@@ -133,6 +133,8 @@ case "$action" in
     export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
     export ONNX_MLIR_BIN=${ONNX_MLIR_BIN:-third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir}
     export AARCH64_MODEL=${AARCH64_MODEL:-models/yolov5n-int8.onnx}
+    .venv/bin/python scripts/yolo/plan_mac.py "$AARCH64_MODEL" "$tmp/planned.onnx"
+    export AARCH64_MODEL="$tmp/planned.onnx"
     export MYACCEL_USE_XRT=1 ONNX_MLIR_DISABLE_RECOMPOSE=1
     AARCH64_OUT_DIR="$tmp" ./scripts/mac/cross_compile.sh
     cp scripts/kv260/run.sh scripts/kv260/xrt-*.ini "$tmp/"
@@ -203,7 +205,9 @@ case "$action" in
       mv "$tmp"/* "$result/"
       echo "Results saved to $result"
     }
-    ssh -- "$KV260_HOST" "cd flint/runtime && bash run.sh $action$iterations" < "$input" |
+    disable=0
+    if [[ ${RESIDENCY:-1} == 0 ]]; then disable=1; fi
+    ssh -- "$KV260_HOST" "cd flint/runtime && FLINT_DISABLE_RESIDENCY=$disable bash run.sh $action$iterations" < "$input" |
       tar -xzf - -C "$tmp" || {
         status=$?
         if [[ $action == profile && -f $tmp/run.log ]]; then save_results; fi
