@@ -1,7 +1,9 @@
 #ifndef FLINT_NPU_H
 #define FLINT_NPU_H
 
-#include "MacInt8.h"
+#include <stdint.h>
+
+#define FLINT_LINE_DEPTH 1024
 
 #ifndef FLINT_NPU_KIB
 #define FLINT_NPU_KIB 256
@@ -78,6 +80,24 @@ struct Command {
     const uint32_t limit = params < header.pinned ? header.pinned : header.constants;
     return !(params & 3) && params <= limit && bytes <= limit - params;
   }
+  // Called after fits() has bounded both packed tensors. Limit the line
+  // store and the signed indexing arithmetic used by the MAC datapath.
+  bool macShape() const {
+    if (c > 512 || h > 32767 || w > 32767 || oh > 32767 || ow > 32767 ||
+        stride < 1 || stride > 2 || left >= k || top >= k)
+      return false;
+    if (k == 1)
+      return c % 4 == 0 && h == oh && w == ow && stride == 1;
+    if (k != 3 && k != 6)
+      return false;
+    if (w % 4 || ow % 4 || (oh - 1) * stride >= h + top ||
+        (ow - 1) * stride >= w + left || (oh - 1) * stride + k < h + top)
+      return false;
+    const uint32_t pitch = (w + 7) / 8;
+    if (k == 3)
+      return c <= 128 && c % 4 == 0 && 3 * (c / 4) * pitch <= FLINT_LINE_DEPTH;
+    return c <= 4 && 3 * c * pitch <= FLINT_LINE_DEPTH;
+  }
   Error validate(const Header &header) const {
     if (op < Load || op > Resize)
       return BadOpcode;
@@ -99,9 +119,7 @@ struct Command {
     if ((op == MaxPool || op == Resize) && (w > MaxWidth || w % 4))
       return BadGeometry;
     if (op == Conv) {
-      if (!flint_mac_supports(1, c, h, w, m, oh, ow, k, left, top, stride, stride) ||
-          left >= k || top >= k || (oh - 1) * stride >= h + top ||
-          (ow - 1) * stride >= w + left || (oh - 1) * stride + k < h + top)
+      if (!macShape())
         return BadGeometry;
       if (!parametersFit(header, 20))
         return BadParameters;

@@ -1,5 +1,4 @@
 """Run the HLS entry point directly and through the board runner with fake XRT."""
-import ctypes as ct
 from itertools import product
 import os
 from pathlib import Path
@@ -10,71 +9,34 @@ import unittest
 import numpy as np
 import onnx
 
-from scripts.npu import machine
-from scripts.npu.isa import SRAM, Buffer, Command, Op, Program
+from native_engine import BUILD, Engine
+from scripts.npu import host, machine
+from scripts.npu.isa import CONV_PARAMS, SRAM, Buffer, Command, Op, Program
 from scripts.npu.lower import lower
 from scripts.npu.reference import Reference
 from scripts.npu.schedule import schedule
-
-BUILD = Path("build/npu").resolve()
-
-
-class Engine:
-    def __init__(self, kib):
-        self.capacity = kib * 1024
-        lib = ct.CDLL(str(BUILD / f"engine{kib}.so"))
-        self.words = (ct.c_uint64 * 4).in_dll(lib, "mac_words")
-        self.kernel = lib.flint_npu
-        self.kernel.argtypes = [ct.c_void_p] * 3 + [ct.c_uint32] * 2 + [ct.c_uint64]
-        self.kernel.restype = None
-
-    def launch(self, program, image, tag=0, patch=None, truncate=0):
-        code = np.frombuffer(program.encode(), "<u4").copy()
-        for index, value in (patch or {}).items():
-            code[index] = value
-        # Fresh poisoned DDR for each launch. Only the prefix in SRAM may persist.
-        storage = np.full(program.ddr + 128, -31, np.int8)
-        arena = storage[64:-64]
-        arena[program.image.addr:program.image.end] = image.ravel()
-        status = np.full(4, 0xffffffff, "<u4")
-        self.words[:] = [0] * 4
-        self.kernel(code.ctypes.data, arena.ctypes.data, status.ctypes.data,
-                    code.nbytes - truncate, arena.nbytes, tag)
-        np.testing.assert_array_equal(storage[:64], -31)
-        np.testing.assert_array_equal(storage[-64:], -31)
-        return tuple(map(int, status)), arena
-
-    def check(self, program, image, heads, tag=0, warm=False):
-        status, arena = self.launch(program, image, tag)
-        filled = 0 if warm else program.resident
-        np.testing.assert_equal(status, (0, len(program.commands), filled, self.capacity))
-        counts = machine.measure(program)
-        reads, weights, metadata, writes = (4 * n for n in self.words)
-        np.testing.assert_equal((reads, weights + metadata, writes),
-                                (counts["ddr_read"], counts["constants"] + filled, counts["ddr_write"]))
-        for i, buf in enumerate(program.outputs):
-            actual = arena[buf.addr:buf.end].reshape(buf.shape)
-            np.testing.assert_array_equal(actual, heads[i], err_msg=f"head {i}")
 
 
 class TestHardware(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         model = onnx.load("models/yolov5n-int8.onnx")
+        cls.model = model
         cls.graph = lower(model)
         cls.engines = {k: Engine(k) for k in (256, 512)}
         cls.normal = schedule(cls.graph, 256 * 1024, 64).program
         cls.pinned = schedule(cls.graph, 256 * 1024, 64, order="chain", pin=16384).program
         image = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
+        cls.source = image
         ref = Reference(model, cls.graph)
-        cls.image, cls.heads, _ = ref.check(cls.normal.encode(), image)
+        cls.image, cls.heads, cls.decoded = ref.check(cls.normal.encode(), image)
         cls.other, cls.expected, _ = ref.check(cls.pinned.encode(), 1 - image)
 
     def test_schedules(self):
         # Optional full sweep across both firmware sizes, schedules and tile heights.
         plans = [(0, 0, "graph", True, "first"), (128, 7, "graph", False, "first"),
                  (256, 64, "graph", True, "first"), (512, 32, "chain", True, "reuse")]
-        if os.environ.get("NPU_SWEEP") == "1":
+        if os.environ.get("SWEEP") == "1":
             plans.extend(product((0, 64, 128, 256, 512), (0, 4, 8, 16, 32, 64),
                                  ("graph", "chain"), (True,), ("first", "reuse")))
         ops = set()
@@ -119,6 +81,29 @@ class TestHardware(unittest.TestCase):
         for truncate in (4, len(p.encode()) - 8):
             status, _ = e.launch(p, self.image, truncate=truncate)
             self.assertEqual(status[:2], (1, none))
+
+    def test_conv_tails(self):
+        # Partial output groups, multi-pass filters and nontrivial zero points.
+        rng = np.random.default_rng(2026)
+        for k, stride, shape, m, pad in [(1, 1, (512, 4, 7), 257, 0),
+                                         (3, 2, (128, 9, 16), 67, 1),
+                                         (6, 1, (4, 8, 12), 13, 2),
+                                         (6, 2, (3, 8, 16), 17, 2)]:
+            c, h, w = shape
+            oh = (h + 2 * pad - k) // stride + 1
+            ow = (w + 2 * pad - k) // stride + 1
+            # Stride-one 6x6 needs asymmetric padding for a packed width.
+            if k == 6 and stride == 1:
+                oh, ow = h, w
+            x = rng.integers(-128, 128, shape, dtype=np.int8)
+            cmd = Command(Op.CONV, 0, x.nbytes, c, h, w, m=m, oh=oh, ow=ow,
+                          k=k, left=pad, top=pad, stride=stride)
+            bias = rng.integers(-10000, 10000, m, dtype="<i4")
+            bias[:2] = [-2147483648, 2147483647]
+            params = (CONV_PARAMS.pack(-73, 41, -17, 1, 2 ** -14) +
+                      rng.bytes(cmd.weights) + bias.tobytes() + rng.bytes(256))
+            expected = machine.conv(cmd, x, params)
+            self.engines[256].check_conv(cmd, x, params, expected)
 
     def test_small_vectors(self):
         # Negative-only channels, short rows and the maximum line buffer width.
@@ -165,12 +150,31 @@ class TestHardware(unittest.TestCase):
     def test_runner(self):
         with TemporaryDirectory() as d:
             folder = Path(d)
-            args = [BUILD / "runner", "mock.xclbin", "program.flint", "images.i8", "256", "2"]
-            (folder / "images.i8").write_bytes(self.image.tobytes() + self.other.tobytes())
+            args = [BUILD / "runner", "mock.xclbin", "program.flint", "images.i8", "512", "2", "probe"]
+            host.export(self.model, self.graph, folder)
+            self.source.tofile(folder / "input.bin")
             (folder / "program.flint").write_bytes(self.pinned.encode())
+            host.prepare(folder, folder, probe=True)
             subprocess.run(args, cwd=d, check=True)
+            host.finish(folder, folder, probe=True)
+            self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
             self.assertEqual((folder / "heads.i8").read_bytes(),
                              b"".join(y.tobytes() for y in (*self.heads, *self.expected)))
+            # Normal inference only uses the saved input and output subgraphs.
+            (folder / "reference.onnx").unlink()
+            host.prepare(folder, folder, probe=False)
+            for tail in (["run"], ["benchmark", "0", "3", "2"], ["benchmark", "1", "1", "1"]):
+                result = subprocess.run(args[:-1] + tail, cwd=d, check=True, capture_output=True)
+                if tail[0] == "benchmark":
+                    self.assertIn(f"YOLO_BENCHMARK runs={tail[2]} warmup={tail[1]} inflight={tail[3]}".encode(),
+                                  result.stderr)
+                host.finish(folder, folder, probe=False)
+                self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
+            for tail in (["probe"], ["benchmark", "0", "0", "1"], ["benchmark", "1", "1", "2"]):
+                self.assertNotEqual(subprocess.run(args[:-1] + tail, cwd=d, capture_output=True).returncode, 0)
+            (folder / "heads.i8").write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "head bytes"):
+                host.finish(folder, folder, probe=False)
             code = np.frombuffer(self.normal.encode(), "<u4").copy()
             # Skip the producer by reading a valid but unwritten DDR region.
             code[8 + 4 * (1 + len(self.normal.outputs)) + 1] = self.normal.image.end

@@ -22,6 +22,7 @@ require() {
 }
 
 action=$1
+shift
 case "$action" in
   clean)
     rm -rf hw/build hw/report
@@ -46,28 +47,17 @@ case "$action" in
     exec ssh -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
       -- "$KV260_HOST" 'timeout -k 3s 30s python3 -u -' < scripts/kv260/health.py
     ;;
-  test-fusion) exec ./tests/myaccel/test_qdq_fusion.sh ;;
-  run-local)
-    ./scripts/yolo/build_local.sh
-    "${LOCAL_DRIVER_OUT:-build/yolo-myaccel-driver}" build/bus-input.bin build/bus-myaccel.bin
-    exec .venv/bin/python scripts/yolo/postprocess_yolo.py samples/bus.jpg build/bus-myaccel.bin
-    ;;
+  run-local|build) ;;
   hls-build)
-    [[ ${MIXED:-0} == 0 || $MIXED == 1 ]] || { echo "MIXED must be 0 or 1." >&2; exit 2; }
-    [[ ${NPU:-0} == 0 || $NPU == 1 ]] || { echo "NPU must be 0 or 1." >&2; exit 2; }
-    if [[ ${NPU:-0} == 1 ]]; then
-      [[ ${MIXED:-0} == 0 ]] || { echo "MIXED and NPU are separate firmware targets." >&2; exit 2; }
-      [[ ${NPU_KIB:-256} =~ ^(256|512)$ && ${NPU_CUS:-2} =~ ^[12]$ ]] ||
-        { echo "Use NPU_KIB=256 or 512 and NPU_CUS=1 or 2." >&2; exit 2; }
-    fi
+    [[ ${SRAM_KIB:-256} =~ ^(256|512)$ && ${CUS:-2} =~ ^[12]$ ]] ||
+      { echo "Use SRAM_KIB=256 or 512 and CUS=1 or 2." >&2; exit 2; }
     require VITIS_HOST VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO
     for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO; do
       [[ ${!name} == /* ]] || { echo "$name must be an absolute path on the Vitis server." >&2; exit 2; }
     done
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
-  mlir-build) ;;
-  hls-deploy|mlir-deploy|probe|run|benchmark|profile|npu-run) require KV260_HOST ;;
+  hls-deploy|probe|run|benchmark|profile) require KV260_HOST ;;
   *) echo "Unknown action: $action. See make help." >&2; exit 2 ;;
 esac
 
@@ -78,17 +68,10 @@ trap 'rm -rf "$tmp"' EXIT
 
 case "$action" in
   hls-build)
-    sources=(hw/hls/MacInt8.{cpp,h} hw/hls/Int8Requantize.h hw/hls/MacCore.h
+    sources=(hw/hls/Npu.{cpp,h} hw/hls/NpuVectors.h hw/hls/Int8Requantize.h hw/hls/MacCore.h
              scripts/vitis/*.sh scripts/vitis/*.tcl)
-    if [[ ${NPU:-0} == 1 ]]; then
-      sources+=(hw/hls/Npu.{cpp,h} hw/hls/NpuVectors.h)
-    fi
-    if [[ ${MIXED:-0} == 1 ]]; then
-      fp32=third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime
-      sources+=("$fp32"/Conv{1x1,3x3}Kernel.{cpp,h})
-    fi
     # Send only the server settings, never the Mac's .env.
-    for name in MIXED NPU NPU_KIB NPU_CUS VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
+    for name in SRAM_KIB CUS VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
                 VITIS_PROFILE; do
       printf 'export %s=%q\n' "$name" "${!name:-}"
     done > "$tmp/vitis.env"
@@ -137,125 +120,81 @@ case "$action" in
     rm -f build/.hls-pending
     echo "Firmware ready in build/firmware.tar.gz. Use make hls-deploy to activate it."
     ;;
-  npu-run)
-    shift
-    .venv/bin/python -m scripts.npu compile "$@" --verify build/bus-input.bin --board-pair --out "$tmp"
-    export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
-    export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
-    AARCH64_OUT_DIR="$tmp" ./scripts/mac/cross_compile.sh --npu
-    result=$(mktemp -d build/npu-board.XXXXXX)
-    mv "$tmp"/{program.flint,images.i8,plan.json,commands.txt,traffic.csv,expected.i8} "$result/"
-    echo "Program, reference and board results in $result"
-    tar -czf - -C "$tmp" npu_runner -C "$PWD/$result" program.flint images.i8 |
-      ssh -- "$KV260_HOST" 'set -e
-        fw=/lib/firmware/xilinx/flint
-        read -r mode abi kib cus < "$fw/build-info"
-        if [ "$abi" != npu-v1 ]; then
-          echo "Expected NPU firmware. Build with NPU=1 and deploy first." >&2
-          exit 2
-        fi
-        work=$(mktemp -d)
-        trap "rm -rf \"$work\"" EXIT
-        cd "$work"
-        tar -xzf -
-        unset XCL_EMULATION_MODE XRT_INI_PATH
-        ./npu_runner "$fw/flint.xclbin" program.flint images.i8 "$kib" "$cus" >&2
-        cat heads.i8' > "$result/actual.i8"
-    cmp "$result/expected.i8" "$result/actual.i8"
-    echo "PASS both frames on every NPU compute unit against ONNX Runtime"
-    ;;
-  mlir-build)
-    export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
-    export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
-    export ONNX_MLIR_BIN=${ONNX_MLIR_BIN:-third_party/onnx-mlir/build-host-exact/Release/bin/onnx-mlir}
-    export AARCH64_MODEL=${AARCH64_MODEL:-models/yolov5n-int8.onnx}
-    .venv/bin/python scripts/yolo/plan_mac.py "$AARCH64_MODEL" "$tmp/planned.onnx"
-    export AARCH64_MODEL="$tmp/planned.onnx"
-    export MYACCEL_USE_XRT=1 ONNX_MLIR_DISABLE_RECOMPOSE=1
-    AARCH64_OUT_DIR="$tmp" ./scripts/mac/cross_compile.sh
-    cp scripts/kv260/run.sh scripts/kv260/xrt-*.ini "$tmp/"
-    tar -czf "$tmp/runtime.tar.gz" -C "$tmp" yolo-myaccel-driver-aarch64 \
-      yolov5n-myaccel-aarch64.so host_xrt_conv_test runtime-libs run.sh \
-      xrt-host-profile.ini xrt-counters.ini xrt-profile.ini
-    mv "$tmp/runtime.tar.gz" build/runtime.tar.gz
-    echo "Runtime ready in build/runtime.tar.gz. Use make mlir-deploy to upload it."
-    ;;
-  hls-deploy|mlir-deploy)
-    if [[ "$action" == hls-deploy ]]; then
-      [[ ! -e build/.hls-pending ]] || { echo "Run make hls-fetch before deploying firmware." >&2; exit 2; }
-      bundle=firmware
-      producer=hls-fetch
-    else
-      bundle=runtime
-      producer=mlir-build
-    fi
-    [[ -s build/$bundle.tar.gz ]] || { echo "Run make $producer first." >&2; exit 2; }
-    ssh -- "$KV260_HOST" "dest=$bundle"'; set -e
+  hls-deploy)
+    [[ ! -e build/.hls-pending && -s build/firmware.tar.gz ]] ||
+      { echo "Run make hls-fetch before deploying firmware." >&2; exit 2; }
+    ssh -- "$KV260_HOST" 'set -e
       mkdir -p flint
       cd flint
-      stage=$(mktemp -d "$dest.XXXXXX")
+      stage=$(mktemp -d firmware.XXXXXX)
       trap "rm -rf \"$stage\"" EXIT
       tar -xzf - -C "$stage"
-      if [ -d "$dest" ]; then
-        rm -rf "$dest.previous"
-        mv "$dest" "$dest.previous"
+      if [ -d firmware ]; then
+        rm -rf firmware.previous
+        mv firmware firmware.previous
       fi
-      mv "$stage" "$dest"' < "build/$bundle.tar.gz"
-    if [[ "$action" == hls-deploy ]]; then
-      ssh -t -- "$KV260_HOST" 'cd flint/firmware && bash install.sh'
-    fi
+      mv "$stage" firmware' < build/firmware.tar.gz
+    ssh -t -- "$KV260_HOST" 'cd flint/firmware && bash install.sh'
     ;;
-  probe|run|benchmark|profile)
-    iterations=""
-    summary='^YOLO_BENCHMARK '
+  build)
+    .venv/bin/python -m scripts.npu compile --kib "${SRAM_KIB:-256}" "$@" --host --out "$tmp/runtime"
+    export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
+    export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
+    AARCH64_OUT_DIR="$tmp/runtime" ./scripts/mac/cross_compile.sh
+    if [[ -d build/kv260 ]]; then mv build/kv260 "$tmp/previous"; fi
+    mv "$tmp/runtime" build/kv260
+    echo "Compiled program, host graphs and Arm runner in build/kv260"
+    ;;
+  run-local|probe|run|benchmark|profile)
+    [[ ${CPU:-0} == 0 ]] || { echo "Use make run-local for native inference." >&2; exit 2; }
+    warmup=${WARMUP:-1}
+    runs=${RUNS:-10}
+    workers=1
     if [[ $action == benchmark || $action == profile ]]; then
-      warmup=${WARMUP:-1}
-      runs=${RUNS:-10}
-      [[ $warmup =~ ^[0-9]+$ && $runs =~ ^[1-9][0-9]*$ ]] ||
-        { echo "Use integer WARMUP >= 0 and RUNS >= 1." >&2; exit 2; }
-      iterations=" $warmup $runs"
+      [[ $warmup =~ ^[0-9]{1,6}$ && $runs =~ ^[1-9][0-9]{0,5}$ && ${ASYNC:-0} =~ ^[01]$ ]] ||
+        { echo "Use WARMUP=0..999999, RUNS=1..999999 and ASYNC=0 or 1." >&2; exit 2; }
       if [[ ${ASYNC:-0} == 1 ]]; then
-        [[ ${CPU:-0} != 1 && $runs -ge 2 ]] ||
-          { echo "ASYNC=1 requires FPGA inference and RUNS >= 2." >&2; exit 2; }
-        iterations+=" async"
-        summary+='.* inflight=2 '
+        [[ $runs -ge 2 ]] || { echo "ASYNC=1 requires RUNS >= 2." >&2; exit 2; }
+        workers=2
       fi
     fi
-    if [[ ${CPU:-0} == 1 ]]; then
-      case "$action" in
-        run) action=cpu ;;
-        benchmark) action=benchmark-cpu ;;
-        profile) echo "Use make benchmark CPU=1 for CPU timings." >&2; exit 2 ;;
-      esac
+    bundle=$PWD/build/kv260
+    if [[ $action != run-local && ! -x $bundle/npu_runner ]]; then
+      echo "Run make build to compile the program and Arm runner." >&2
+      exit 2
     fi
-    input=/dev/null
-    if [[ $action != probe ]]; then
-      make -s .venv/.requirements
-      image=${IMAGE:-samples/bus.jpg}
-      input="$tmp/input.bin"
-      .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$input"
+    # An explicit schedule overrides the compiled program just for this run.
+    if [[ $action == run-local || $# -gt 0 ]]; then
+      bundle="$tmp/program"
+      .venv/bin/python -m scripts.npu compile --kib "${SRAM_KIB:-256}" "$@" --host --out "$bundle"
     fi
-    save_results() {
-      local result
-      result=$(mktemp -d build/run.XXXXXX)
-      mv "$tmp"/* "$result/"
-      echo "Results saved to $result"
-    }
-    disable=0
-    if [[ ${RESIDENCY:-1} == 0 ]]; then disable=1; fi
-    ssh -- "$KV260_HOST" "cd flint/runtime && FLINT_DISABLE_RESIDENCY=$disable bash run.sh $action$iterations" < "$input" |
-      tar -xzf - -C "$tmp" || {
-        status=$?
-        if [[ $action == profile && -f $tmp/run.log ]]; then save_results; fi
-        exit "$status"
-      }
-    if [[ -n $iterations ]] && ! grep -q "$summary" "$tmp/run.log"; then
-      echo "Missing requested benchmark summary. Rebuild and deploy the runtime." >&2
-      exit 1
+    result=$(mktemp -d "$PWD/build/run.XXXXXX")
+    echo "Results in $result"
+    cp "$bundle"/{program.flint,commands.txt,plan.json,traffic.csv} "$result/"
+    image=${IMAGE:-samples/bus.jpg}
+    .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$result/input.bin"
+    options=()
+    if [[ $action == probe ]]; then options+=(--probe); fi
+    .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" ${options[@]+"${options[@]}"}
+    if [[ $action == run-local ]]; then
+      runner=$PWD/build/npu/runner
+      (cd "$result" && "$runner" native program.flint images.i8 512 1 run) 2>&1 | tee "$result/run.log"
+    else
+      printf '%s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" > "$tmp/request"
+      tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
+        -C "$PWD/build/kv260" npu_runner -C "$result" program.flint images.i8 -C "$tmp" request |
+        ssh -- "$KV260_HOST" 'set -e
+          work=$(mktemp -d)
+          trap "rm -rf \"$work\"" EXIT
+          cd "$work"
+          tar -xzf -
+          bash run.sh' | tar -xzf - -C "$result"
     fi
-    if [[ $action != probe ]]; then
-      .venv/bin/python scripts/yolo/postprocess_yolo.py "$image" "$tmp/output.bin"
+    if [[ $action == benchmark || $action == profile ]]; then
+      grep -q "^YOLO_BENCHMARK runs=$runs .* inflight=$workers " "$result/run.log" ||
+        { echo "Missing requested benchmark results." >&2; exit 1; }
     fi
-    save_results
+    .venv/bin/python -m scripts.npu.host finish "$bundle" "$result" ${options[@]+"${options[@]}"}
+    .venv/bin/python scripts/yolo/postprocess_yolo.py "$image" "$result/output.bin"
     ;;
 esac

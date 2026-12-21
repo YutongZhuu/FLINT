@@ -15,22 +15,10 @@ done
 
 profile=${VITIS_PROFILE:-0}
 compile_flags=(--report_level 2)
-kernel=mac_i8
-source_file=hw/hls/MacInt8.cpp
-cus=2
-ports=4
-activation_port=0
-abi=mac-v3
-if [[ ${NPU:-0} == 1 ]]; then
-  kernel=flint_npu
-  source_file=hw/hls/Npu.cpp
-  cus=${NPU_CUS:-2}
-  kib=${NPU_KIB:-256}
-  ports=3
-  activation_port=1
-  abi="npu-v1 $kib $cus"
-  compile_flags+=(--define "FLINT_NPU_KIB=$kib")
-fi
+kernel=flint_npu
+cus=${CUS:-2}
+kib=${SRAM_KIB:-256}
+compile_flags+=(--define "FLINT_NPU_KIB=$kib")
 link_flags=(--connectivity.nk "$kernel:$cus" --report_level 1
             --advanced.param compiler.addOutputTypes=hw_export)
 case "$profile" in
@@ -45,9 +33,9 @@ case "$profile" in
     fi
     link_flags+=(--profile.stall "all:all:$monitor")
     for ((i=1; i<=cus; i++)); do
-      for ((port=0; port<ports; port++)); do
+      for ((port=0; port<3; port++)); do
         mode=counters
-        if [[ $port == "$activation_port" ]]; then mode=$monitor; fi
+        if [[ $port == 1 ]]; then mode=$monitor; fi
         link_flags+=(--profile.data "$kernel:${kernel}_$i:m_axi_gmem$port:$mode")
       done
     done
@@ -56,7 +44,6 @@ case "$profile" in
 esac
 
 mkdir -p build result/reports
-objects=()
 run_vitis() {
   local step=$1
   shift
@@ -66,31 +53,17 @@ run_vitis() {
     --log_dir "build/$step/logs" "$@"
 }
 
-compile_kernel() {
-  local name=$1 source=$2 report
-  run_vitis "$name" --compile --kernel "$name" --include "$(dirname "$source")" \
-    "${compile_flags[@]}" "$source" --output "build/$name.xo"
-  objects+=("build/$name.xo")
-  report=$(find "build/$name" -path "*/hls_reports/${name}_csynth.rpt" -print -quit)
-  [[ -s "$report" ]] || { echo "Missing HLS report for $name" >&2; exit 1; }
-  cp "$report" result/reports/
-  if [[ $name == "$kernel" ]]; then
-    # The non-inlined multiply function can have its own loop/II report.
-    mkdir -p "result/reports/$name"
-    find "build/$name" -name '*_csynth.rpt' ! -name "${name}_csynth.rpt" \
-      -exec cp {} "result/reports/$name/" \;
-  fi
-}
-
-if [[ ${MIXED:-0} == 1 ]]; then
-  fp32=third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime
-  compile_kernel conv1x1_kernel "$fp32/Conv1x1Kernel.cpp"
-  compile_kernel conv3x3_kernel "$fp32/Conv3x3Kernel.cpp"
-fi
-compile_kernel "$kernel" "$source_file"
+run_vitis "$kernel" --compile --kernel "$kernel" --include hw/hls \
+  "${compile_flags[@]}" hw/hls/Npu.cpp --output "build/$kernel.xo"
+report=$(find "build/$kernel" -path "*/hls_reports/${kernel}_csynth.rpt" -print -quit)
+[[ -s "$report" ]] || { echo "Missing HLS report for $kernel" >&2; exit 1; }
+cp "$report" result/reports/
+mkdir -p "result/reports/$kernel"
+find "build/$kernel" -name '*_csynth.rpt' ! -name "${kernel}_csynth.rpt" \
+  -exec cp {} "result/reports/$kernel/" \;
 
 run_vitis link --link --clock.defaultFreqHz "${KV260_KERNEL_CLOCK_HZ:-100000000}" \
-  "${link_flags[@]}" "${objects[@]}" --output build/flint.xclbin
+  "${link_flags[@]}" "build/$kernel.xo" --output build/flint.xclbin
 checkpoint=$(find build/link/tmp -type f -name '*_routed.dcp' -print -quit)
 [[ -s "$checkpoint" ]] || { echo "Missing routed Vivado checkpoint" >&2; exit 1; }
 vivado -mode batch -notrace -nojournal -nolog -source scripts/vitis/post_route_reports.tcl \
@@ -105,7 +78,7 @@ export KV260_APP_NAME=flint
 ./scripts/vitis/package_firmware.sh build/flint.xclbin build/flint.dtbo result/firmware
 (
   cd result/firmware
-  printf '%s %s\n' "$profile" "$abi" > build-info
+  printf '%s npu-v1 %s %s\n' "$profile" "$kib" "$cus" > build-info
   sha256sum flint.bit.bin flint.dtbo flint.xclbin shell.json build-info > SHA256SUMS
 )
 touch complete

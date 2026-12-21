@@ -1,0 +1,56 @@
+"""Native FLNT kernel harness with guard bytes and logical port counters."""
+import ctypes as ct
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+from scripts.npu import machine
+from scripts.npu.isa import Buffer, Program
+
+BUILD = Path("build/npu").resolve()
+
+
+class Engine:
+    def __init__(self, kib):
+        self.capacity = kib * 1024
+        lib = ct.CDLL(str(BUILD / f"engine{kib}.so"))
+        self.words = (ct.c_uint64 * 4).in_dll(lib, "mac_words")
+        self.kernel = lib.flint_npu
+        self.kernel.argtypes = [ct.c_void_p] * 3 + [ct.c_uint32] * 2 + [ct.c_uint64]
+        self.kernel.restype = None
+
+    def launch(self, program, image, tag=0, patch=None, truncate=0):
+        code = np.frombuffer(program.encode(), "<u4").copy()
+        for index, value in (patch or {}).items():
+            code[index] = value
+        # Fresh poisoned DDR for each launch. Only the prefix in SRAM may persist.
+        storage = np.full(program.ddr + 128, -31, np.int8)
+        arena = storage[64:-64]
+        arena[program.image.addr:program.image.end] = image.ravel()
+        status = np.full(4, 0xffffffff, "<u4")
+        self.words[:] = [0] * 4
+        self.kernel(code.ctypes.data, arena.ctypes.data, status.ctypes.data,
+                    code.nbytes - truncate, arena.nbytes, tag)
+        np.testing.assert_array_equal(storage[:64], -31)
+        np.testing.assert_array_equal(storage[-64:], -31)
+        return tuple(map(int, status)), arena
+
+    def check(self, program, image, heads, tag=0, warm=False):
+        status, arena = self.launch(program, image, tag)
+        filled = 0 if warm else program.resident
+        np.testing.assert_equal(status, (0, len(program.commands), filled, self.capacity))
+        counts = machine.measure(program)
+        reads, weights, metadata, writes = (4 * n for n in self.words)
+        np.testing.assert_equal((reads, weights + metadata, writes),
+                                (counts["ddr_read"], counts["constants"] + filled, counts["ddr_write"]))
+        for i, buf in enumerate(program.outputs):
+            actual = arena[buf.addr:buf.end].reshape(buf.shape)
+            np.testing.assert_array_equal(actual, heads[i], err_msg=f"head {i}")
+
+    def check_conv(self, cmd, image, params, expected):
+        # Isolate a single descriptor in a DDR-only FLNT program.
+        op = replace(cmd, a=0, dst=image.nbytes, params=0)
+        p = Program(0, image.nbytes + expected.nbytes, Buffer(0, *image.shape),
+                    (op.output,), (op,), params)
+        self.check(p, image, [expected])

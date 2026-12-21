@@ -1,11 +1,10 @@
 # FLNT v1 on the KV260
 
-The experimental `flint_npu` kernel runs a complete [FLNT v1 program](simulator.md#binary-format-v1)
+The `flint_npu` kernel runs a complete [FLNT v1 program](simulator.md#binary-format-v1)
 in one launch per frame. The compiler owns placement and lifetimes. Each
 compute unit (CU) executes its stream in order and has its own activation
 arena in DDR and its own on-chip SRAM. Two CUs can run independent frames
-from the same immutable program buffer. The existing `mac-v3` firmware
-remains the default for ONNX-MLIR.
+from the same immutable program buffer.
 
 **Validation status** — The HLS C++ source and runner have been exercised
 natively. Synthesis, timing, resource fit, the real XRT build and board
@@ -14,8 +13,8 @@ execution still need verification.
 ## Run without Xilinx tools
 
 ```sh
-make test test-yolo test-sim test-npu
-make test-npu NPU_SWEEP=1
+make test
+make test SWEEP=1
 ```
 
 The second command adds 120 schedules spanning five SRAM budgets up to
@@ -29,15 +28,12 @@ synchronously and cannot predict hardware throughput.
 
 ## Build and check on the KV260
 
-Use the SSH, Vitis, sysroot and XRT setup in the [workflow](workflow.md#one-time-setup).
-The standalone runner uses the matching Arm XRT headers and library on
-the Mac and the installed XRT library on the board. It skips ONNX-MLIR.
-Run from the Mac repository root.
+Follow the [workflow](workflow.md#one-time-setup) to set up and run
+the board. Start the build, compile the program and runner on the Mac,
+then retrieve the reports.
 
 ```sh
-make hls-build NPU=1
-make hls-logs
-make hls-fetch
+make hls-build build hls-logs hls-fetch
 ```
 
 Inspect `build/reports/flint_npu_csynth.rpt`, the function reports in
@@ -46,35 +42,27 @@ Inspect `build/reports/flint_npu_csynth.rpt`, the function reports in
 port conflicts in the vector loops. The default requests two CUs, each
 with 256 KiB of shared activation and constant storage, in addition to the
 MAC's weight, line and accumulator buffers. If routing is tight, try
-`make hls-build NPU=1 NPU_CUS=1`. A larger single-CU experiment uses
-`NPU_KIB=512 NPU_CUS=1`. Each new build replaces the previous remote job.
+`make hls-build CUS=1`. A larger single-CU experiment uses
+`SRAM_KIB=512 CUS=1`. Each new build replaces the previous remote job.
 
 **Deployment interrupts anyone using the FPGA.** Once the build is ready,
 install the image and test both the baseline and the pinned schedule.
 
 ```sh
-make hls-deploy health
-make npu-run
-make npu-run SIM_ARGS='--order chain --pin 16'
-# With the 512 KiB firmware
-make npu-run SIM_ARGS='--kib 512 --rows 32 --order chain --policy reuse'
+make hls-deploy health probe run
+make probe SIM_ARGS='--order chain --pin 16'
 ```
 
-The Mac prepares the bus image and its intensity inverse, verifies both
-against ONNX Runtime, and stages the runner, program and two images in a
-temporary board directory. The [runner](../driver/npu_runner.cpp) submits
-one frame to each named CU before waiting, swaps frames on the second
-round and checks that the CUs agree. A single CU runs both images in
-sequence. On the pinned schedule, expect 16,060 bytes loaded per CU on
-the first frame and zero on the second. The Mac compares both returned
-sets of heads byte for byte and saves the program, inputs, plan, traffic
-report, expected heads and actual heads under `build/npu-board.*/`.
-Submission-to-completion times exclude host transfers and SSH.
+The [runner](../driver/npu_runner.cpp) submits one frame to each named CU
+before waiting. The probe uses the image and its intensity inverse,
+swaps frames on the second round and checks that both CUs agree. A single
+CU runs both images in sequence. On the pinned schedule, expect 16,060
+bytes loaded per CU on the first frame and zero on the second. The Mac
+checks both sets of raw heads against the simulator and compares decoded
+predictions against the original model. See [build outputs](build.md).
 
 Firmware metadata records the profile, `npu-v1`, SRAM KiB and CU count.
-`make npu-run` checks this marker. To return to the ONNX-MLIR workflow,
-build and deploy the default image again with the [matching runtime](workflow.md#build-and-run).
-`MIXED=1` applies only to the default image.
+Both the health check and the board script verify this marker.
 
 ## Data movement
 
@@ -96,7 +84,7 @@ bytes gives the simulator's 27,587,668 logical bytes per frame. This total
 excludes 96 bytes of header and I/O descriptors and 16 bytes of status.
 Physical AXI traffic depends on burst packing and the memory controller.
 
-- [MacCore.h](../hw/hls/MacCore.h) implements the shared blocking MAC
+- [MacCore.h](../hw/hls/MacCore.h) implements the blocking MAC
   array, spatial window generator, bias, requantization and optional SiLU.
   It can read inputs and parameters from SRAM and drain to SRAM or DDR.
 - [NpuVectors.h](../hw/hls/NpuVectors.h) handles pitched transfers, channel

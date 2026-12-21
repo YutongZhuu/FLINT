@@ -16,8 +16,6 @@ packages=(
   libgcc-12-dev
   libstdc++6
   libstdc++-12-dev
-  libomp5-14
-  libomp-14-dev
   linux-libc-dev
   libuuid1
   uuid-dev
@@ -100,4 +98,4 @@ done
 
 echo
 echo "sysroot ready: $sysroot"
-echo "Use make mlir-build to cross-compile for the KV260."
+echo "Use make build to cross-compile for the KV260."

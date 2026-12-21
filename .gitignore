@@ -4,6 +4,7 @@
 /hw/build/
 /hw/report/
 /toolchains/
+/third_party/onnx-mlir/
 kv260-xrt-2.13.0/
 .venv/
 __pycache__/

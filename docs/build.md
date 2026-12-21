@@ -1,64 +1,54 @@
-# Compiler and inference
+# Compilation and inference
 
-Run these commands from the repository root after [initializing submodules](../README.md#start-here).
+`make build` produces a self-contained FLNT program for the quantized
+YOLOv5n graph and compiles a standalone Arm XRT runner. The FPGA executes
+all 60 convolutions, 57 SiLUs, seven residual adds, pooling, resizing and
+channel joins. The host performs only the endpoint operations during
+ordinary inference.
 
-## Build MyAccel
+## Artifacts
 
-If you already have an ONNX-MLIR build with MyAccel, set `ONNX_MLIR_BIN` in
-`.env` and skip the compiler build.
+The Mac stores a successful build in `build/kv260/`. The [compiler](../scripts/npu/__main__.py)
+also exports the boundary subgraphs from the original model so the input
+scale, zero point and detection decoder match its calibration.
 
-Build the [fork's pinned LLVM revision](https://github.com/YutongZhuu/onnx-mlir/blob/13a09d37c69c2aa54368628055c7068d96713d3e/docs/BuildOnLinuxOSX.md#mlir).
-For the KV260, include AArch64 in `LLVM_TARGETS_TO_BUILD`. Then point
-`LLVM_BUILD` at the resulting build directory.
+| File | Purpose |
+| --- | --- |
+| `program.flint` | Executable commands, I/O descriptors and packed model parameters |
+| `npu_runner` | Arm executable linked against the board's XRT version |
+| `quantize.onnx`, `decode.onnx` | Mac input and output subgraphs |
+| `reference.onnx` | Original graph for the independent probe check |
+| `commands.txt`, `plan.json`, `traffic.csv` | Instruction listing, placement and logical requests |
 
-```sh
-export LLVM_BUILD=/absolute/path/to/llvm-project/build
-compiler=third_party/onnx-mlir/build-host-exact
-cmake -G Ninja -S third_party/onnx-mlir -B "$compiler" \
-  -DCMAKE_CXX_COMPILER=/usr/bin/c++ \
-  -DCMAKE_BUILD_TYPE=Release -DONNX_MLIR_ACCELERATORS=MyAccel \
-  -DLLVM_DIR="$LLVM_BUILD/lib/cmake/llvm" \
-  -DMLIR_DIR="$LLVM_BUILD/lib/cmake/mlir" \
-  -DCMAKE_C_FLAGS="-I$PWD/hw/hls" -DCMAKE_CXX_FLAGS="-I$PWD/hw/hls"
-cmake --build "$compiler" --config Release --target onnx-mlir
-"$compiler/Release/bin/onnx-mlir" --version
-```
+For each command the Mac letterboxes the supplied image to 640×640 RGB.
+[Host processing](../scripts/npu/host.py) runs only the input quantizer
+before launch. The runner receives packed INT8 input, the program and the
+requested execution mode. It writes the detection heads in descriptor
+order. The Mac runs the decoder on those exact heads, then applies the
+confidence threshold and class-wise non-maximum suppression and prints
+coordinates in the original image.
 
-## Run and verify
+## Reproduce a result
 
 ```sh
 make run-local
-make test-fusion
+make run
 ```
 
-`make run-local` converts `models/yolov5n.onnx` from FP16 to FP32 and checks
-for `my_conv_f32` in the LLVM IR. The [driver](../driver/yolo_driver.cpp) runs
-on `samples/bus.jpg`. Results go to `build/bus-myaccel.bin`.
-
-`make test-fusion` and `make mlir-build` use the calibrated quantize/dequantize
-graph in `models/yolov5n-int8.onnx`. The [planner](residency.md)
-creates a temporary model with explicit transfer decisions and uses
-ONNX Runtime at build time to evaluate the SiLU tables. The lowering
-test expects 60 `flint_conv_i8` calls with INT8 outputs, four
-`flint_join_i8` calls and zero FP32 convolution fallbacks.
-
-After a local run on macOS, `./scripts/yolo/profile_ops.sh` saves FP32 operation
-timings to `build/profile/`. Export `ONNX_MLIR_BIN` for a custom compiler
-path because this script skips `.env`.
-
-## Compare with ONNX Runtime
-
-After a [KV260 run](workflow.md#build-and-run), replace `build/run.XXXXXX`
-with the directory printed by `make run`. Use the same input for both checks.
+Each invocation prints a new `build/run.*/` directory. It contains the
+compiled program and reports, `input.bin` (FP32 image), `images.i8`
+(quantized inputs), `heads.i8`, `output.bin` (decoded FP32 predictions)
+and `run.log`. A probe also stores `inverse.bin` for its second input.
+To compare an ordinary run against the bundled calibration, substitute
+the printed results path for `DIR`.
 
 ```sh
-result=build/run.XXXXXX
-model=models/yolov5n-int8.onnx
-.venv/bin/python -m pip install onnxruntime
-.venv/bin/python tests/compare_onnx_output.py "$model" "$result/input.bin" "$result/output.bin"
-.venv/bin/python scripts/yolo/inspect_onnxruntime_backend.py "$model" "$result/input.bin"
+.venv/bin/python tests/compare_onnx_output.py models/yolov5n-int8.onnx \
+  DIR/input.bin DIR/output.bin --max-abs 0 --min-detection-iou 0.999
 ```
 
-Nonfinite values fail the comparison. Set optional thresholds with
-`--max-abs`, `--max-rmse` or `--min-detection-iou` (after NMS).
-The inspector saves the optimized graph and CPU profile in `build/ort-inspect/`.
+The native `make run-local` path builds the C++ executor and a mock XRT
+runner using the same host endpoints. It needs neither the Arm toolchain
+nor FPGA access. `make test` also checks malformed programs, convolution
+tails, signed lookups, simulated transfer counts and weight reuse. Use
+`make test SWEEP=1` for the extended native schedule sweep.

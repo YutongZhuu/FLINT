@@ -1,6 +1,5 @@
 """Inspect the KV260 from SSH before any FLINT process calls load_xclbin."""
 from pathlib import Path
-import filecmp
 import hashlib
 import os
 import re
@@ -10,7 +9,6 @@ import subprocess
 import uuid
 
 firmware = Path("/lib/firmware/xilinx/flint")
-runtime = Path.home() / "flint/runtime"
 tree = Path("/sys/firmware/devicetree/base")
 drm = Path("/sys/class/drm")
 
@@ -54,12 +52,10 @@ def xrt():
 def firmware_layout():
     info = (firmware / "build-info").read_text().split()
     if info and info[0] in ("0", "1", "counters", "trace"):
-        if info[1:] == ["mac-v3"]:
-            return "mac_i8", 2
         if (len(info) == 4 and info[1] == "npu-v1" and
                 info[2] in ("256", "512") and info[3] in ("1", "2")):
             return "flint_npu", int(info[3])
-    raise ValueError("expected mac-v3 or npu-v1 firmware")
+    raise ValueError("expected npu-v1 firmware")
 
 
 def bundle():
@@ -135,29 +131,9 @@ def live_overlay():
 
 
 def libraries():
-    if firmware_layout()[0] == "flint_npu":
-        if "libxrt_coreutil.so" not in output("ldconfig", "-p"):
-            raise ValueError("missing board XRT library")
-        return "board XRT library present, make npu-run stages the runner on demand"
-    paths = [str(runtime / "runtime-libs"), os.getenv("LD_LIBRARY_PATH", "")]
-    env = dict(os.environ, LD_LIBRARY_PATH=":".join(filter(None, paths)))
-    system = output("ldconfig", "-p")
-    for name in ("host_xrt_conv_test", "yolo-myaccel-driver-aarch64"):
-        binary = runtime / name
-        if not os.access(binary, os.X_OK):
-            raise ValueError(f"missing executable {binary}")
-        deps = output("ldd", str(binary), env=env)
-        for line in deps.splitlines():
-            if "not found" in line:
-                raise ValueError(f"{name} needs {line.strip()}")
-        xrt_lib = re.search(r"(libxrt_coreutil\.so[.\d]*)\s+=>\s+(\S+)", deps)
-        if not xrt_lib:
-            raise ValueError(f"cannot identify the XRT library used by {name}")
-        soname, resolved = xrt_lib.groups()
-        native = re.search(rf"(?m)^\s*{re.escape(soname)}\s+.*=>\s+(\S+)", system)
-        if not native or not filecmp.cmp(resolved, native[1], shallow=False):
-            raise ValueError(f"cannot match {name}'s {soname} to the board's XRT library")
-    return "driver and probe dependencies resolve, XRT library matches the board"
+    if "libxrt_coreutil.so" not in output("ldconfig", "-p"):
+        raise ValueError("missing board XRT library")
+    return "board XRT library present"
 
 
 print(f"{os.uname().nodename}  {os.uname().release}  {os.uname().machine}")

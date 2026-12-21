@@ -1,78 +1,42 @@
 #!/usr/bin/env bash
-# Keep stdout for the result archive. Send live logs to the Mac on stderr.
+# Run inside a disposable SSH staging directory. Only the result archive goes to stdout.
 set -euo pipefail
-runtime=$(cd "$(dirname "$0")" && pwd)
-export LD_LIBRARY_PATH="$runtime/runtime-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
-unset CPU MYACCEL_FORCE_CPU MYACCEL_PROFILE XCL_EMULATION_MODE XRT_INI_PATH
-action=$1
-if [[ $action == cpu || $action == benchmark-cpu ]]; then
-  export CPU=1
-else
-  firmware=/lib/firmware/xilinx/flint
-  export MYACCEL_XCLBIN="$firmware/flint.xclbin"
-  if [[ ! -s $MYACCEL_XCLBIN || ! -s $firmware/build-info ]]; then
-    echo "Missing FLINT firmware. Run make hls-deploy first." >&2
-    exit 2
-  fi
-  read -r mode abi < "$firmware/build-info"
-  if [[ $abi != mac-v3 ]]; then
-    echo "Expected dual MAC firmware. Rebuild and deploy HLS and runtime together." >&2
-    exit 2
-  fi
-fi
-
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-cd "$work"
-if [[ $action == probe ]]; then
-  flag=--int8-all
-  if [[ $mode == trace ]]; then
-    flag=--int8-3x3-only
-    export XRT_INI_PATH="$runtime/xrt-profile.ini"
-  fi
-  command=("$runtime/host_xrt_conv_test" "$MYACCEL_XCLBIN" "$flag")
-else
-  cat > input.bin
-  command=("$runtime/yolo-myaccel-driver-aarch64" "$work/input.bin" "$work/output.bin")
-  case "$action" in
-    run|cpu) export MYACCEL_PROFILE=1 ;;
-    benchmark|benchmark-cpu|profile)
-      if [[ ${4:-} == async ]]; then
-        export OMP_NUM_THREADS=2 OMP_PROC_BIND=false
-        command+=(--async)
-      else
-        export OMP_PROC_BIND=true OMP_PLACES=cores
-        command+=(--benchmark)
-      fi
-      command+=("${2:-1}" "${3:-10}")
-      ;;
-    *) echo "Unknown run mode $action" >&2; exit 2 ;;
+runtime=$PWD
+fw=/lib/firmware/xilinx/flint
+read -r mode abi kib cus < "$fw/build-info"
+[[ $abi == npu-v1 && $kib =~ ^(256|512)$ && $cus =~ ^[12]$ ]] ||
+  { echo "Expected FLNT v1 firmware. Build and deploy it first." >&2; exit 2; }
+unset XCL_EMULATION_MODE XRT_INI_PATH
+read -r action warmup runs workers < request
+command=("$runtime/npu_runner" "$fw/flint.xclbin" "$runtime/program.flint" "$runtime/images.i8" "$kib" "$cus")
+case "$action" in
+  run|probe) command+=("$action") ;;
+  benchmark|profile)
+    [[ $workers -le $cus ]] || { echo "ASYNC=1 requires two CUs." >&2; exit 2; }
+    command+=(benchmark "$warmup" "$runs" "$workers")
+    ;;
+  *) echo "Unknown action $action" >&2; exit 2 ;;
+esac
+if [[ $action == profile ]]; then
+  case "$mode" in
+    0) export XRT_INI_PATH="$runtime/xrt-host-profile.ini" ;;
+    1|counters) export XRT_INI_PATH="$runtime/xrt-counters.ini" ;;
+    trace) export XRT_INI_PATH="$runtime/xrt-profile.ini" ;;
+    *) echo "Unknown profiling mode $mode" >&2; exit 2 ;;
   esac
-  if [[ $action == profile ]]; then
-    export MYACCEL_PROFILE=1
-    case "$mode" in
-      0) export XRT_INI_PATH="$runtime/xrt-host-profile.ini" ;;
-      1|counters) export XRT_INI_PATH="$runtime/xrt-counters.ini" ;;
-      trace) echo "Use make probe for the short trace image." >&2; exit 2 ;;
-    esac
-    command=(/usr/bin/time -v "${command[@]}")
-  fi
+  command=(/usr/bin/time -v "${command[@]}")
 fi
 
-if [[ -n ${XRT_INI_PATH:-} ]]; then
+mkdir results
+cd results
+trap 'tar -czf - -C "$runtime/results" .' EXIT
+if [[ $action == profile ]]; then
   mkdir profile
   cd profile
 fi
-"${command[@]}" 2>&1 | tee "$work/run.log" >&2 || {
-  status=$?
-  # A rejected benchmark can still leave useful XRT traces.
-  if [[ $action == profile ]]; then
-    tar -czf - -C "$work" run.log profile
-  fi
-  exit "$status"
-}
-if [[ -n ${XRT_INI_PATH:-} ]]; then
+"${command[@]}" 2>&1 | tee "$runtime/results/run.log" >&2
+if [[ $action == profile ]]; then
+  mv heads.i8 ..
   [[ -s xrt.run_summary && ( -s summary.csv || -s profile_summary.csv ) ]] ||
     { echo "Missing XRT summary" >&2; exit 1; }
   if [[ $mode == trace ]]; then
@@ -84,6 +48,3 @@ if [[ -n ${XRT_INI_PATH:-} ]]; then
     exit 1
   fi
 fi
-cd "$work"
-rm -f input.bin
-tar -czf - .

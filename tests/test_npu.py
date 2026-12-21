@@ -1,5 +1,4 @@
 """ISA, memory planner, native MAC and full quantized graph checks."""
-import ctypes as ct
 from dataclasses import replace
 import unittest
 from unittest.mock import patch
@@ -7,47 +6,28 @@ from unittest.mock import patch
 import numpy as np
 import onnx
 
+from native_engine import Engine
 from scripts.npu import machine
-from scripts.npu.isa import ADD_PARAMS, COMMAND, CONV_PARAMS, SRAM, Buffer, Command, Op, Program
+from scripts.npu.isa import ADD_PARAMS, COMMAND, SRAM, Buffer, Command, Op, Program
 from scripts.npu.lower import encode_add, lower
 from scripts.npu.reference import Reference
 from scripts.npu.schedule import schedule
 
 
 class NativeMAC:
-    """Cross-check every convolution and its four port counts against MacInt8.cpp."""
+    """Cross-check each tiled convolution through a one-command FLNT program."""
 
     def __init__(self):
-        lib = ct.CDLL("build/npu/mac.so")
-        self.words = (ct.c_uint64 * 4).in_dll(lib, "mac_words")
-        self.kernel = lib.mac_i8
-        self.kernel.restype = None
-        self.kernel.argtypes = ([ct.c_void_p] * 4 + [ct.c_int] * 14 + [ct.c_uint32] +
-                                [ct.c_int] * 5 + [ct.c_uint32])
+        self.engine = Engine(256)
         self.python = machine.conv
         self.checked = 0
 
     def __call__(self, cmd, x, constants):
         expected = self.python(cmd, x, constants)
-        actual = np.bitwise_not(expected)
-        xz, wz, yz, silu, scale = CONV_PARAMS.unpack_from(constants, cmd.params)
-        start = cmd.params + CONV_PARAMS.size
-        w = np.frombuffer(constants, np.int8, cmd.weights, start)
-        b = np.frombuffer(constants, "<i4", cmd.m + 64 * silu, start + cmd.weights)
-        assert x.flags.c_contiguous and actual.flags.c_contiguous
-        self.words[:] = [0] * 4
-        # Use packed external ports for both simulator banks. This exercises
-        # native MAC arithmetic and pass counts without any firmware extension.
-        self.kernel(x.ctypes.data, w.ctypes.data, b.ctypes.data, actual.ctypes.data,
-                    1, cmd.c, cmd.h, cmd.w, cmd.m, cmd.oh, cmd.ow, cmd.k, cmd.left,
-                    cmd.top, cmd.stride, cmd.stride, xz, wz, np.float32(scale).view(np.uint32),
-                    yz, -1, -1, 0, silu, 0)
-        np.testing.assert_array_equal(actual, expected, err_msg=str(cmd))
-        np.testing.assert_array_equal([n * 4 for n in self.words],
-                                      [x.nbytes * cmd.passes, w.nbytes, b.nbytes, actual.nbytes],
-                                      err_msg=str(cmd))
+        params = constants[cmd.params:cmd.params + cmd.constant_bytes(constants)]
+        self.engine.check_conv(cmd, x, params, expected)
         self.checked += 1
-        return actual
+        return expected
 
 
 class TestMachine(unittest.TestCase):

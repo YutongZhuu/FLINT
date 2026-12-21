@@ -21,7 +21,7 @@ static Error convolution(const Command &cmd, const Header &header,
   const uint32_t silu = meta[3], multiplier = meta[4];
   const uint32_t weights = cmd.c * cmd.m * cmd.k * cmd.k;
   if (xz < -128 || xz > 127 || wz < -128 || wz > 127 || yz < -128 || yz > 127 ||
-      silu > 1 || !myaccel_int8::isPositiveNormalMultiplier(multiplier) ||
+      silu > 1 || !flint_int8::isPositiveNormalMultiplier(multiplier) ||
       !cmd.parametersFit(header, 20 + weights + 4 * cmd.m + silu * 256))
     return BadParameters;
 
@@ -30,8 +30,8 @@ static Error convolution(const Command &cmd, const Header &header,
   const int src = x.local() ? (int)x.word() : -1;
   const int dst = y.local() ? (int)y.word() : -1;
   runMac(arena + (x.local() ? 0 : x.word()), params + 5, params + bias, arena,
-      1, cmd.c, cmd.h, cmd.w, cmd.m, cmd.oh, cmd.ow, cmd.k, cmd.left, cmd.top,
-      cmd.stride, cmd.stride, xz, wz, multiplier, yz, src, dst, 0, silu,
+      cmd.c, cmd.h, cmd.w, cmd.m, cmd.oh, cmd.ow, cmd.k, cmd.left, cmd.top,
+      cmd.stride, xz, wz, multiplier, yz, src, dst, silu,
       y.local() ? 0 : y.word(), sram, local < 0 ? -1 : local + 5,
       local < 0 ? -1 : local + (int)bias);
   return Success;
