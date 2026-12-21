@@ -1,4 +1,4 @@
-#include "Conv6x6StemInt8Kernel.h"
+#include "MacInt8.h"
 #include "Int8Requantize.h"
 
 #include <cstddef>
@@ -100,9 +100,9 @@ bool runCase(const StemCase &test, std::mt19937 &generator) {
   std::vector<uint32_t> packedX = packInt8(x);
   std::vector<uint32_t> packedWeight = packInt8(weight);
   std::vector<uint32_t> packedOutput(outputCount / 4, 0xdeadbeefU);
-  conv6x6_stem_i8_kernel(packedX.data(), packedWeight.data(), bias.data(),
+  mac_i8(packedX.data(), packedWeight.data(), bias.data(),
       packedOutput.data(), test.n, test.c, test.h, test.inputW, test.m,
-      test.oh, test.ow, test.padLeft, test.padTop, test.strideH,
+      test.oh, test.ow, 6, test.padLeft, test.padTop, test.strideH,
       test.strideW, test.xZeroPoint, test.wZeroPoint, test.multiplierBits,
       test.outputZeroPoint);
 
@@ -126,14 +126,14 @@ bool testInvalidAlignmentNoWrite() {
   std::vector<int32_t> bias(8, 0);
   std::vector<uint32_t> output(64, 0x5a5a5a5aU);
 
-  conv6x6_stem_i8_kernel(x.data(), weight.data(), bias.data(), output.data(),
-      1, 3, 6, 6, 5, 1, 4, 0, 0, 1, 1, 0, 0, 0x3f800000U, 0);
+  mac_i8(x.data(), weight.data(), bias.data(), output.data(),
+      1, 3, 6, 6, 5, 1, 4, 6, 0, 0, 1, 1, 0, 0, 0x3f800000U, 0);
   for (uint32_t value : output)
     if (value != 0x5a5a5a5aU)
       return false;
 
-  conv6x6_stem_i8_kernel(x.data(), weight.data(), bias.data(), output.data(),
-      1, 3, 6, 8, 5, 1, 6, 0, 0, 1, 1, 0, 0, 0x3f800000U, 0);
+  mac_i8(x.data(), weight.data(), bias.data(), output.data(),
+      1, 3, 6, 8, 5, 1, 6, 6, 0, 0, 1, 1, 0, 0, 0x3f800000U, 0);
   for (uint32_t value : output)
     if (value != 0x5a5a5a5aU)
       return false;

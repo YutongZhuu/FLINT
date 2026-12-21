@@ -4,7 +4,7 @@ set -euo pipefail
 runtime=$(cd "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH="$runtime/runtime-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
-unset CPU MYACCEL_FORCE_CPU MYACCEL_ENABLE_6X6_STEM MYACCEL_PROFILE XCL_EMULATION_MODE XRT_INI_PATH
+unset CPU MYACCEL_FORCE_CPU MYACCEL_PROFILE XCL_EMULATION_MODE XRT_INI_PATH
 action=$1
 if [[ $action == cpu || $action == benchmark-cpu ]]; then
   export CPU=1
@@ -15,17 +15,18 @@ else
     echo "Missing FLINT firmware. Run make hls-deploy first." >&2
     exit 2
   fi
-  read -r mode stem < "$firmware/build-info"
-  [[ $stem == 0 || $stem == 1 ]] || { echo "Invalid stem mode" >&2; exit 2; }
-  export MYACCEL_ENABLE_6X6_STEM="$stem"
+  read -r mode abi < "$firmware/build-info"
+  if [[ $abi != mac-v1 ]]; then
+    echo "Expected dual MAC firmware. Rebuild and deploy HLS and runtime together." >&2
+    exit 2
+  fi
 fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 if [[ $action == probe ]]; then
-  flag=--int8-only
-  if [[ $stem == 1 ]]; then flag=--int8-all; fi
+  flag=--int8-all
   if [[ $mode == trace ]]; then
     flag=--int8-3x3-only
     export XRT_INI_PATH="$runtime/xrt-profile.ini"

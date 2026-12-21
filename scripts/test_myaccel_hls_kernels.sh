@@ -19,9 +19,9 @@ run_kernel_test hls-conv-kernels-test \
   "$accel/Runtime/Conv1x1Kernel.cpp" "$accel/Runtime/Conv3x3Kernel.cpp" \
   "$accel/Test/HlsConvKernelsTest.cpp"
 run_kernel_test hls-int8-conv-kernel-test \
-  hw/hls/Conv1x1Int8Kernel.cpp hw/hls/Conv3x3Int8Kernel.cpp \
+  hw/hls/MacInt8.cpp \
   -Itests/myaccel build/hls-tests/myaccel/HlsInt8ConvKernelsTest.cpp
 run_kernel_test conv6x6-stem-int8-kernel-test \
-  hw/hls/Conv6x6StemInt8Kernel.cpp tests/myaccel/conv6x6_stem_int8_kernel_test.cpp
+  hw/hls/MacInt8.cpp tests/myaccel/conv6x6_stem_int8_kernel_test.cpp
 run_kernel_test hls-fused-int8-kernel-test \
   hw/hls/Conv3x3ActDual1x1Int8Kernel.cpp tests/myaccel/HlsFusedInt8KernelTest.cpp

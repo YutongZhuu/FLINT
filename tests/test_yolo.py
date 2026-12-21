@@ -31,11 +31,18 @@ def replay(model, image, folder):
                       session.run(None, {graph.input[0].name: image})))
 
     lib = folder / "kernels.so"
-    sources = [f"hw/hls/Conv{k}Int8Kernel.cpp" for k in ("1x1", "3x3", "6x6Stem")]
     subprocess.run([os.getenv("CXX", "clang++"), "-std=c++17", "-O3", "-shared",
-                    "-fPIC", "-Wno-unknown-pragmas", *sources, "-o", lib], check=True)
+                    "-fPIC", "-Wno-unknown-pragmas", "-DFLINT_MAC_TEST_IO",
+                    "hw/hls/MacInt8.cpp", "-o", lib], check=True)
     kernels = ct.CDLL(str(lib))
+    fn = kernels.mac_i8
+    fn.restype = None
+    fn.argtypes = [ct.c_void_p] * 4 + [ct.c_int] * 14 + [ct.c_uint32, ct.c_int]
+    words = (ct.c_uint64 * 4).in_dll(kernels, "mac_words")
     counts = {1: 0, 3: 0, 6: 0}
+    input_bytes = dict.fromkeys(counts, 0)
+    total_bytes = dict.fromkeys(counts, 0)
+    macs = dict.fromkeys(counts, 0)
     for node in graph.node:
         if node.op_type != "Conv":
             continue
@@ -52,27 +59,30 @@ def replay(model, image, folder):
         counts[kh] += 1
         attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
         assert attrs["group"] == 1 and attrs["dilations"] == [1, 1]
-        dims = [n, c, h, w, m]
         if kh == 1:
             assert attrs["strides"] == [1, 1] and attrs["pads"] == [0] * 4
             assert expected.shape == (n, m, h, w)
-        else:
-            dims.extend([*expected.shape[-2:], attrs["pads"][1], attrs["pads"][0],
-                         *attrs["strides"]])
+        dims = [n, c, h, w, m, *expected.shape[-2:], kh,
+                attrs["pads"][1], attrs["pads"][0], *attrs["strides"]]
         sx, sw, sb, sy = [np.float32(params[v.input[1]].item()) for v in (xq, wq, bq, q)]
         xz, wz, bz, yz = [params[v.input[2]].item() for v in (xq, wq, bq, q)]
         assert bz == 0 and np.isclose(sx * sw, sb, rtol=1e-6, atol=0)
         multiplier = np.float32(sx * sw / sy).view(np.uint32)
-        fn = {1: kernels.conv1x1_i8_kernel, 3: kernels.conv3x3_i8_kernel,
-              6: kernels.conv6x6_stem_i8_kernel}[kh]
-        fn.restype = None
-        fn.argtypes = [ct.c_void_p] * 4 + [ct.c_int] * len(dims) + [
-            ct.c_int, ct.c_int, ct.c_uint32, ct.c_int]
         arrays = (x, weight, bias, actual)
         assert all(v.flags.c_contiguous and v.ctypes.data % 4 == 0 for v in arrays)
+        words[:] = [0] * 4
         fn(*(v.ctypes.data for v in arrays), *dims, xz, wz, int(multiplier), yz)
         np.testing.assert_array_equal(actual, expected, err_msg=node.name)
+        # Every layer reads its constants once and writes its output once.
+        assert [4 * v for v in words[1:]] == [v.nbytes for v in arrays[1:]], node.name
+        input_bytes[kh] += 4 * words[0]
+        total_bytes[kh] += 4 * sum(words)
+        macs[kh] += expected.size * c * kh * kw
     assert counts == {1: 42, 3: 17, 6: 1}
+    for k, limit in ((1, 11_571_200), (3, 6_246_400), (6, 1_228_800)):
+        assert 0 < input_bytes[k] <= limit, (k, input_bytes[k], limit)
+        print(f"Native {k}x{k} input_bytes={input_bytes[k]} total_bytes={total_bytes[k]} "
+              f"MAC/byte={macs[k] / total_bytes[k]:.2f}")
     print("PASS all 60 native INT8 convolutions against ONNX Runtime")
 
 

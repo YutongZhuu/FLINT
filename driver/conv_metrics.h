@@ -15,6 +15,10 @@ typedef struct {
   unsigned other;
 } FlintConvStats;
 
+// Zero-based CU affinity belongs to the graph caller, across frames.
+void flint_set_mac_worker(unsigned index);
+unsigned flint_mac_worker(void);
+
 void flint_record_device(
     int kernel, double wait_ms, double copy_sync_ms, double queue_ms);
 void flint_record_host(int kernel, double elapsed_ms);

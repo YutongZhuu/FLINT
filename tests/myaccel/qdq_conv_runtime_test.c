@@ -166,17 +166,19 @@ static int runCase(const char *name, int8_t *x, int64_t *xShape, int8_t *w,
 }
 
 static void *recordSecondFrame(void *result) {
+  flint_set_mac_worker(1);
   flint_record_device(1, 2.0, 0.5, 1.5);
   *(FlintConvStats *)result = flint_take_stats();
-  return NULL;
+  return flint_mac_worker() == 1 ? NULL : result;
 }
 
 static int checkFrameCounters(void) {
   FlintConvStats second;
   pthread_t worker;
+  void *error;
   flint_record_host(1, 3.0);
   if (pthread_create(&worker, NULL, recordSecondFrame, &second) ||
-      pthread_join(worker, NULL))
+      pthread_join(worker, &error) || error || flint_mac_worker() != 0)
     return 0;
   FlintConvStats first = flint_take_stats();
   int ok = first.conv1.host == 1 && !first.conv1.device &&
@@ -286,17 +288,10 @@ int main(void) {
   const int8_t packedStemExpected[16] = {
       48, 72, 72, 48, 72, 108, 108, 72,
       72, 108, 108, 72, 48, 72, 72, 48};
-  ok &= runCase("6x6-stem-disabled-host-fallback", packedStemX,
-      packedStemXShape, packedStemW, packedStemWShape, bias,
-      packedStemActual, packedStemYShape, packedStemExpected, 16, 1.0f, 0,
-      1.0f, 0, 1.0f, 0, 1.0f, 0, 2, 2, 0);
-  memset(packedStemActual, 0, sizeof(packedStemActual));
-  setenv("MYACCEL_ENABLE_6X6_STEM", "1", 1);
   ok &= runCase("6x6-stem-packed-hardware-dispatch", packedStemX,
       packedStemXShape, packedStemW, packedStemWShape, bias,
       packedStemActual, packedStemYShape, packedStemExpected, 16, 1.0f, 0,
       1.0f, 0, 1.0f, 0, 1.0f, 0, 2, 2, 1);
-  unsetenv("MYACCEL_ENABLE_6X6_STEM");
 
   int64_t sixBySixInputShape[4] = {1, 1, 6, 6};
   int64_t sixBySixWeightShape[4] = {1, 1, 6, 6};

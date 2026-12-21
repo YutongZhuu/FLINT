@@ -1,62 +1,255 @@
 --- a/HlsInt8ConvKernelsTest.cpp
 +++ b/HlsInt8ConvKernelsTest.cpp
-@@ -334,2 +334,3 @@
+@@ -1,3 +1,2 @@
+-#include "Conv1x1Int8Kernel.h"
+-#include "Conv3x3Int8Kernel.h"
++#include "MacInt8.h"
+ #include "Int8Requantize.h"
+@@ -278,14 +277,6 @@
+   std::vector<uint32_t> packedActual(outputCount / 4, 0);
+-  if (test.kernel == 1) {
+-    conv1x1_i8_kernel(packedX.data(), packedWeight.data(), bias.data(),
+-        packedActual.data(), test.n, test.c, test.h, test.w, test.m,
+-        test.xZeroPoint, test.wZeroPoint, test.multiplierBits,
+-        test.outputZeroPoint);
+-  } else {
+-    conv3x3_i8_kernel(packedX.data(), packedWeight.data(), bias.data(),
+-        packedActual.data(), test.n, test.c, test.h, test.w, test.m, ohSize,
+-        owSize, test.pad, test.pad, test.stride, test.stride,
+-        test.xZeroPoint, test.wZeroPoint, test.multiplierBits,
+-        test.outputZeroPoint);
+-  }
++  mac_i8(packedX.data(), packedWeight.data(), bias.data(), packedActual.data(),
++      test.n, test.c, test.h, test.w, test.m, ohSize, owSize, test.kernel,
++      test.pad, test.pad, test.stride, test.stride, test.xZeroPoint,
++      test.wZeroPoint, test.multiplierBits, test.outputZeroPoint);
+   const std::vector<int8_t> actual =
+@@ -310,4 +301,4 @@
+
+-  conv1x1_i8_kernel(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
+-      1, 3, 4, 0, 0, 0x3f000000U, 0);
++  mac_i8(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
++      1, 3, 4, 1, 3, 1, 0, 0, 1, 1, 0, 0, 0x3f000000U, 0);
+   for (uint32_t value : output)
+@@ -318,4 +309,4 @@
+
+-  conv3x3_i8_kernel(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
+-      4, 5, 4, 4, 4, 1, 1, 1, 1, 0, 0, 0x3f000000U, 0);
++  mac_i8(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
++      4, 5, 4, 4, 4, 3, 1, 1, 1, 1, 0, 0, 0x3f000000U, 0);
+   for (uint32_t value : output)
+@@ -326,2 +317,8 @@
+
++  if (flint_mac_supports(1, 128, 4, 88, 4, 4, 88, 3, 1, 1, 1, 1) ||
++      flint_mac_supports(65535, 512, 32, 32, 4, 32, 32, 1, 0, 0, 1, 1) ||
++      flint_mac_supports(1, 4, 4, 4, 4, 4, 4, 5, 1, 1, 1, 1)) {
++    std::fprintf(stderr, "FAIL INT8 shape bounds\n");
++    return false;
++  }
+   std::printf("PASS %-30s\n", "INT8 packed-shape guards");
+@@ -334,2 +331,3 @@
    const ConvCase tests[] = {
 +#include "int8_cases.inc"
        {"INT8 1x1 nonzero zero-points", 2, 8, 3, 4, 7, 1, 0, 1, 3, -5,
 --- a/HostXrtConvTest.cpp
 +++ b/HostXrtConvTest.cpp
-@@ -516,2 +516,14 @@
+@@ -1 +1,2 @@
++#include "MacInt8.h"
+ #include <algorithm>
+@@ -362,19 +363,9 @@
+   const auto waitStart = Clock::now();
+-  ert_cmd_state state;
+-  if (test.kernel == 1) {
+-    auto run = kernel(xBo, weightBo, biasBo, outputBo, test.n, test.c, test.h,
+-        test.w, test.m, test.xZeroPoint, test.wZeroPoint,
+-        test.multiplierBits, test.outputZeroPoint);
+-    state = run.wait(runTimeoutMs);
+-    if (state == ERT_CMD_STATE_TIMEOUT)
+-      (void)run.abort();
+-  } else {
+-    auto run = kernel(xBo, weightBo, biasBo, outputBo, test.n, test.c, test.h,
+-        test.w, test.m, ohSize, owSize, test.pad, test.pad, test.stride,
+-        test.stride, test.xZeroPoint, test.wZeroPoint, test.multiplierBits,
+-        test.outputZeroPoint);
+-    state = run.wait(runTimeoutMs);
+-    if (state == ERT_CMD_STATE_TIMEOUT)
+-      (void)run.abort();
+-  }
++  auto run = kernel(xBo, weightBo, biasBo, outputBo, test.n, test.c, test.h,
++      test.w, test.m, ohSize, owSize, test.kernel, test.pad, test.pad,
++      test.stride, test.stride, test.xZeroPoint, test.wZeroPoint,
++      test.multiplierBits, test.outputZeroPoint);
++  const auto state = run.wait(runTimeoutMs);
++  if (state == ERT_CMD_STATE_TIMEOUT)
++    (void)run.abort();
+   const auto waitEnd = Clock::now();
+@@ -472,9 +463,5 @@
+     if (probeOnly) {
+-      xrt::kernel conv1x1(device, uuid, "conv1x1_kernel");
+-      xrt::kernel conv3x3(device, uuid, "conv3x3_kernel");
+-      xrt::kernel conv1x1Int8(device, uuid, "conv1x1_i8_kernel");
+-      xrt::kernel conv3x3Int8(device, uuid, "conv3x3_i8_kernel");
+-      xrt::kernel conv6x6StemInt8(
+-          device, uuid, "conv6x6_stem_i8_kernel");
+-      std::printf("PASS loaded xclbin and opened all kernel handles\n");
++      xrt::kernel mac1(device, uuid, FLINT_MAC_CU1);
++      xrt::kernel mac2(device, uuid, FLINT_MAC_CU2);
++      std::printf("PASS loaded xclbin and opened both MAC instances\n");
+       alarm(0);
+@@ -498,28 +485,27 @@
      }
-+    // Keep --int8-3x3-only small enough for the trace FIFO.
-+    if (runInt8_1x1 && runInt8_3x3) {
-+      const Int8ConvCase cases[] = {
+-    if (runInt8_1x1) {
+-      xrt::kernel kernel(device, uuid, "conv1x1_i8_kernel");
+-      const Int8ConvCase test = {
+-          "conv1x1_i8_kernel", 1, 4, 4, 7, 17, 1, 0, 1, -7, 11,
+-          0x3b000000U, -9};
+-      passed = runInt8Case(
+-                   device, kernel, test, generator, runTimeoutMs) &&
+-          passed;
+-    }
+-    if (runInt8_3x3) {
+-      xrt::kernel kernel(device, uuid, "conv3x3_i8_kernel");
+-      const Int8ConvCase test = {
+-          "conv3x3_i8_kernel", 1, 4, 7, 8, 17, 3, 1, 2, -7, 11,
+-          0x39800000U, 13};
+-      passed = runInt8Case(
+-                   device, kernel, test, generator, runTimeoutMs) &&
+-          passed;
+-    }
+-    if (runInt8_6x6) {
+-      xrt::kernel kernel(device, uuid, "conv6x6_stem_i8_kernel");
+-      const Int8ConvCase test = {
+-          "conv6x6_stem_i8_kernel", 1, 3, 8, 8, 7, 6, 2, 2, -7, 11,
+-          0x39000000U, -3};
+-      passed = runInt8Case(
+-                   device, kernel, test, generator, runTimeoutMs) &&
+-          passed;
++    if (runInt8_1x1 || runInt8_3x3 || runInt8_6x6) {
++      const Int8ConvCase tests[] = {
++          {"pointwise", 1, 4, 4, 7, 17, 1, 0, 1, -7, 11, 0x3b000000U, -9},
++          {"spatial", 1, 4, 7, 8, 17, 3, 1, 2, -7, 11, 0x39800000U, 13},
++          {"stem", 1, 3, 8, 8, 7, 6, 2, 2, -7, 11, 0x39000000U, -3},
 +#include "int8_cases.inc"
 +      };
-+      for (const auto &test : cases) {
-+        xrt::kernel kernel(device, uuid, test.kernel == 1
-+            ? "conv1x1_i8_kernel" : "conv3x3_i8_kernel");
-+        if (!runInt8Case(device, kernel, test, generator, runTimeoutMs))
-+          return 1;
++      // Keep the trace probe to one small transaction for the 8 KiB FIFO.
++      const bool trace = runInt8_3x3 && !runInt8_1x1 && !runInt8_6x6;
++      const char *names[] = {FLINT_MAC_CU1, FLINT_MAC_CU2};
++      for (const char *name : names) {
++        std::printf("Opening %s\n", name);
++        xrt::kernel kernel(device, uuid, name);
++        for (const auto &test : tests) {
++          const bool selected = (test.kernel == 1 && runInt8_1x1) ||
++              (test.kernel == 3 && runInt8_3x3) ||
++              (test.kernel == 6 && runInt8_6x6);
++          if (!selected)
++            continue;
++          if (!runInt8Case(device, kernel, test, generator, runTimeoutMs))
++            return 1;
++          if (trace)
++            return 0;
++        }
 +      }
-+    }
-     if (runInt8_6x6) {
+     }
 --- a/MyConv.c
 +++ b/MyConv.c
-@@ -19,2 +19,3 @@
+@@ -14,7 +14,6 @@
+ #include "Conv1x1Kernel.h"
+-#include "Conv1x1Int8Kernel.h"
++#include "MacInt8.h"
+ #include "Conv3x3Kernel.h"
+-#include "Conv3x3Int8Kernel.h"
+-#include "Conv6x6StemInt8Kernel.h"
  #include "MyAccelXrt.h"
 +#include "conv_metrics.h"
  #include "onnx-mlir/Runtime/OMTensor.h"
-@@ -430,2 +431,2 @@
+@@ -219,38 +218,6 @@
+
+-  const int is1x1 = ws[2] == 1 && ws[3] == 1;
+-  const int is3x3 = ws[2] == 3 && ws[3] == 3;
+-  const int is6x6 = ws[2] == 6 && ws[3] == 6;
+-  if (!is1x1 && !is3x3 && !is6x6) {
+-    set_reason(reason, reasonSize,
+-        "only 1x1, 3x3, and the 6x6 INT8 stem are supported");
+-    return 0;
+-  }
+-  if (is1x1 &&
+-      (xs[1] > MYACCEL_CONV1X1_INT8_MAX_INPUT_CHANNELS || sh != 1 ||
+-          sw != 1 || padLeft != 0 || padTop != 0 || ys[2] != xs[2] ||
+-          ys[3] != xs[3] || xs[1] % 4 != 0 ||
+-          (xs[2] * xs[3]) % 4 != 0)) {
+-    set_reason(reason, reasonSize,
+-        "INT8 1x1 convolution exceeds channel limit or requires "
+-        "padding/stride/non-word-aligned data");
+-    return 0;
+-  }
+-  if (is3x3 &&
+-      (xs[1] > MYACCEL_CONV3X3_INT8_MAX_INPUT_CHANNELS ||
+-          sh > MYACCEL_CONV3X3_INT8_MAX_STRIDE ||
+-          sw > MYACCEL_CONV3X3_INT8_MAX_STRIDE || xs[1] % 4 != 0 ||
+-          xs[3] % 4 != 0 || ys[3] % 4 != 0)) {
+-    set_reason(reason, reasonSize,
+-        "INT8 3x3 convolution exceeds channel/stride/alignment limits");
+-    return 0;
+-  }
+-  if (is6x6 &&
+-      (!env_flag_enabled("MYACCEL_ENABLE_6X6_STEM") ||
+-          xs[1] > MYACCEL_CONV6X6_STEM_INT8_MAX_INPUT_CHANNELS ||
+-          sh > MYACCEL_CONV6X6_STEM_INT8_MAX_STRIDE ||
+-          sw > MYACCEL_CONV6X6_STEM_INT8_MAX_STRIDE || xs[3] % 4 != 0 ||
+-          ys[3] % 4 != 0)) {
+-    set_reason(reason, reasonSize,
+-        "INT8 6x6 stem is disabled or exceeds channel/stride/alignment "
+-        "limits (set MYACCEL_ENABLE_6X6_STEM=1 for a matching xclbin)");
++  if (ws[2] != ws[3] ||
++      !flint_mac_supports(xs[0], xs[1], xs[2], xs[3], ws[0], ys[2], ys[3],
++          ws[2], padLeft, padTop, sh, sw)) {
++    set_reason(reason, reasonSize, "unsupported MAC shape or line buffer size");
+     return 0;
+@@ -384,7 +351,4 @@
+
+-// Compute a QDQ-wrapped INT8 convolution. Supported 1x1 and 3x3 QLinearConv
+-// layers send the dot product, bias, and bit-exact INT8 requantization to XRT.
+-// A matching three-CU xclbin can also enable the specialized 6x6 stem with
+-// MYACCEL_ENABLE_6X6_STEM=1. Other kernel sizes, general bias quantization,
+-// and CPU=1 use the host path. NCHW input and OIHW weights are assumed.
++// Dispatch supported NCHW / OIHW convolutions to either MAC instance.
++// CPU mode, unsupported shapes and general bias quantization stay on host.
+ void my_conv_qdq_i8(OMTensor *yTensor, const OMTensor *xTensor,
+@@ -429,3 +393,3 @@
+
 -  const int profile = getenv("MYACCEL_PROFILE") != NULL;
 +  const int profile = env_flag_enabled("MYACCEL_PROFILE");
    if (profile)
-@@ -475,2 +476,3 @@
+@@ -475,2 +439,3 @@
 
 +  const double hostStart = now_seconds();
    int8_t *columns = 0;
-@@ -566,2 +568,4 @@
+@@ -566,2 +531,4 @@
    free(columns);
 +  flint_record_host(khSize == kwSize ? (int)khSize : 0,
 +      (now_seconds() - hostStart) * 1000.0);
  }
-@@ -574,2 +578,4 @@
+@@ -574,2 +541,4 @@
      int64_t sh, int64_t sw) {
 +  // An FP32 call is unexpected in the INT8 benchmark.
 +  flint_record_host(0, 0.0);
    const int64_t *xs = omTensorGetShape(xTensor);
 --- a/MyAccelXrt.cpp
 +++ b/MyAccelXrt.cpp
-@@ -1,2 +1,3 @@
+@@ -1,5 +1,4 @@
  #include "MyAccelXrt.h"
+-#include "Conv1x1Int8Kernel.h"
+-#include "Conv3x3Int8Kernel.h"
+-#include "Conv6x6StemInt8Kernel.h"
 +#include "conv_metrics.h"
- #include "Conv1x1Int8Kernel.h"
-@@ -32,3 +33,3 @@
++#include "MacInt8.h"
+ #include <cstdlib>
+@@ -32,3 +31,3 @@
  #include <stdexcept>
 -#include <vector>
 +#include <utility>
 
-@@ -150,2 +151,10 @@
+@@ -150,2 +149,10 @@
 
 +struct KernelSlot {
 +  explicit KernelSlot(const char *name) : name(name) {}
@@ -67,7 +260,7 @@
 +};
 +
  struct XrtContext {
-@@ -153,15 +162,16 @@
+@@ -153,15 +160,15 @@
    xrt::uuid uuid;
 -  std::unique_ptr<xrt::kernel> conv1x1Kernel;
 -  std::unique_ptr<xrt::kernel> conv3x3Kernel;
@@ -83,8 +276,7 @@
 -  bool int8ExecutionPoisoned = false;
 -  std::mutex executionMutex;
 +  KernelSlot conv1x1{"conv1x1_kernel"}, conv3x3{"conv3x3_kernel"};
-+  KernelSlot conv1x1I8{"conv1x1_i8_kernel"}, conv3x3I8{"conv3x3_i8_kernel"};
-+  KernelSlot stem{"conv6x6_stem_i8_kernel"};
++  KernelSlot mac1{FLINT_MAC_CU1}, mac2{FLINT_MAC_CU2};
 +  std::mutex submitMutex;
 +  bool executionPoisoned = false;
 +
@@ -97,7 +289,7 @@
 +    return slot.kernel.get();
 +  }
 
-@@ -171,2 +181,39 @@
+@@ -171,2 +178,39 @@
 
 +// Both precisions must confirm completion before touching the output BO.
 +template <typename Launch>
@@ -137,20 +329,20 @@
 +}
 +
  std::unique_ptr<XrtContext> g_ctx;
-@@ -177,4 +224,5 @@
+@@ -177,4 +221,5 @@
    if (g_ctx) {
 -    std::lock_guard<std::mutex> executionLock(g_ctx->executionMutex);
 -    if (g_ctx->int8ExecutionPoisoned) {
 +    std::scoped_lock drain(g_ctx->conv1x1.mutex, g_ctx->conv3x3.mutex,
-+        g_ctx->conv1x1I8.mutex, g_ctx->conv3x3I8.mutex, g_ctx->stem.mutex);
++        g_ctx->mac1.mutex, g_ctx->mac2.mutex);
 +    if (g_ctx->executionPoisoned) {
        fprintf(stderr, "MYACCEL: retaining quarantined XRT buffers until "
-@@ -227,2 +275,4 @@
+@@ -227,2 +272,4 @@
          !envFlagEnabled("MYACCEL_DISABLE_BO_POOL");
 +    const unsigned int runTimeoutMs =
 +        envPositiveUInt("MYACCEL_XRT_RUN_TIMEOUT_MS", 30000);
      const auto totalStart = Clock::now();
-@@ -237,16 +287,6 @@
+@@ -237,16 +284,6 @@
 
 -    std::unique_ptr<xrt::kernel> *kernelSlot = nullptr;
 -    KernelBufferPool *persistentPool = nullptr;
@@ -171,7 +363,7 @@
 +    KernelSlot &slot = kh_size == 1 ? ctx->conv1x1 : ctx->conv3x3;
 +    const char *kernelName = slot.name;
 
-@@ -265,14 +305,8 @@
+@@ -265,14 +302,8 @@
      const auto queueStart = Clock::now();
 -    std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
 +    std::unique_lock<std::mutex> executionLock(slot.mutex);
@@ -190,12 +382,12 @@
 +    if (!kernel)
 +      return 0;
      const auto kernelOpenEnd = Clock::now();
-@@ -283,3 +317,3 @@
+@@ -283,3 +314,3 @@
      KernelBufferPool &buffers =
 -        useBufferPool ? *persistentPool : transientPool;
 +        useBufferPool ? slot.buffers : transientPool;
 
-@@ -335,18 +369,13 @@
+@@ -335,18 +366,13 @@
      fprintf(stderr, "MYACCEL: XRT kernel launch start\n");
 -    if (kh_size == 1) {
 -      auto run = (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
@@ -223,11 +415,36 @@
 +            submitEnd, waitStart, waitEnd))
 +      return 0;
      fprintf(stderr, "MYACCEL: XRT kernel wait complete in %.3f ms\n",
-@@ -360,2 +389,3 @@
+@@ -360,2 +386,3 @@
      const auto readEnd = Clock::now();
 +    executionLock.unlock();
      fprintf(stderr, "MYACCEL: XRT output sync/read complete in %.3f ms\n",
-@@ -448,18 +478,5 @@
+@@ -421,21 +448,5 @@
+
+-    const bool is1x1 = kh_size == 1 && kw_size == 1 &&
+-        c_size <= MYACCEL_CONV1X1_INT8_MAX_INPUT_CHANNELS &&
+-        pad_left == 0 && pad_top == 0 && stride_h == 1 && stride_w == 1 &&
+-        oh_size == h_size && ow_size == input_w_size && c_size % 4 == 0 &&
+-        ((uint64_t)h_size * input_w_size) % 4 == 0;
+-    const bool is3x3 = kh_size == 3 && kw_size == 3 &&
+-        c_size <= MYACCEL_CONV3X3_INT8_MAX_INPUT_CHANNELS &&
+-        pad_left >= 0 && pad_top >= 0 &&
+-        stride_h > 0 && stride_h <= MYACCEL_CONV3X3_INT8_MAX_STRIDE &&
+-        stride_w > 0 && stride_w <= MYACCEL_CONV3X3_INT8_MAX_STRIDE &&
+-        c_size % 4 == 0 && input_w_size % 4 == 0 && ow_size % 4 == 0;
+-    const bool is6x6 = envFlagEnabled("MYACCEL_ENABLE_6X6_STEM") &&
+-        kh_size == 6 && kw_size == 6 &&
+-        c_size <= MYACCEL_CONV6X6_STEM_INT8_MAX_INPUT_CHANNELS &&
+-        pad_left >= 0 && pad_top >= 0 && stride_h > 0 &&
+-        stride_h <= MYACCEL_CONV6X6_STEM_INT8_MAX_STRIDE && stride_w > 0 &&
+-        stride_w <= MYACCEL_CONV6X6_STEM_INT8_MAX_STRIDE &&
+-        input_w_size % 4 == 0 && ow_size % 4 == 0;
+-    if (!is1x1 && !is3x3 && !is6x6)
++    if (kh_size != kw_size ||
++        !flint_mac_supports(n_size, c_size, h_size, input_w_size, m_size,
++            oh_size, ow_size, kh_size, pad_left, pad_top, stride_h, stride_w))
+       return 0;
+@@ -448,18 +459,6 @@
 
 -    std::unique_ptr<xrt::kernel> *kernelSlot = nullptr;
 -    KernelBufferPool *persistentPool = nullptr;
@@ -245,11 +462,12 @@
 -      persistentPool = &ctx->conv6x6StemI8Buffers;
 -      kernelName = "conv6x6_stem_i8_kernel";
 -    }
-+    KernelSlot &slot =
-+        is1x1 ? ctx->conv1x1I8 : is3x3 ? ctx->conv3x3I8 : ctx->stem;
++    // Worker affinity keeps each CU's BOs private through readback, even
++    // when both graph workers request the same convolution shape.
++    KernelSlot &slot = flint_mac_worker() == 0 ? ctx->mac1 : ctx->mac2;
 +    const char *kernelName = slot.name;
 
-@@ -473,14 +490,8 @@
+@@ -473,14 +472,8 @@
      const auto queueStart = Clock::now();
 -    std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
 +    std::unique_lock<std::mutex> executionLock(slot.mutex);
@@ -268,27 +486,29 @@
 +    if (!kernel)
 +      return 0;
      const auto kernelOpenEnd = Clock::now();
-@@ -489,3 +500,3 @@
+@@ -489,3 +482,3 @@
      KernelBufferPool &buffers =
 -        useBufferPool ? *persistentPool : transientPool;
 +        useBufferPool ? slot.buffers : transientPool;
 
-@@ -532,41 +543,15 @@
+@@ -532,41 +525,11 @@
      Clock::time_point waitEnd;
 -    ert_cmd_state runState = ERT_CMD_STATE_NEW;
 -    auto quarantineExecution = [&]() {
 -      ctx->int8ExecutionPoisoned = true;
 -      if (!useBufferPool)
 -        ctx->quarantinedInt8Buffers.emplace_back(std::move(transientPool));
--    };
++    auto launch = [&]() {
++      return (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
++          input_w_size, m_size, oh_size, ow_size, kh_size, pad_left,
++          pad_top, stride_h, stride_w, x_zero_point, w_zero_point,
++          requant_multiplier_bits, output_zero_point);
+     };
 -    try {
 -      if (is1x1) {
 -        auto run = (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
-+    auto launch = [&]() {
-+      if (is1x1)
-+        return (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
-             input_w_size, m_size, x_zero_point, w_zero_point,
-             requant_multiplier_bits, output_zero_point);
+-            input_w_size, m_size, x_zero_point, w_zero_point,
+-            requant_multiplier_bits, output_zero_point);
 -        submitEnd = Clock::now();
 -        waitStart = Clock::now();
 -        runState = waitForRun(run, runTimeoutMs, kernelName);
@@ -317,16 +537,11 @@
 -          kernelName, commandStateName(runState), (int)runState);
 -      return 0;
 -    }
-+      return (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
-+          input_w_size, m_size, oh_size, ow_size, pad_left, pad_top,
-+          stride_h, stride_w, x_zero_point, w_zero_point,
-+          requant_multiplier_bits, output_zero_point);
-+    };
 +    if (!launchAndWait(*ctx, slot, transientPool, runTimeoutMs, launch,
 +            submitEnd, waitStart, waitEnd))
 +      return 0;
 
-@@ -578,3 +563,7 @@
+@@ -578,3 +541,7 @@
      const auto readEnd = Clock::now();
 -
 +    executionLock.unlock();
