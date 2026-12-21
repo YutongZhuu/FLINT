@@ -37,8 +37,14 @@ else
   case "$action" in
     run|cpu) export MYACCEL_PROFILE=1 ;;
     benchmark|benchmark-cpu|profile)
-      export OMP_PROC_BIND=true OMP_PLACES=cores
-      command+=(--benchmark "${2:-1}" "${3:-10}")
+      if [[ ${4:-} == async ]]; then
+        export OMP_NUM_THREADS=2 OMP_PROC_BIND=false
+        command+=(--async)
+      else
+        export OMP_PROC_BIND=true OMP_PLACES=cores
+        command+=(--benchmark)
+      fi
+      command+=("${2:-1}" "${3:-10}")
       ;;
     *) echo "Unknown run mode $action" >&2; exit 2 ;;
   esac

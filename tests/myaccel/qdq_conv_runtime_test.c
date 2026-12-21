@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,7 +75,7 @@ int myaccel_xrt_conv2d_i8(const int8_t *x, const int8_t *weight,
               (int8_t)quantized;
         }
     }
-  flint_record_device(khSize, 0.0, 0.0);
+  flint_record_device(khSize, 0.0, 0.0, 0.0);
   return 1;
 }
 
@@ -164,10 +165,30 @@ static int runCase(const char *name, int8_t *x, int64_t *xShape, int8_t *w,
   return ok;
 }
 
+static void *recordSecondFrame(void *result) {
+  flint_record_device(1, 2.0, 0.5, 1.5);
+  *(FlintConvStats *)result = flint_take_stats();
+  return NULL;
+}
+
+static int checkFrameCounters(void) {
+  FlintConvStats second;
+  pthread_t worker;
+  flint_record_host(1, 3.0);
+  if (pthread_create(&worker, NULL, recordSecondFrame, &second) ||
+      pthread_join(worker, NULL))
+    return 0;
+  FlintConvStats first = flint_take_stats();
+  int ok = first.conv1.host == 1 && !first.conv1.device &&
+      !second.conv1.host && second.conv1.device == 1 && second.conv1.queue_ms == 1.5;
+  printf("%s independent frame counters\n", ok ? "PASS" : "FAIL");
+  return ok;
+}
+
 int main(void) {
   unsetenv("CPU");
   unsetenv("MYACCEL_FORCE_CPU");
-  int ok = 1;
+  int ok = checkFrameCounters();
   int64_t xShape[4] = {1, 1, 1, 6};
   int64_t wShape[4] = {1, 1, 1, 1};
   int64_t yShape[4] = {1, 1, 1, 6};

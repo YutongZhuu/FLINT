@@ -56,69 +56,146 @@
 -#include <vector>
 +#include <utility>
 
-@@ -163,5 +164,12 @@
-   KernelBufferPool conv6x6StemI8Buffers;
+@@ -150,2 +151,10 @@
+
++struct KernelSlot {
++  explicit KernelSlot(const char *name) : name(name) {}
++  const char *name;
++  std::mutex mutex;
++  std::unique_ptr<xrt::kernel> kernel;
++  KernelBufferPool buffers, quarantined;
++};
++
+ struct XrtContext {
+@@ -153,15 +162,16 @@
+   xrt::uuid uuid;
+-  std::unique_ptr<xrt::kernel> conv1x1Kernel;
+-  std::unique_ptr<xrt::kernel> conv3x3Kernel;
+-  std::unique_ptr<xrt::kernel> conv1x1I8Kernel;
+-  std::unique_ptr<xrt::kernel> conv3x3I8Kernel;
+-  std::unique_ptr<xrt::kernel> conv6x6StemI8Kernel;
+-  KernelBufferPool conv1x1Buffers;
+-  KernelBufferPool conv3x3Buffers;
+-  KernelBufferPool conv1x1I8Buffers;
+-  KernelBufferPool conv3x3I8Buffers;
+-  KernelBufferPool conv6x6StemI8Buffers;
 -  std::vector<KernelBufferPool> quarantinedInt8Buffers;
 -  bool int8ExecutionPoisoned = false;
-+  KernelBufferPool quarantinedBuffers;
+-  std::mutex executionMutex;
++  KernelSlot conv1x1{"conv1x1_kernel"}, conv3x3{"conv3x3_kernel"};
++  KernelSlot conv1x1I8{"conv1x1_i8_kernel"}, conv3x3I8{"conv3x3_i8_kernel"};
++  KernelSlot stem{"conv6x6_stem_i8_kernel"};
++  std::mutex submitMutex;
 +  bool executionPoisoned = false;
-   std::mutex executionMutex;
 +
-+  // The first unconfirmed command disables further use of this context.
-+  // Retain transient buffers without allocating on the exception path.
-+  void quarantine(KernelBufferPool &transient) {
-+    executionPoisoned = true;
-+    quarantinedBuffers = std::move(transient);
++  xrt::kernel *open(KernelSlot &slot) {
++    std::lock_guard<std::mutex> lock(submitMutex);
++    if (executionPoisoned)
++      return nullptr;
++    if (!slot.kernel)
++      slot.kernel = std::make_unique<xrt::kernel>(device, uuid, slot.name);
++    return slot.kernel.get();
 +  }
 
-@@ -170,2 +178,29 @@
- };
-+
+@@ -171,2 +181,39 @@
+
 +// Both precisions must confirm completion before touching the output BO.
 +template <typename Launch>
-+bool launchAndWait(XrtContext &ctx, KernelBufferPool &transient,
-+    const char *name, unsigned int timeoutMs, Launch launch,
-+    Clock::time_point &submitEnd, Clock::time_point &waitStart,
-+    Clock::time_point &waitEnd) {
++bool launchAndWait(XrtContext &ctx, KernelSlot &slot, KernelBufferPool &transient,
++    unsigned int timeoutMs, Launch launch, Clock::time_point &submitEnd,
++    Clock::time_point &waitStart, Clock::time_point &waitEnd) {
++  // Serialize submission with quarantine, never with another kernel's wait.
++  std::unique_lock<std::mutex> submit(ctx.submitMutex);
++  if (ctx.executionPoisoned)
++    return false;
++  auto quarantine = [&]() {
++    if (!submit.owns_lock())
++      submit.lock();
++    ctx.executionPoisoned = true;
++    slot.quarantined = std::move(transient);
++  };
 +  ert_cmd_state state;
 +  try {
 +    auto run = launch();
++    submit.unlock();
 +    submitEnd = Clock::now();
 +    waitStart = submitEnd;
-+    state = waitForRun(run, timeoutMs, name);
++    state = waitForRun(run, timeoutMs, slot.name);
 +    waitEnd = Clock::now();
 +  } catch (...) {
-+    ctx.quarantine(transient);
++    quarantine();
 +    throw;
 +  }
 +  if (state == ERT_CMD_STATE_COMPLETED)
 +    return true;
 +  // waitForRun already confirmed quiescence on a timeout or threw.
 +  if (state != ERT_CMD_STATE_TIMEOUT && !isQuiescentCommandState(state))
-+    ctx.quarantine(transient);
++    quarantine();
 +  fprintf(stderr, "MYACCEL: %s returned state=%s(%d), using host fallback\n",
-+      name, commandStateName(state), (int)state);
++      slot.name, commandStateName(state), (int)state);
 +  return false;
 +}
-
-@@ -178,3 +213,3 @@
-     std::lock_guard<std::mutex> executionLock(g_ctx->executionMutex);
++
+ std::unique_ptr<XrtContext> g_ctx;
+@@ -177,4 +224,5 @@
+   if (g_ctx) {
+-    std::lock_guard<std::mutex> executionLock(g_ctx->executionMutex);
 -    if (g_ctx->int8ExecutionPoisoned) {
++    std::scoped_lock drain(g_ctx->conv1x1.mutex, g_ctx->conv3x3.mutex,
++        g_ctx->conv1x1I8.mutex, g_ctx->conv3x3I8.mutex, g_ctx->stem.mutex);
 +    if (g_ctx->executionPoisoned) {
        fprintf(stderr, "MYACCEL: retaining quarantined XRT buffers until "
-@@ -227,2 +262,4 @@
+@@ -227,2 +275,4 @@
          !envFlagEnabled("MYACCEL_DISABLE_BO_POOL");
 +    const unsigned int runTimeoutMs =
 +        envPositiveUInt("MYACCEL_XRT_RUN_TIMEOUT_MS", 30000);
      const auto totalStart = Clock::now();
-@@ -267,4 +304,4 @@
+@@ -237,16 +287,6 @@
+
+-    std::unique_ptr<xrt::kernel> *kernelSlot = nullptr;
+-    KernelBufferPool *persistentPool = nullptr;
+-    const char *kernelName = nullptr;
+-    if (kh_size == 1 && kw_size == 1) {
+-      kernelSlot = &ctx->conv1x1Kernel;
+-      persistentPool = &ctx->conv1x1Buffers;
+-      kernelName = "conv1x1_kernel";
+-    } else if (kh_size == 3 && kw_size == 3) {
+-      kernelSlot = &ctx->conv3x3Kernel;
+-      persistentPool = &ctx->conv3x3Buffers;
+-      kernelName = "conv3x3_kernel";
+-    } else {
+-      return 0;
+-    }
++    if (kh_size != kw_size || (kh_size != 1 && kh_size != 3))
++      return 0;
++    KernelSlot &slot = kh_size == 1 ? ctx->conv1x1 : ctx->conv3x3;
++    const char *kernelName = slot.name;
+
+@@ -265,14 +305,8 @@
+     const auto queueStart = Clock::now();
+-    std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
++    std::unique_lock<std::mutex> executionLock(slot.mutex);
      const auto queueEnd = Clock::now();
 -    if (ctx->int8ExecutionPoisoned) {
 -      fprintf(stderr, "MYACCEL: INT8 XRT context is quarantined after an "
-+    if (ctx->executionPoisoned) {
-+      fprintf(stderr, "MYACCEL: XRT context is quarantined after an "
-                       "unconfirmed command termination; using host fallback\n");
-@@ -335,18 +372,13 @@
+-                      "unconfirmed command termination; using host fallback\n");
+-      return 0;
+-    }
+     const auto kernelOpenStart = Clock::now();
+-    if (!*kernelSlot)
+-      *kernelSlot =
+-          std::make_unique<xrt::kernel>(ctx->device, ctx->uuid, kernelName);
+-    xrt::kernel *kernel = kernelSlot->get();
++    xrt::kernel *kernel = ctx->open(slot);
++    if (!kernel)
++      return 0;
+     const auto kernelOpenEnd = Clock::now();
+@@ -283,3 +317,3 @@
+     KernelBufferPool &buffers =
+-        useBufferPool ? *persistentPool : transientPool;
++        useBufferPool ? slot.buffers : transientPool;
+
+@@ -335,18 +369,13 @@
      fprintf(stderr, "MYACCEL: XRT kernel launch start\n");
 -    if (kh_size == 1) {
 -      auto run = (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
@@ -142,18 +219,61 @@
 -      waitEnd = Clock::now();
 -    }
 +    };
-+    if (!launchAndWait(*ctx, transientPool, kernelName, runTimeoutMs, launch,
++    if (!launchAndWait(*ctx, slot, transientPool, runTimeoutMs, launch,
 +            submitEnd, waitStart, waitEnd))
 +      return 0;
      fprintf(stderr, "MYACCEL: XRT kernel wait complete in %.3f ms\n",
-@@ -475,4 +507,4 @@
+@@ -360,2 +389,3 @@
+     const auto readEnd = Clock::now();
++    executionLock.unlock();
+     fprintf(stderr, "MYACCEL: XRT output sync/read complete in %.3f ms\n",
+@@ -448,18 +478,5 @@
+
+-    std::unique_ptr<xrt::kernel> *kernelSlot = nullptr;
+-    KernelBufferPool *persistentPool = nullptr;
+-    const char *kernelName = nullptr;
+-    if (is1x1) {
+-      kernelSlot = &ctx->conv1x1I8Kernel;
+-      persistentPool = &ctx->conv1x1I8Buffers;
+-      kernelName = "conv1x1_i8_kernel";
+-    } else if (is3x3) {
+-      kernelSlot = &ctx->conv3x3I8Kernel;
+-      persistentPool = &ctx->conv3x3I8Buffers;
+-      kernelName = "conv3x3_i8_kernel";
+-    } else {
+-      kernelSlot = &ctx->conv6x6StemI8Kernel;
+-      persistentPool = &ctx->conv6x6StemI8Buffers;
+-      kernelName = "conv6x6_stem_i8_kernel";
+-    }
++    KernelSlot &slot =
++        is1x1 ? ctx->conv1x1I8 : is3x3 ? ctx->conv3x3I8 : ctx->stem;
++    const char *kernelName = slot.name;
+
+@@ -473,14 +490,8 @@
+     const auto queueStart = Clock::now();
+-    std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
++    std::unique_lock<std::mutex> executionLock(slot.mutex);
      const auto queueEnd = Clock::now();
 -    if (ctx->int8ExecutionPoisoned) {
 -      fprintf(stderr, "MYACCEL: INT8 XRT context is quarantined after an "
-+    if (ctx->executionPoisoned) {
-+      fprintf(stderr, "MYACCEL: XRT context is quarantined after an "
-                       "unconfirmed command termination; using host fallback\n");
-@@ -532,41 +564,15 @@
+-                      "unconfirmed command termination; using host fallback\n");
+-      return 0;
+-    }
+     const auto kernelOpenStart = Clock::now();
+-    if (!*kernelSlot)
+-      *kernelSlot =
+-          std::make_unique<xrt::kernel>(ctx->device, ctx->uuid, kernelName);
+-    xrt::kernel *kernel = kernelSlot->get();
++    xrt::kernel *kernel = ctx->open(slot);
++    if (!kernel)
++      return 0;
+     const auto kernelOpenEnd = Clock::now();
+@@ -489,3 +500,3 @@
+     KernelBufferPool &buffers =
+-        useBufferPool ? *persistentPool : transientPool;
++        useBufferPool ? slot.buffers : transientPool;
+
+@@ -532,41 +543,15 @@
      Clock::time_point waitEnd;
 -    ert_cmd_state runState = ERT_CMD_STATE_NEW;
 -    auto quarantineExecution = [&]() {
@@ -202,12 +322,16 @@
 +          stride_h, stride_w, x_zero_point, w_zero_point,
 +          requant_multiplier_bits, output_zero_point);
 +    };
-+    if (!launchAndWait(*ctx, transientPool, kernelName, runTimeoutMs, launch,
++    if (!launchAndWait(*ctx, slot, transientPool, runTimeoutMs, launch,
 +            submitEnd, waitStart, waitEnd))
 +      return 0;
 
-@@ -579,2 +585,4 @@
-
+@@ -578,3 +563,7 @@
+     const auto readEnd = Clock::now();
+-
++    executionLock.unlock();
++
 +    flint_record_device(kh_size, milliseconds(waitStart, waitEnd),
-+        milliseconds(xWriteStart, bSyncEnd) + milliseconds(ySyncStart, readEnd));
++        milliseconds(xWriteStart, bSyncEnd) + milliseconds(ySyncStart, readEnd),
++        milliseconds(queueStart, queueEnd));
      if (profile) {

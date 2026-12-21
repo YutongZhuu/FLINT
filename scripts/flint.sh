@@ -169,12 +169,19 @@ case "$action" in
     ;;
   probe|run|benchmark|profile)
     iterations=""
+    summary='^YOLO_BENCHMARK '
     if [[ $action == benchmark || $action == profile ]]; then
       warmup=${WARMUP:-1}
       runs=${RUNS:-10}
       [[ $warmup =~ ^[0-9]+$ && $runs =~ ^[1-9][0-9]*$ ]] ||
         { echo "Use integer WARMUP >= 0 and RUNS >= 1." >&2; exit 2; }
       iterations=" $warmup $runs"
+      if [[ ${ASYNC:-0} == 1 ]]; then
+        [[ ${CPU:-0} != 1 && $runs -ge 2 ]] ||
+          { echo "ASYNC=1 requires FPGA inference and RUNS >= 2." >&2; exit 2; }
+        iterations+=" async"
+        summary+='.* inflight=2 '
+      fi
     fi
     if [[ ${CPU:-0} == 1 ]]; then
       case "$action" in
@@ -202,8 +209,8 @@ case "$action" in
         if [[ $action == profile && -f $tmp/run.log ]]; then save_results; fi
         exit "$status"
       }
-    if [[ -n $iterations ]] && ! grep -q '^YOLO_BENCHMARK ' "$tmp/run.log"; then
-      echo "Missing benchmark summary. Rebuild and deploy the runtime." >&2
+    if [[ -n $iterations ]] && ! grep -q "$summary" "$tmp/run.log"; then
+      echo "Missing requested benchmark summary. Rebuild and deploy the runtime." >&2
       exit 1
     fi
     if [[ $action != probe ]]; then
