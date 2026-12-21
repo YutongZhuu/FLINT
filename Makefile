@@ -20,7 +20,7 @@ help:
 	  'make health          Check KV260 readiness without loading an XCLBIN' \
 	  'make probe           Run INT8 kernels against a CPU reference' \
 	  'make run             Run on the KV260 (IMAGE=path or CPU=1)' \
-	  'make benchmark       Time warm inference (WARMUP=1 RUNS=10, CPU=1 optional)' \
+	  'make benchmark       Time warm inference (WARMUP=1 RUNS=10, CPU=1 or ASYNC=1)' \
 	  'make profile         Benchmark with XRT profiling and fetch results' \
 	  '' \
 	  'make sysroot-jammy   Fetch the Ubuntu arm64 sysroot' \

@@ -256,7 +256,7 @@ fi
   -std=c++17 -O2 "$linker_flag" \
   -Ithird_party/onnx-mlir/include \
   -Ithird_party/onnx-mlir \
-  -DFLINT_CONV_METRICS driver/yolo_driver.cpp \
+  -pthread -DFLINT_CONV_METRICS -DFLINT_PROFILE_IR="$profile_ir" driver/yolo_driver.cpp \
   -L"$(dirname "$out_base.so")" \
   "-l:$(basename "$out_base.so")" \
   "-Wl,-rpath,\$ORIGIN" \

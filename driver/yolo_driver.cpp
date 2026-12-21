@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -10,11 +11,15 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "onnx-mlir/Runtime/OMTensor.h"
 #include "onnx-mlir/Runtime/OMTensorList.h"
 #ifdef FLINT_CONV_METRICS
+#include <atomic>
+#include <future>
+#include <sstream>
 #include "conv_metrics.h"
 #endif
 
@@ -51,6 +56,21 @@ std::vector<float> loadInput(const std::string &path) {
   if (!std::all_of(data.begin(), data.end(), [](float x) { return std::isfinite(x); }))
     throw std::runtime_error("nonfinite model input");
   return data;
+}
+
+TensorList makeInputs(std::vector<float> &inputData) {
+  int64_t inputShape[] = {1, kChannels, kHeight, kWidth};
+  OMTensor *input = omTensorCreate(
+      inputData.data(), inputShape, 4, ONNX_TYPE_FLOAT);
+  if (!input)
+    throw std::runtime_error("failed to create input tensor");
+  OMTensor *inputArray[] = {input};
+  TensorList inputs(omTensorListCreate(inputArray, 1), omTensorListDestroy);
+  if (!inputs) {
+    omTensorDestroy(input);
+    throw std::runtime_error("failed to create input list");
+  }
+  return inputs;
 }
 
 void printShape(const OMTensor *tensor) {
@@ -94,19 +114,24 @@ bool enabled(const char *name) {
   return value && std::string(value) == "1";
 }
 
-void checkRoutes() {
+void checkRoutes(int64_t index, int64_t warmup, double elapsed) {
+  std::ostringstream log;
+  log << "YOLO_ITERATION index=" << index << " phase="
+      << (index == 0 ? "cold" : index <= warmup ? "warmup" : "measured")
+      << " inference_ms=" << elapsed << "\n";
   const FlintConvStats s = flint_take_stats();
   const bool cpu = enabled("CPU");
   const bool stem = !cpu && enabled("MYACCEL_ENABLE_6X6_STEM");
-  auto report = [](const char *name, const FlintKernelStats &k) {
-    std::cerr << "YOLO_CONV kernel=" << name << " completed=" << k.device
-              << " host=" << k.host << " wait_ms=" << k.wait_ms
-              << " copy_sync_ms=" << k.copy_sync_ms
-              << " host_ms=" << k.host_ms << "\n";
+  auto report = [&](const char *name, const FlintKernelStats &k) {
+    log << "YOLO_CONV kernel=" << name << " completed=" << k.device
+        << " host=" << k.host << " wait_ms=" << k.wait_ms
+        << " copy_sync_ms=" << k.copy_sync_ms
+        << " host_ms=" << k.host_ms << " queue_ms=" << k.queue_ms << "\n";
   };
   report("1x1", s.conv1);
   report("3x3", s.conv3);
   report("6x6", s.stem);
+  std::fputs(log.str().c_str(), stderr);
   auto matches = [](const FlintKernelStats &k, unsigned count, bool device) {
     return k.device == (device ? count : 0) && k.host == (device ? 0 : count);
   };
@@ -115,7 +140,8 @@ void checkRoutes() {
     throw std::runtime_error("unexpected YOLOv5n routing, benchmark rejected");
 }
 
-void reportBenchmark(double cold, int64_t warmup, std::vector<double> &times) {
+void reportBenchmark(double cold, int64_t warmup, std::vector<double> &times,
+    double wall, bool async) {
   std::sort(times.begin(), times.end());
   const size_t n = times.size();
   const double median = (times[(n - 1) / 2] + times[n / 2]) / 2;
@@ -126,7 +152,8 @@ void reportBenchmark(double cold, int64_t warmup, std::vector<double> &times) {
             << " profile=" << (profile && *profile && std::string(profile) != "0")
             << " cold_ms=" << cold << " warmup=" << warmup
             << " runs=" << n << " median_ms=" << median << " p95_ms=" << p95
-            << " mean_ms=" << mean << "\n";
+            << " mean_ms=" << mean << " inflight=" << (async ? 2 : 1)
+            << " wall_ms=" << wall << " fps=" << 1000.0 * n / wall << "\n";
 }
 #endif
 } // namespace
@@ -136,16 +163,23 @@ int main(int argc, char **argv) {
     const auto programStart = Clock::now();
     int64_t warmup = 0, runs = 0;
 #ifdef FLINT_CONV_METRICS
-    if (argc == 6 && std::string(argv[3]) == "--benchmark") {
+    const bool async = argc == 6 && std::string(argv[3]) == "--async";
+    if (argc == 6 && (async || std::string(argv[3]) == "--benchmark")) {
       warmup = iterationCount(argv[4], 0);
-      runs = iterationCount(argv[5], 1);
+      runs = iterationCount(argv[5], async ? 2 : 1);
+      if (async && enabled("CPU"))
+        throw std::invalid_argument("--async requires FPGA inference");
+#if FLINT_PROFILE_IR
+      if (async)
+        throw std::invalid_argument("--async requires ONNX_MLIR_PROFILE_IR=0");
+#endif
     }
 #endif
     if (argc > 3 && !runs) {
       std::cerr << "usage: " << argv[0]
                 << " [input-f32-nchw.bin] [output-f32.bin]"
 #ifdef FLINT_CONV_METRICS
-                << " [--benchmark WARMUP RUNS]"
+                << " [--benchmark|--async WARMUP RUNS]"
 #endif
                 << "\n";
       return 2;
@@ -156,44 +190,72 @@ int main(int argc, char **argv) {
     const auto inputLoadEnd = Clock::now();
 
     const auto inputSetupStart = Clock::now();
-    int64_t inputShape[] = {1, kChannels, kHeight, kWidth};
-    OMTensor *input = omTensorCreate(
-        inputData.data(), inputShape, 4, ONNX_TYPE_FLOAT);
-    if (!input)
-      throw std::runtime_error("failed to create input tensor");
-
-    OMTensor *inputArray[] = {input};
-    TensorList inputs(omTensorListCreate(inputArray, 1), omTensorListDestroy);
-    if (!inputs) {
-      omTensorDestroy(input);
-      throw std::runtime_error("failed to create input list");
+    TensorList inputs = makeInputs(inputData);
+#ifdef FLINT_CONV_METRICS
+    std::vector<float> otherData;
+    TensorList otherInputs(nullptr, omTensorListDestroy);
+    if (async) {
+      otherData = inputData;
+      otherInputs = makeInputs(otherData);
     }
+#endif
     const auto inputSetupEnd = Clock::now();
 
-    TensorList outputs(nullptr, omTensorListDestroy);
-    OMTensor *output = nullptr;
-    std::vector<double> times;
-    times.reserve(runs);
     double cold = 0;
-    for (int64_t i = 0; i <= warmup + runs; ++i) {
-      outputs.reset();
+#ifdef FLINT_CONV_METRICS
+    std::vector<double> times(runs);
+#endif
+    auto infer = [&](OMTensorList *in, TensorList &out, int64_t i) {
+      out.reset();
       const auto start = Clock::now();
-      outputs.reset(run_main_graph(inputs.get()));
+      out.reset(run_main_graph(in));
       const double elapsed = milliseconds(start, Clock::now());
       if (i == 0)
         cold = elapsed;
-      else if (i > warmup)
-        times.push_back(elapsed);
 #ifdef FLINT_CONV_METRICS
-      if (runs) {
-        std::cerr << "YOLO_ITERATION index=" << i << " phase="
-                  << (i == 0 ? "cold" : i <= warmup ? "warmup" : "measured")
-                  << " inference_ms=" << elapsed << "\n";
-        checkRoutes();
-      }
+      if (i > warmup)
+        times[i - warmup - 1] = elapsed;
+      if (runs)
+        checkRoutes(i, warmup, elapsed);
 #endif
-      output = checkedOutput(outputs.get());
+      checkedOutput(out.get());
+    };
+
+    TensorList outputs(nullptr, omTensorListDestroy);
+    for (int64_t i = 0; i <= warmup; ++i)
+      infer(inputs.get(), outputs, i);
+#ifdef FLINT_CONV_METRICS
+    double wall = 0;
+    if (runs) {
+      outputs.reset();
+      // Each worker runs a whole graph in dependency order. Only independent
+      // frames overlap, and a failed frame stops both workers.
+      std::atomic<bool> stop{false};
+      auto worker = [&](OMTensorList *in, int64_t first) {
+        TensorList out(nullptr, omTensorListDestroy);
+        try {
+          for (int64_t i = first; i <= runs && !stop; i += async ? 2 : 1)
+            infer(in, out, warmup + i);
+        } catch (...) {
+          stop = true;
+          throw;
+        }
+        return out;
+      };
+      const auto start = Clock::now();
+      std::future<TensorList> other;
+      if (async)
+        other = std::async(std::launch::async, worker, otherInputs.get(), 2);
+      outputs = worker(inputs.get(), 1);
+      if (async) {
+        TensorList even = other.get();
+        if (runs % 2 == 0)
+          outputs = std::move(even);
+      }
+      wall = milliseconds(start, Clock::now());
     }
+#endif
+    OMTensor *output = omTensorListGetOmtByIndex(outputs.get(), 0);
     printShape(output);
     const float *values = static_cast<const float *>(omTensorGetDataPtr(output));
 
@@ -242,7 +304,7 @@ int main(int argc, char **argv) {
     inputs.reset();
 #ifdef FLINT_CONV_METRICS
     if (runs) {
-      reportBenchmark(cold, warmup, times);
+      reportBenchmark(cold, warmup, times, wall, async);
       return 0;
     }
 #endif
