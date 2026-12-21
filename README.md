@@ -17,12 +17,17 @@ git submodule update --init --recursive
 make            # List commands
 make test       # Check the runtime and kernels locally
 make test-yolo  # Replay INT8 layers with ONNX Runtime and count memory requests
+make simulate   # Compile an experimental NPU program and check the bus image
+make sim-sweep  # Compare SRAM budgets, tile heights and scheduling policies
+make test-sim   # Cross-check the simulator with the native MAC kernel
 ```
 
 The local tests run without an ONNX-MLIR build, Vitis or a board.
 
 - [KV260 workflow](docs/workflow.md) covers setup, builds, deployment and board checks from the Mac.
 - [Compiler and inference](docs/build.md) covers MyAccel, local inference and output comparisons.
+- [Instruction set and simulator](docs/simulator.md) covers the software prototype,
+  its binary format, and the memory tradeoffs measured on YOLOv5n.
 
 `make clean` removes local outputs and keeps the sysroot, package cache,
 Python environment and compiler build.

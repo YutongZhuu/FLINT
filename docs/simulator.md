@@ -1,0 +1,178 @@
+# FLINT instruction set and simulator
+
+The experimental compiler lowers the calibrated YOLOv5n graph to one
+serial command stream per image. The interpreter takes an INT8 image and
+the program, then returns three packed INT8 detection heads. Only the host
+quantizer and the detection decoder run outside that stream. The existing
+KV260 firmware and ONNX-MLIR build are unchanged. A future command processor
+and vector unit would be needed to execute this program on the FPGA.
+
+## Run locally
+
+From the repository root with Python 3, NumPy and ONNX Runtime managed by Make
+
+```sh
+make simulate
+make test-sim
+make sim-sweep
+make simulate SIM_ARGS='--kib 512 --rows 32 --order chain --policy reuse --out build/npu/512'
+make sim-sweep SIM_ARGS='--sizes 256 512 --pins 0 4 8 16 32 48 64 128 256 --out build/npu/weights'
+```
+
+`make simulate` writes into `build/npu/`. It checks the three INT8 heads of
+the original model and compares every decoded float with ONNX Runtime.
+The decoder receives only the simulator's heads. `make test-sim` also
+builds the native MAC with a C++17 compiler and checks each tiled
+convolution's output and four logical port counts. No board is required.
+
+| File | Contents |
+| --- | --- |
+| `program.flint` | All instructions, constants and memory requirements |
+| `commands.txt` | Disassembly with originating graph values |
+| `plan.json` | Allocations, inclusive layer lifetimes, channel slices, tiled pairs and totals |
+| `traffic.csv` | Per-command MACs and byte counts |
+| `image.i8`, `head0.i8` to `head2.i8`, `output.bin` | Quantized input, simulated outputs and host-decoded FP32 detections |
+| `sweep.csv` | One row per schedule from `make sim-sweep` |
+
+Replay the saved file independently of the compiler or model. The interpreter
+requires only Python and NumPy.
+
+```sh
+.venv/bin/python -m scripts.npu disasm build/npu/program.flint
+.venv/bin/python -m scripts.npu run build/npu/program.flint build/npu/image.i8
+cmp build/npu/head0.i8 build/npu/replay/head0.i8
+```
+
+The default sweep scores 192 combinations without executing the arithmetic.
+Add `SIM_ARGS='--verify build/bus-input.bin'` to `make sim-sweep` to replay
+every schedule and check both the raw heads and the decoded output.
+
+## What changes the memory traffic?
+
+Each frame uploads 1,228,800 image bytes and downloads 2,142,000 bytes
+across the three heads. The modeled **3,370,800 host bytes** exclude the
+one-time program upload. This boundary is the same across schedules. The
+[mac-v3 runtime](residency.md) still needs 10,743,600 warm host bytes with
+compatible port groups because the CPU runs intermediate operations.
+
+The table reports **logical DDR requests** in decimal MB per frame for the
+new instruction stream. Each entry is the lowest traffic in the indicated
+search on the supplied INT8 model. Each worker has its own SRAM budget.
+The existing MAC weight, line and accumulator buffers are separate.
+
+| SRAM (KiB) | Whole tensors | With tiling allowed | Order | Placement | Row cap |
+| ---: | ---: | ---: | --- | --- | ---: |
+| 0 | 40.968 | 40.968 | graph | first | 0 |
+| 64 | 40.558 | 35.942 | chain | reuse | 16 |
+| 128 | 37.998 | 31.778 | graph | first | 32 |
+| 256 | 33.237 | 27.588 | graph | first | 64 |
+| 512 | 26.222 | 21.788 | chain | reuse | 32 |
+| 1,024 | 16.187 | 13.175 | graph | reuse | 16 |
+| 2,048 | 7.739 | 7.739 | graph | first | 0 |
+| 4,096 | 5.282 | 5.282 | graph | first | 0 |
+
+At 256 KiB, tiling four pairs cuts external requests by 17.0%. The number of
+commands rises from 76 to 200. Recomputing halo rows costs 9,175,040 MACs
+(0.41% more). Useful MACs per external byte rise from 67.22 to 80.98.
+The numerator stays at 2,234,060,800 model MACs so recomputation gets no
+credit. The three detection heads remain live until the program completes.
+
+For a **fixed 256 KiB budget**, reserving 16 KiB for whole convolution
+constant records yielded 27.507 MB with 282 commands, only 0.29% less
+traffic than the default. Reserving 64 KiB raised the minimum to 30.253 MB.
+At 512 KiB the best sampled result used the full budget for activations.
+The default keeps that simpler allocation. If hardware resources allow,
+test the 512 KiB schedule next to the 256 KiB baseline.
+
+The [traffic model](../scripts/npu/machine.py) counts activation reads
+including output-channel passes, writes, constant fetches, tile halos
+and 64 bytes per instruction. It counts a pinned record once on cold
+start and charges subsequent reads to SRAM. `spill_read` and `spill_write`
+are the intermediate activation portions of DDR reads and writes. The
+totals exclude CPU processing, the program upload, padding to bus bursts,
+controller latency and contention. They cannot predict clock rate, FPS,
+or whether a configuration fits after routing.
+
+## Lowering and scheduling
+
+1. [Lowering](../scripts/npu/lower.py) reuses the existing static
+   [MAC planner](../scripts/yolo/plan_mac.py). It preserves the original
+   convolution quantizer and 49 SiLU tables. Four unary maps cover two
+   requantizations and two calibrations of a shared SiLU. Seven residual
+   operations each fold in one more SiLU. All 57 activations therefore
+   execute in the simulated stream. Pooling and nearest resize use INT8.
+2. [Scheduling](../scripts/npu/schedule.py) follows graph order or
+   prioritizes a ready sole consumer (`--order chain`). It places channel
+   branches at consecutive offsets of a shared allocation spanning all
+   uses of the slices. This eliminates 13 joins on this model. `--copy`
+   emits explicit transfers to compare the cost.
+3. `--policy first` allocates whole values by first use. `reuse` tries
+   more frequently referenced values per live layer first. Both use
+   first fit over closed live intervals. Long-lived or oversized values
+   can use device DDR directly.
+4. `--rows N` caps the final output height of each tile. Zero disables
+   tiling. For adjacent convolutions with a single-use DDR intermediate,
+   the scheduler looks for scratch space free over both calls. It works
+   backwards from each output strip through both kernels, clips the halo
+   at image boundaries and adjusts top padding. Two scratch buffers
+   suffice because the second convolution can overwrite the input strip
+   after the first finishes. A transfer gathers or scatters consecutive
+   rows of every channel. The scheduler accepts a pair only when external
+   bytes decrease including extra commands and uncached constants.
+   It then allocates DDR, skipping the intermediate and extending the
+   source lifetime until the last tile drains.
+5. `--pin N` withholds N KiB before activation placement and packs whole
+   weight, bias and activation-table records by descending read frequency,
+   breaking ties by size. Unfilled space in that reservation stays unused.
+   Pinning follows tile selection. The search is heuristic and does not
+   explore every possible placement or tile grouping.
+
+## Binary format v1
+
+The [encoder and decoder](../scripts/npu/isa.py) use little-endian
+32-bit words. Tensor addresses are byte offsets. Bit 31 selects SRAM when
+set and DDR otherwise. Tensors are batch-one INT8 CHW with four-byte
+alignment. Each instruction completes before the next begins. There are
+no runtime allocation calls, pointers to host tensors or hidden callbacks.
+
+| Section | Layout |
+| --- | --- |
+| Header, 32 bytes | ASCII `FLNT`, version 1, SRAM bytes, DDR arena bytes, output count, command count, constant bytes, pinned prefix bytes |
+| I/O, 16 bytes each | Input then outputs in graph order, each with DDR address, C, H, W |
+| Commands, 64 bytes each | Fixed 16-word records below |
+| Constants | Packed, four-byte aligned. The pinned prefix occupies the upper end of SRAM across frames. |
+
+| Word | Field |
+| ---: | --- |
+| 0 | Opcode |
+| 1–2 | Source A and destination addresses |
+| 3–5 | Source C, H, W |
+| 6 | Source B for ADD, destination channel stride in bytes for STORE or COPY |
+| 7–9 | CONV output channels, height, width |
+| 10–13 | CONV square kernel size, stride, left and top padding |
+| 14 | Byte offset from the start of constants |
+| 15 | Source channel stride in bytes for LOAD or COPY |
+
+Unused operands are zero. Zero channel stride means contiguous planes.
+The input and output shape of each vector operation agree except for RESIZE.
+
+| Opcode | Semantics |
+| --- | --- |
+| 1 LOAD, 2 STORE, 3 COPY | DDR to SRAM, SRAM to DDR, or within one space. Copy C planes of H × W bytes. |
+| 4 CONV | 1×1, 3×3 or 6×6. Three signed INT32 zero points (image, weight, result), UINT32 SiLU flag, FP32 multiplier, OIHW INT8 weights, INT32 biases, optional 256-byte SiLU map. |
+| 5 MAP | One signed byte for each input code in order −128 through 127. |
+| 6 ADD | INT32 multiplier, UINT32 right shift, 256 INT32 biases. Compute `clamp_i8((a * multiplier + bias[b + 128]) >> shift)` with an arithmetic shift. |
+| 7 MAXPOOL | 5×5, stride one, padding two with −128. |
+| 8 RESIZE | Nearest-neighbor duplication by two on each spatial axis. |
+
+### How ADD preserves calibrated residuals
+
+At compile time ONNX Runtime evaluates all 65,536 code pairs for the
+original dequantization, SiLU, addition and output quantizer. For each
+candidate shift the compiler scales the linear skip input by the
+input-to-output scale ratio. For every code of the other branch it
+intersects the bias ranges that would give the required output for all
+256 skip codes. Saturation at either endpoint removes one bound. The
+compiler checks the INT32 accumulator range and every output code before
+accepting the 1,032-byte descriptor. It rejects a calibration if it finds
+no exact encoding.

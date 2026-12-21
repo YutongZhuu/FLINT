@@ -279,7 +279,8 @@ def placements(layers, host, sizes, capacity):
                int(bool(layer.lut)), layer.part, *layer.lut)
 
 
-def prepare(model, capacity=SRAM_WORDS):
+def lower_mac_graph(model):
+    """Shared static QDQ and SiLU lowering before target-specific placement."""
     model = quantize_routes(model)
     graph = model.graph
     params = {t.name: numpy_helper.to_array(t) for t in graph.initializer}
@@ -290,6 +291,12 @@ def prepare(model, capacity=SRAM_WORDS):
              for v in [*graph.input, *graph.value_info, *graph.output]}
     layers = lower_convs(graph, types, params)
     lower_silu(model, layers, params, types)
+    return model, layers, types, params
+
+
+def prepare(model, capacity=SRAM_WORDS):
+    model, layers, types, params = lower_mac_graph(model)
+    graph = model.graph
     lower_joins(graph, layers, types)
     host = {v.name for v in graph.output}
     host.update(v for node in graph.node if node.domain != DOMAIN for v in node.input)

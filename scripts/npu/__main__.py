@@ -1,0 +1,189 @@
+"""Compile, inspect, replay or sweep experimental FLINT programs."""
+import argparse
+import csv
+import json
+from collections import Counter
+from dataclasses import asdict
+from itertools import product
+from pathlib import Path
+
+import numpy as np
+
+from .isa import Program, SRAM
+from .machine import measure, run, traffic
+
+
+def listing(program, origins=None):
+    for pc, cmd in enumerate(program.commands):
+        origin = f"  # {origins[pc]}" if origins else ""
+        yield f"{pc:04d} {cmd}{origin}"
+
+
+def summary(plan):
+    p = plan.program
+    counts = measure(p)
+    peak = max((buf.end for cmd in p.commands for buf in (*cmd.inputs, cmd.output)
+                if buf.addr & SRAM), default=0)
+    return dict(activation_watermark=peak, pinned=p.resident, pinned_read=counts["pinned_read"],
+                ddr_arena=p.ddr, pairs=len(plan.tiled),
+                tiles=sum(n for _, n in plan.tiled), commands=len(p.commands),
+                macs=counts["macs"], extra_macs=counts["macs"] - plan.useful_macs,
+                useful_mac_per_byte=round(plan.useful_macs / counts["ddr_total"], 3),
+                ddr_read=counts["ddr_read"], ddr_write=counts["ddr_write"],
+                spill_read=counts["spill_read"], spill_write=counts["spill_write"],
+                constants=counts["constants"], command_bytes=counts["command_bytes"],
+                ddr_total=counts["ddr_total"], ddr_cold=counts["ddr_cold"], host_input=counts["host_input"],
+                host_output=counts["host_output"], sram_read=counts["sram_read"],
+                sram_write=counts["sram_write"])
+
+
+def save(plan, directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    p = plan.program
+    data = p.encode()
+    (directory / "program.flint").write_bytes(data)
+    (directory / "commands.txt").write_text("\n".join(listing(p, plan.origins)) + "\n")
+    report = dict(summary=summary(plan), opcodes=Counter(cmd.op.name for cmd in p.commands),
+                  tiled=plan.tiled, aliases=plan.aliases,
+                  allocations={x: asdict(a) for x, a in plan.allocations.items()})
+    (directory / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
+    with (directory / "traffic.csv").open("w", newline="") as file:
+        cols = ["pc", "origin", "opcode", "macs", "ddr_read", "ddr_write", "constants",
+                "command_bytes", "pinned_read", "sram_read", "sram_write"]
+        writer = csv.writer(file)
+        writer.writerow(cols)
+        for i, cmd in enumerate(p.commands):
+            counts = traffic(cmd, p.constants, p.resident)
+            writer.writerow([i, plan.origins[i], cmd.op.name, *(counts[k] for k in cols[3:])])
+    return data
+
+
+def save_outputs(folder, heads):
+    folder.mkdir(parents=True, exist_ok=True)
+    for i, head in enumerate(heads):
+        head.tofile(folder / f"head{i}.i8")
+
+
+def load_model(path):
+    import onnx
+    from .lower import lower
+    model = onnx.load(path)
+    return model, lower(model)
+
+
+def compile_program(args):
+    from .reference import Reference
+    from .schedule import schedule
+    model, graph = load_model(args.model)
+    plan = schedule(graph, args.kib * 1024, args.rows, args.order, not args.copy, args.policy,
+                    pin=args.pin * 1024)
+    data = save(plan, args.out)
+    print(json.dumps(summary(plan), indent=2))
+    if args.verify:
+        shape = (1, *graph.shapes[graph.image])
+        image = np.fromfile(args.verify, np.float32).reshape(shape)
+        x, heads, decoded = Reference(model, graph).check(data, image)
+        x.tofile(args.out / "image.i8")
+        save_outputs(args.out, heads)
+        decoded.tofile(args.out / "output.bin")
+        print(f"PASS {len(heads)} INT8 heads and {decoded.size:,} decoded values against ONNX Runtime")
+    print(f"Program and reports in {args.out}")
+
+
+def sweep(args):
+    from .reference import Reference
+    from .schedule import schedule
+    model, graph = load_model(args.model)
+    if args.verify:
+        ref = Reference(model, graph)
+        image = np.fromfile(args.verify, np.float32).reshape(1, *graph.shapes[graph.image])
+    args.out.mkdir(parents=True, exist_ok=True)
+    results = []
+    print(" KiB  pin  order  policy  rows  tiles   MACs (M)   DDR (MB)   whole (MB)")
+    for kib in args.sizes:
+        variants = []
+        for order, policy, rows, pin in product(("graph", "chain"), ("first", "reuse"), args.tiles, args.pins):
+            if pin > kib:
+                continue
+            plan = schedule(graph, kib * 1024, rows, order, not args.copy, policy, pin=pin * 1024)
+            if args.verify:
+                ref.check(plan.program.encode(), image)
+            row = dict(kib=kib, pin=pin, order=order, policy=policy, rows=rows, **summary(plan))
+            results.append(row)
+            variants.append(row)
+        best = min(variants, key=lambda r: (r["ddr_total"], r["macs"], r["commands"]))
+        whole = min(r["ddr_total"] for r in variants if not r["rows"])
+        print(f"{kib:4}  {best['pin']:3}  {best['order']:5}  {best['policy']:6}  {best['rows']:4}"
+              f"  {best['tiles']:5}  {best['macs']/1e6:9.2f}  {best['ddr_total']/1e6:9.3f}"
+              f"  {whole/1e6:11.3f}", flush=True)
+    with (args.out / "sweep.csv").open("w", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=list(results[0]))
+        writer.writeheader()
+        writer.writerows(results)
+    print(f"{len(results)} schedules in {args.out / 'sweep.csv'}")
+    if args.verify:
+        print("PASS every schedule against ONNX Runtime")
+
+
+def replay(args):
+    data = args.program.read_bytes()
+    shape = Program.decode(data).image.shape
+    heads = run(data, np.fromfile(args.image, np.int8).reshape(shape))
+    save_outputs(args.out, heads)
+    print(f"Wrote {len(heads)} INT8 outputs to {args.out}")
+
+
+def inspect(args):
+    print(*listing(Program.decode(args.program.read_bytes())), sep="\n")
+
+
+def nonnegative(value):
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return n
+
+
+def main():
+    cli = argparse.ArgumentParser(prog="python -m scripts.npu", description=__doc__)
+    sub = cli.add_subparsers(required=True)
+    build = sub.add_parser("compile", help="lower the INT8 graph to a program")
+    build.add_argument("--kib", type=nonnegative, default=256, help="shared SRAM per worker in KiB")
+    build.add_argument("--pin", type=nonnegative, default=0, help="KiB reserved for convolution constants")
+    build.add_argument("--rows", type=nonnegative, default=64, help="maximum tile height, 0 disables tiling")
+    build.add_argument("--order", choices=["graph", "chain"], default="graph")
+    build.add_argument("--policy", choices=["first", "reuse"], default="first")
+    build.set_defaults(action=compile_program)
+
+    explore = sub.add_parser("sweep", help="compare schedules by logical external traffic")
+    explore.add_argument("--sizes", type=nonnegative, nargs="+", default=[0, 64, 128, 256, 512, 1024, 2048, 4096])
+    explore.add_argument("--tiles", type=nonnegative, nargs="+", default=[0, 4, 8, 16, 32, 64])
+    explore.add_argument("--pins", type=nonnegative, nargs="+", default=[0], help="constant budgets in KiB")
+    explore.set_defaults(action=sweep)
+    for cmd in (build, explore):
+        cmd.add_argument("--verify", type=Path, metavar="FLOAT_INPUT", help="compare with the original model")
+        cmd.add_argument("--model", type=Path, default=Path("models/yolov5n-int8.onnx"))
+        cmd.add_argument("--copy", action="store_true", help="copy channel joins instead of aliasing slices")
+        cmd.add_argument("--out", type=Path, default=Path("build/npu"))
+
+    execute = sub.add_parser("run", help="replay a binary program with an INT8 input")
+    execute.add_argument("program", type=Path)
+    execute.add_argument("image", type=Path)
+    execute.add_argument("--out", type=Path, default=Path("build/npu/replay"))
+    execute.set_defaults(action=replay)
+    dump = sub.add_parser("disasm", help="list binary instructions")
+    dump.add_argument("program", type=Path)
+    dump.set_defaults(action=inspect)
+
+    args = cli.parse_args()
+    if args.action == compile_program and args.pin > args.kib:
+        cli.error("weight reservation exceeds the SRAM budget")
+    if args.action == sweep:
+        for options in (args.tiles, args.pins):
+            if 0 not in options:
+                options.insert(0, 0)
+    args.action(args)
+
+
+if __name__ == "__main__":
+    main()
