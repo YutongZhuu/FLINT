@@ -11,14 +11,14 @@ help:
 	@printf '%s\n' \
 	  'Set SSH hosts and Vitis paths in .env (see .env.example).' \
 	  '' \
-	  'make hls-build       Start a remote INT8 build (MIXED=1 adds FP32)' \
+	  'make hls-build       Start a dual MAC build (MIXED=1 adds FP32)' \
 	  'make hls-logs        Follow the Vitis build log' \
 	  'make hls-fetch       Download firmware and reports' \
 	  'make hls-deploy      Install and activate firmware on the KV260' \
 	  'make mlir-build      Cross-compile the INT8 runtime on this Mac' \
 	  'make mlir-deploy     Upload the runtime to the KV260' \
 	  'make health          Check KV260 readiness without loading an XCLBIN' \
-	  'make probe           Run INT8 kernels against a CPU reference' \
+	  'make probe           Check both MAC instances against a CPU reference' \
 	  'make run             Run on the KV260 (IMAGE=path or CPU=1)' \
 	  'make benchmark       Time warm inference (WARMUP=1 RUNS=10, CPU=1 or ASYNC=1)' \
 	  'make profile         Benchmark with XRT profiling and fetch results' \

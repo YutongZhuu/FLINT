@@ -118,10 +118,9 @@ void checkRoutes(int64_t index, int64_t warmup, double elapsed) {
   std::ostringstream log;
   log << "YOLO_ITERATION index=" << index << " phase="
       << (index == 0 ? "cold" : index <= warmup ? "warmup" : "measured")
-      << " inference_ms=" << elapsed << "\n";
+      << " inference_ms=" << elapsed << " worker=" << flint_mac_worker() << "\n";
   const FlintConvStats s = flint_take_stats();
   const bool cpu = enabled("CPU");
-  const bool stem = !cpu && enabled("MYACCEL_ENABLE_6X6_STEM");
   auto report = [&](const char *name, const FlintKernelStats &k) {
     log << "YOLO_CONV kernel=" << name << " completed=" << k.device
         << " host=" << k.host << " wait_ms=" << k.wait_ms
@@ -136,7 +135,7 @@ void checkRoutes(int64_t index, int64_t warmup, double elapsed) {
     return k.device == (device ? count : 0) && k.host == (device ? 0 : count);
   };
   if (s.other || !matches(s.conv1, 42, !cpu) || !matches(s.conv3, 17, !cpu) ||
-      !matches(s.stem, 1, stem))
+      !matches(s.stem, 1, !cpu))
     throw std::runtime_error("unexpected YOLOv5n routing, benchmark rejected");
 }
 
@@ -222,8 +221,12 @@ int main(int argc, char **argv) {
     };
 
     TensorList outputs(nullptr, omTensorListDestroy);
-    for (int64_t i = 0; i <= warmup; ++i)
+    for (int64_t i = 0; i <= warmup; ++i) {
+#ifdef FLINT_CONV_METRICS
+      flint_set_mac_worker(async ? i % 2 : 0);
+#endif
       infer(inputs.get(), outputs, i);
+    }
 #ifdef FLINT_CONV_METRICS
     double wall = 0;
     if (runs) {
@@ -232,6 +235,7 @@ int main(int argc, char **argv) {
       // frames overlap, and a failed frame stops both workers.
       std::atomic<bool> stop{false};
       auto worker = [&](OMTensorList *in, int64_t first) {
+        flint_set_mac_worker(first - 1);
         TensorList out(nullptr, omTensorListDestroy);
         try {
           for (int64_t i = first; i <= runs && !stop; i += async ? 2 : 1)

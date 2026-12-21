@@ -268,7 +268,7 @@ file "$out_base.o" "$out_base.so" "$driver_out"
 if [[ "$myaccel_use_xrt" == 1 ]]; then
   "$clangxx" "${target_flags[@]}" -std=c++17 -O2 "$linker_flag" \
     "${xrt_compile_flags[@]}" \
-    -Itests/myaccel "$myaccel/HostXrtConvTest.cpp" \
+    -Ihw/hls -Itests/myaccel "$myaccel/HostXrtConvTest.cpp" \
     -Wl,-rpath-link,"$target_lib_dir" "${xrt_link_flags[@]}" \
     -Wl,--no-as-needed "$shared_libm" -Wl,--as-needed \
     -o "$out_dir/host_xrt_conv_test"

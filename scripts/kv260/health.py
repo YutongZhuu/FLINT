@@ -52,6 +52,9 @@ def xrt():
 
 
 def bundle():
+    info = (firmware / "build-info").read_text().split()
+    if len(info) != 2 or info[0] not in ("0", "1", "counters", "trace") or info[1] != "mac-v1":
+        raise ValueError("expected dual MAC firmware (mac-v1)")
     lines = (firmware / "SHA256SUMS").read_text().splitlines()
     hashes = {name: digest for digest, name in map(str.split, lines)}
     for name in ("flint.bit.bin", "flint.dtbo", "flint.xclbin", "shell.json", "build-info"):
@@ -93,7 +96,7 @@ def live_overlay():
     count, = struct.unpack_from("<I", data, offset)
     if size < 8 + 80 * count or offset + size > len(data):
         raise ValueError("invalid XCLBIN IP_LAYOUT")
-    kernels = set()
+    kernels = {}
     for i in range(count):
         kind, address, name = struct.unpack_from("<I4xQ64s", data, offset + 8 + 80 * i)
         if kind != 1:  # IP_KERNEL
@@ -110,12 +113,13 @@ def live_overlay():
         reg = (node / "reg").read_bytes() if node else b""
         if len(reg) < 16 or int.from_bytes(reg[:8], "big") != address:
             raise ValueError(f"live device tree does not map {kernel} at {address:#x}")
-        kernels.add(kernel)
-    required = {"conv1x1_i8_kernel", "conv3x3_i8_kernel"}
-    if (firmware / "build-info").read_text().split()[-1] == "1":
-        required.add("conv6x6_stem_i8_kernel")
-    if required - kernels:
-        raise ValueError(f"missing kernels {sorted(required - kernels)}")
+        kernels[(kernel, instance)] = address
+    required = {("mac_i8", "mac_i8_1"), ("mac_i8", "mac_i8_2")}
+    missing = required - kernels.keys()
+    if missing:
+        raise ValueError(f"missing compute units {sorted(missing)}")
+    if len({kernels[key] for key in required}) != len(required):
+        raise ValueError("MAC instances share an address")
     status = "matches ZOCL" if loaded else "no live UUID to compare"
     return f"{len(kernels)} kernel addresses match, XCLBIN {expected} ({status})"
 

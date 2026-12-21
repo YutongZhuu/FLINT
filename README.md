@@ -2,7 +2,8 @@
 
 FLINT compiles YOLOv5n for a local CPU or a Kria KV260. On the board, the
 [MyAccel runtime](third_party/onnx-mlir) uses XRT to offload supported
-convolutions to [FPGA kernels](hw/hls/). Other layers run on the Arm CPU.
+convolutions to the FPGA. Two instances of the [INT8 MAC array](docs/mac.md)
+can each run all 60 YOLOv5n convolutions. Other layers run on the Arm CPU.
 
 ## Start here
 
@@ -13,7 +14,7 @@ from the repository root.
 git submodule update --init --recursive
 make            # List commands
 make test       # Check the runtime and kernels locally
-make test-yolo  # Optional INT8 layer replay with ONNX Runtime
+make test-yolo  # Replay INT8 layers with ONNX Runtime and count memory requests
 ```
 
 The local tests run without an ONNX-MLIR build, Vitis or a board.

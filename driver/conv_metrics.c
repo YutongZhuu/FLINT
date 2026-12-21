@@ -3,6 +3,10 @@
 
 // MyAccel records on the graph caller, outside the OpenMP compute loops.
 static _Thread_local FlintConvStats stats;
+static _Thread_local unsigned mac_worker;
+
+void flint_set_mac_worker(unsigned index) { mac_worker = index; }
+unsigned flint_mac_worker(void) { return mac_worker; }
 
 static FlintKernelStats *bucket(int kernel) {
   switch (kernel) {

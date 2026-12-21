@@ -6,6 +6,10 @@ builds the FPGA image. The **KV260** runs inference.
 
 For a first deployment, start with [one-time setup](#one-time-setup).
 
+**Upgrading to the dual MAC image requires both builds.** The new runtime
+expects `mac-v1` firmware. Follow [Build and run](#build-and-run) before
+mixing independent updates. The 6×6 stem is now included by default.
+
 ## Everyday commands
 
 Update hardware and software independently while the kernel interface stays
@@ -21,6 +25,7 @@ and follow [Build and run](#build-and-run).
 | Run the sample or another image | `make run` or `make run IMAGE=photo.jpg` |
 | Run on the KV260 CPU | `make run CPU=1 IMAGE=photo.jpg` |
 | Measure warm inference | `make benchmark` or `make benchmark CPU=1` |
+| Overlap two independent frames | `make benchmark ASYNC=1` |
 | Collect an XRT profile | `make profile` (see [hardware options](#hardware-options)) |
 
 **`make hls-deploy` interrupts anyone using the FPGA.** Each successful run
@@ -81,7 +86,8 @@ and `mlir-deploy` installs the runtime in `~/flint/runtime`.
    versions, runtime libraries and firmware checksums **without loading an
    XCLBIN**. It compares kernel addresses against the live device tree and
    checks the loaded UUID when available.
-2. `probe` runs the INT8 kernels and compares outputs with a CPU reference.
+2. `probe` checks 1×1, 3×3 and 6×6 outputs on each MAC instance against a CPU
+   reference. The trace image runs only one short 3×3 case.
 3. `run` prints YOLOv5n detections for `samples/bus.jpg`.
 
 A mismatched bitstream, overlay and XCLBIN can hang the board during
@@ -90,15 +96,17 @@ from one Vitis link. The health check alone cannot identify the active bitstream
 
 `make benchmark` times one cold graph call separately, then reports median,
 p95 and mean after `WARMUP=1` and `RUNS=10` by default. It rejects unexpected
-CPU fallback. Use `make profile` for XRT traces, which add timing overhead.
+CPU fallback. With `ASYNC=1`, use at least one warmup to initialize both
+instances and at least two timed frames. Compare wall-clock FPS across
+modes. Use `make profile` for XRT traces, which add timing overhead.
+See the [MAC validation steps](mac.md#hardware-validation) for what to collect.
 
 ## Hardware options
 
-`make hls-build` defaults to INT8 1×1 and 3×3 kernels at 100 MHz.
+`make hls-build` targets two instances of `mac_i8` at 100 MHz.
 Append options to that command before deploying the new image.
 
 - `MIXED=1` adds FP32 kernels. The default MLIR model stays INT8.
-- `VITIS_INCLUDE_6X6_STEM=1` adds the INT8 stem.
 - `KV260_KERNEL_CLOCK_HZ` sets the clock frequency in Hz.
 - `VITIS_PROFILE=counters` adds hardware counters to the host timeline from `make profile`.
 - `VITIS_PROFILE=trace` supports a short 3×3 trace via `make probe`.

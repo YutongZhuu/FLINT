@@ -72,7 +72,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 case "$action" in
   hls-build)
-    sources=(hw/hls/Conv{1x1,3x3,6x6Stem}Int8Kernel.{cpp,h} hw/hls/Int8Requantize.h
+    sources=(hw/hls/MacInt8.{cpp,h} hw/hls/Int8Requantize.h
              scripts/vitis/*.sh scripts/vitis/*.tcl)
     if [[ ${MIXED:-0} == 1 ]]; then
       fp32=third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime
@@ -80,7 +80,7 @@ case "$action" in
     fi
     # Send only the server settings, never the Mac's .env.
     for name in MIXED VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
-                VITIS_PROFILE VITIS_INCLUDE_6X6_STEM; do
+                VITIS_PROFILE; do
       printf 'export %s=%q\n' "$name" "${!name:-}"
     done > "$tmp/vitis.env"
 
