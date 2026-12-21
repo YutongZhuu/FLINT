@@ -61,7 +61,7 @@ case "$action" in
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
   mlir-build) ;;
-  hls-deploy|mlir-deploy|probe|run|profile) require KV260_HOST ;;
+  hls-deploy|mlir-deploy|probe|run|benchmark|profile) require KV260_HOST ;;
   *) echo "Unknown action: $action. See make help." >&2; exit 2 ;;
 esac
 
@@ -167,7 +167,22 @@ case "$action" in
       ssh -t -- "$KV260_HOST" 'cd flint/firmware && bash install.sh'
     fi
     ;;
-  probe|run|profile)
+  probe|run|benchmark|profile)
+    iterations=""
+    if [[ $action == benchmark || $action == profile ]]; then
+      warmup=${WARMUP:-1}
+      runs=${RUNS:-10}
+      [[ $warmup =~ ^[0-9]+$ && $runs =~ ^[1-9][0-9]*$ ]] ||
+        { echo "Use integer WARMUP >= 0 and RUNS >= 1." >&2; exit 2; }
+      iterations=" $warmup $runs"
+    fi
+    if [[ ${CPU:-0} == 1 ]]; then
+      case "$action" in
+        run) action=cpu ;;
+        benchmark) action=benchmark-cpu ;;
+        profile) echo "Use make benchmark CPU=1 for CPU timings." >&2; exit 2 ;;
+      esac
+    fi
     input=/dev/null
     if [[ $action != probe ]]; then
       make -s .venv/.requirements
@@ -175,14 +190,25 @@ case "$action" in
       input="$tmp/input.bin"
       .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$input"
     fi
-    if [[ "$action" == run && "${CPU:-0}" == 1 ]]; then action=cpu; fi
-    ssh -- "$KV260_HOST" "cd flint/runtime && bash run.sh $action" < "$input" |
-      tar -xzf - -C "$tmp"
+    save_results() {
+      local result
+      result=$(mktemp -d build/run.XXXXXX)
+      mv "$tmp"/* "$result/"
+      echo "Results saved to $result"
+    }
+    ssh -- "$KV260_HOST" "cd flint/runtime && bash run.sh $action$iterations" < "$input" |
+      tar -xzf - -C "$tmp" || {
+        status=$?
+        if [[ $action == profile && -f $tmp/run.log ]]; then save_results; fi
+        exit "$status"
+      }
+    if [[ -n $iterations ]] && ! grep -q '^YOLO_BENCHMARK ' "$tmp/run.log"; then
+      echo "Missing benchmark summary. Rebuild and deploy the runtime." >&2
+      exit 1
+    fi
     if [[ $action != probe ]]; then
       .venv/bin/python scripts/yolo/postprocess_yolo.py "$image" "$tmp/output.bin"
     fi
-    result=$(mktemp -d build/run.XXXXXX)
-    mv "$tmp"/* "$result/"
-    echo "Results saved to $result"
+    save_results
     ;;
 esac

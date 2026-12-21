@@ -56,5 +56,6 @@ model=models/yolov5n-int8.onnx
 .venv/bin/python scripts/yolo/inspect_onnxruntime_backend.py "$model" "$result/input.bin"
 ```
 
-The comparison reports errors without applying an accuracy threshold.
+Nonfinite values fail the comparison. Set optional thresholds with
+`--max-abs`, `--max-rmse` or `--min-detection-iou` (after NMS).
 The inspector saves the optimized graph and CPU profile in `build/ort-inspect/`.

@@ -7,10 +7,8 @@ namespace {
 
 constexpr int kInputParallel = 4;
 constexpr int kOutputParallel = 8;
-// Keep the measured 32-output-channel YOLO layer in one spatial-tile pass.
-// The eight-lane MAC datapath is unchanged; this only retains four output
-// sub-blocks so each loaded activation tile is reused across all 32 outputs.
-constexpr int kOutputBlock = 32;
+// Reuse each input stripe for up to eight groups of eight output lanes.
+constexpr int kOutputBlock = 64;
 constexpr int kOutputTileHeight = 2;
 constexpr int kOutputTileWidth = 8;
 // Fetch four adjacent compute tiles as one AXI stripe. The compute tile stays
@@ -45,7 +43,7 @@ constexpr int kReshapedAccumDepth =
     (kOutputBlock / kOutputParallel) * kOutputTileHeight *
     kOutputStripeWidth;
 
-static_assert(kOutputBlock == 32,
+static_assert(kOutputBlock >= 32,
     "the first 32-output YOLO layer must use one activation-tile pass");
 static_assert(kOutputBlock % kOutputParallel == 0,
     "the output block must contain complete compute-lane groups");
@@ -59,10 +57,7 @@ static_assert(kInputStripeBeats == 5,
     "the maximum aligned stride-two stripe must occupy five AXI beats");
 static_assert(kInputStripeRows * kInputStripeBeats <= 255,
     "the exclusive load-slot endpoint must fit in uint8_t");
-// The checked-in csynth report maps each 256-bit weight plane to four URAMs
-// (4096 rows) and accum to eight BRAM18s (512 rows). Keep the increased
-// logical depths inside those already-paid physical depths. A fresh csynth is
-// still the gate before spending time on implementation.
+// Check the logical depths here. Confirm physical mapping in synthesis.
 static_assert(kReshapedWeightDepth <= 4096,
     "the reshaped weight cache would require another URAM depth row");
 static_assert(kReshapedAccumDepth <= 512,
@@ -293,36 +288,18 @@ OutputBlockLoop:
     factor = kOutputParallel dim = 1
 #pragma HLS BIND_STORAGE variable = accum type = ram_2p impl = bram
 
-        InitAccumOutputGroupLoop:
-          for (int output_base = 0; output_base < active_output_span;
-               output_base += kOutputParallel) {
-          InitAccumRowLoop:
-            for (int local_oh = 0; local_oh < kOutputTileHeight; ++local_oh) {
-            InitAccumColumnLoop:
-              for (int local_ow = 0; local_ow < kOutputStripeWidth;
-                   ++local_ow) {
-#pragma HLS PIPELINE II = 1
-              InitAccumLaneLoop:
-                for (int output_lane = 0;
-                     output_lane < kOutputParallel; ++output_lane) {
-#pragma HLS UNROLL
-                  accum[output_base + output_lane][local_oh][local_ow] = 0;
-                }
-              }
-            }
-          }
+          const int remaining_oh = oh_size - oh_base;
+          const int remaining_ow = ow_size - ow_base;
+          const int valid_oh = remaining_oh < kOutputTileHeight
+                                   ? remaining_oh
+                                   : kOutputTileHeight;
+          const int valid_stripe_ow = remaining_ow < kOutputStripeWidth
+                                          ? remaining_ow
+                                          : kOutputStripeWidth;
 
         InputChannelTileLoop:
           for (int c_base = 0; c_base < c_size;
                c_base += kInputParallel) {
-            const int remaining_oh = oh_size - oh_base;
-            const int remaining_ow = ow_size - ow_base;
-            const int valid_oh = remaining_oh < kOutputTileHeight
-                                     ? remaining_oh
-                                     : kOutputTileHeight;
-            const int valid_stripe_ow = remaining_ow < kOutputStripeWidth
-                                            ? remaining_ow
-                                            : kOutputStripeWidth;
             const int stripe_patch_height = (valid_oh - 1) * stride_h + 3;
             const int stripe_patch_width =
                 (valid_stripe_ow - 1) * stride_w + 3;
@@ -424,11 +401,11 @@ OutputBlockLoop:
                    ++input_lane) {
                 const int c = c_base + input_lane;
               ExpandInputTileRowLoop:
-                for (int local_ih = 0; local_ih < kInputTileHeight;
+                for (int local_ih = 0; local_ih < stripe_patch_height;
                      ++local_ih) {
                 ExpandInputTileWordLoop:
                   for (int local_iw_base = 0;
-                       local_iw_base < kInputTileWidth;
+                       local_iw_base < tile_patch_width;
                        local_iw_base += kPackedBytes) {
 #pragma HLS PIPELINE II = 1
                     const int ih = input_row_base + local_ih;
@@ -539,10 +516,10 @@ OutputBlockLoop:
               for (int output_base = 0; output_base < active_output_span;
                    output_base += kOutputParallel) {
               ComputeOutputRowLoop:
-                for (int local_oh = 0; local_oh < kOutputTileHeight;
+                for (int local_oh = 0; local_oh < valid_oh;
                      ++local_oh) {
                 ComputeOutputColumnLoop:
-                  for (int local_ow = 0; local_ow < kOutputTileWidth;
+                  for (int local_ow = 0; local_ow < valid_tile_ow;
                        ++local_ow) {
 #pragma HLS PIPELINE II = 1
 #pragma HLS DEPENDENCE variable = accum inter false
@@ -598,7 +575,10 @@ OutputBlockLoop:
                           }
                         }
                       }
-                      accum[local_m][local_oh][stripe_local_ow] +=
+                      const int32_t previous = c_base == 0
+                          ? 0
+                          : accum[local_m][local_oh][stripe_local_ow];
+                      accum[local_m][local_oh][stripe_local_ow] = previous +
                           reduce36(products);
                     }
                   }
@@ -611,12 +591,12 @@ OutputBlockLoop:
           for (int local_m = 0; local_m < active_output_count; ++local_m) {
             const int m = m_block + local_m;
           StoreOutputRowLoop:
-            for (int local_oh = 0; local_oh < kOutputTileHeight; ++local_oh) {
+            for (int local_oh = 0; local_oh < valid_oh; ++local_oh) {
               const int oh = oh_base + local_oh;
               int8_t output_bytes[kPackedBytes];
 #pragma HLS ARRAY_PARTITION variable = output_bytes complete
             StoreOutputColumnLoop:
-              for (int local_ow = 0; local_ow < kOutputStripeWidth;
+              for (int local_ow = 0; local_ow < valid_stripe_ow;
                    ++local_ow) {
 #pragma HLS PIPELINE II = 1
                 const int ow = ow_base + local_ow;

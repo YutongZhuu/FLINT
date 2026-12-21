@@ -33,7 +33,9 @@ case "$profile" in
     fi
     link_flags+=(--profile.stall "all:all:$monitor"
       --profile.data "conv1x1_i8_kernel:conv1x1_i8_kernel_1:m_axi_gmem0:$monitor"
-      --profile.data "conv3x3_i8_kernel:conv3x3_i8_kernel_1:m_axi_gmem0:$monitor")
+      --profile.data "conv3x3_i8_kernel:conv3x3_i8_kernel_1:m_axi_gmem0:$monitor"
+      --profile.data "conv1x1_i8_kernel:conv1x1_i8_kernel_1:m_axi_gmem3:counters"
+      --profile.data "conv3x3_i8_kernel:conv3x3_i8_kernel_1:m_axi_gmem3:counters")
     ;;
   *) echo "VITIS_PROFILE must be 0, 1, counters or trace" >&2; exit 2 ;;
 esac
@@ -76,7 +78,7 @@ checkpoint=$(find build/link/tmp -type f -name '*_routed.dcp' -print -quit)
 [[ -s "$checkpoint" ]] || { echo "Missing routed Vivado checkpoint" >&2; exit 1; }
 vivado -mode batch -notrace -nojournal -nolog -source scripts/vitis/post_route_reports.tcl \
   -tclargs "$checkpoint" result/reports
-for report in timing_summary utilization utilization_hierarchical power; do
+for report in timing_summary clocks utilization utilization_hierarchical power; do
   [[ -s result/reports/$report.rpt ]] || { echo "Missing $report.rpt" >&2; exit 1; }
 done
 

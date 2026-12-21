@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "onnx-mlir/Runtime/OMTensor.h"
+#include "conv_metrics.h"
 
 void my_conv_qdq_i8(OMTensor *, const OMTensor *, const OMTensor *,
     const OMTensor *, const OMTensor *, const OMTensor *, const OMTensor *,
@@ -73,6 +74,7 @@ int myaccel_xrt_conv2d_i8(const int8_t *x, const int8_t *weight,
               (int8_t)quantized;
         }
     }
+  flint_record_device(khSize, 0.0, 0.0);
   return 1;
 }
 
@@ -92,6 +94,18 @@ static int checkOutput(const char *name, const char *route,
             (long long)i, expected[i], actual[i]);
   }
   return ok;
+}
+
+static int checkRoute(const char *name, int kernel, int expectXrt) {
+  const FlintConvStats stats = flint_take_stats();
+  const FlintKernelStats *k = kernel == 1 ? &stats.conv1 :
+      kernel == 3 ? &stats.conv3 : &stats.stem;
+  if (k->device == (unsigned)expectXrt && k->host == (unsigned)!expectXrt &&
+      !stats.other)
+    return 1;
+  fprintf(stderr, "FAIL %s route counters: device=%u host=%u\n",
+      name, k->device, k->host);
+  return 0;
 }
 
 static int runCase(const char *name, int8_t *x, int64_t *xShape, int8_t *w,
@@ -122,6 +136,7 @@ static int runCase(const char *name, int8_t *x, int64_t *xShape, int8_t *w,
       tensors[5], tensors[6], tensors[7], tensors[8], tensors[9], tensors[10],
       tensors[11], 1, 1, 1, pad, pad, stride, stride);
   int ok = checkOutput(name, "CPU=1 host", actual, expected, count);
+  ok &= checkRoute(name, wShape[2], 0);
   if (i8XrtCalls != callsBeforeCpu) {
     fprintf(stderr, "FAIL %s: CPU=1 invoked the XRT entry point\n", name);
     ok = 0;
@@ -137,6 +152,7 @@ static int runCase(const char *name, int8_t *x, int64_t *xShape, int8_t *w,
       expectXrt ? "CPU=0 full INT8 XRT" : "CPU=0 host fallback",
       actual, expected, count);
   const int expectedCalls = callsBeforeXrt + (expectXrt ? 1 : 0);
+  ok &= checkRoute(name, wShape[2], expectXrt);
   if (i8XrtCalls != expectedCalls) {
     fprintf(stderr, "FAIL %s: expected %s XRT invocation\n", name,
         expectXrt ? "exactly one" : "no");

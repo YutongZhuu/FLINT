@@ -20,6 +20,7 @@ and follow [Build and run](#build-and-run).
 | Check the board after reboot | `make health` |
 | Run the sample or another image | `make run` or `make run IMAGE=photo.jpg` |
 | Run on the KV260 CPU | `make run CPU=1 IMAGE=photo.jpg` |
+| Measure warm inference | `make benchmark` or `make benchmark CPU=1` |
 | Collect an XRT profile | `make profile` (see [hardware options](#hardware-options)) |
 
 **`make hls-deploy` interrupts anyone using the FPGA.** Each successful run
@@ -86,6 +87,10 @@ and `mlir-deploy` installs the runtime in `~/flint/runtime`.
 A mismatched bitstream, overlay and XCLBIN can hang the board during
 `load_xclbin()`. Stop on a mismatch and restore the complete firmware bundle
 from one Vitis link. The health check alone cannot identify the active bitstream.
+
+`make benchmark` times one cold graph call separately, then reports median,
+p95 and mean after `WARMUP=1` and `RUNS=10` by default. It rejects unexpected
+CPU fallback. Use `make profile` for XRT traces, which add timing overhead.
 
 ## Hardware options
 

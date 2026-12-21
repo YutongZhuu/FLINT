@@ -4,9 +4,9 @@ set -euo pipefail
 runtime=$(cd "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH="$runtime/runtime-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
-unset CPU MYACCEL_FORCE_CPU XCL_EMULATION_MODE XRT_INI_PATH
+unset CPU MYACCEL_FORCE_CPU MYACCEL_ENABLE_6X6_STEM MYACCEL_PROFILE XCL_EMULATION_MODE XRT_INI_PATH
 action=$1
-if [[ $action == cpu ]]; then
+if [[ $action == cpu || $action == benchmark-cpu ]]; then
   export CPU=1
 else
   firmware=/lib/firmware/xilinx/flint
@@ -16,6 +16,7 @@ else
     exit 2
   fi
   read -r mode stem < "$firmware/build-info"
+  [[ $stem == 0 || $stem == 1 ]] || { echo "Invalid stem mode" >&2; exit 2; }
   export MYACCEL_ENABLE_6X6_STEM="$stem"
 fi
 
@@ -31,16 +32,23 @@ if [[ $action == probe ]]; then
   fi
   command=("$runtime/host_xrt_conv_test" "$MYACCEL_XCLBIN" "$flag")
 else
-  export MYACCEL_PROFILE=1
   cat > input.bin
   command=("$runtime/yolo-myaccel-driver-aarch64" "$work/input.bin" "$work/output.bin")
+  case "$action" in
+    run|cpu) export MYACCEL_PROFILE=1 ;;
+    benchmark|benchmark-cpu|profile)
+      export OMP_PROC_BIND=true OMP_PLACES=cores
+      command+=(--benchmark "${2:-1}" "${3:-10}")
+      ;;
+    *) echo "Unknown run mode $action" >&2; exit 2 ;;
+  esac
   if [[ $action == profile ]]; then
+    export MYACCEL_PROFILE=1
     case "$mode" in
       0) export XRT_INI_PATH="$runtime/xrt-host-profile.ini" ;;
       1|counters) export XRT_INI_PATH="$runtime/xrt-counters.ini" ;;
       trace) echo "Use make probe for the short trace image." >&2; exit 2 ;;
     esac
-    export OMP_PROC_BIND=true OMP_PLACES=cores
     command=(/usr/bin/time -v "${command[@]}")
   fi
 fi
@@ -49,7 +57,14 @@ if [[ -n ${XRT_INI_PATH:-} ]]; then
   mkdir profile
   cd profile
 fi
-"${command[@]}" 2>&1 | tee "$work/run.log" >&2
+"${command[@]}" 2>&1 | tee "$work/run.log" >&2 || {
+  status=$?
+  # A rejected benchmark can still leave useful XRT traces.
+  if [[ $action == profile ]]; then
+    tar -czf - -C "$work" run.log profile
+  fi
+  exit "$status"
+}
 if [[ -n ${XRT_INI_PATH:-} ]]; then
   [[ -s xrt.run_summary && ( -s summary.csv || -s profile_summary.csv ) ]] ||
     { echo "Missing XRT summary" >&2; exit 1; }

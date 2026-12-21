@@ -190,6 +190,8 @@ else
     "$model"
 fi
 
+myaccel="$out_dir/aarch64/myaccel"
+./scripts/prepare_myaccel.sh "$myaccel"
 runtime_sources=(
   third_party/onnx-mlir/src/Runtime/OMTensor.c
   third_party/onnx-mlir/src/Runtime/OMTensorList.c
@@ -204,7 +206,8 @@ runtime_sources=(
   third_party/onnx-mlir/src/Runtime/OMTopK.c
   third_party/onnx-mlir/src/Runtime/OMUnique.c
   third_party/onnx-mlir/src/Support/SmallFPConversion.c
-  third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime/MyConv.c
+  "$myaccel/MyConv.c"
+  driver/conv_metrics.c
 )
 
 runtime_objects=()
@@ -217,7 +220,7 @@ for src in "${runtime_sources[@]}"; do
     -Ithird_party/onnx-mlir \
     -Ithird_party/onnx-mlir/src/Runtime \
     -Ithird_party/onnx-mlir/src/Accelerators/MyAccel/Runtime \
-    -Ihw/hls \
+    -Ihw/hls -Idriver \
     -c "$src" -o "$obj"
   runtime_objects+=("$obj")
 done
@@ -226,9 +229,9 @@ myaccel_xrt_obj="$out_dir/aarch64/MyAccelXrt.o"
 "$clangxx" "${target_flags[@]}" \
   -std=c++17 -O3 -fPIC -Wno-unknown-pragmas \
   -Ithird_party/onnx-mlir/src/Accelerators/MyAccel/Runtime \
-  -Ihw/hls \
+  -Ihw/hls -Idriver \
   ${xrt_compile_flags[@]+"${xrt_compile_flags[@]}"} \
-  -c third_party/onnx-mlir/src/Accelerators/MyAccel/Runtime/MyAccelXrt.cpp -o "$myaccel_xrt_obj"
+  -c "$myaccel/MyAccelXrt.cpp" -o "$myaccel_xrt_obj"
 runtime_objects+=("$myaccel_xrt_obj")
 
 shared_libm=$sysroot/lib/aarch64-linux-gnu/libm.so.6
@@ -253,7 +256,7 @@ fi
   -std=c++17 -O2 "$linker_flag" \
   -Ithird_party/onnx-mlir/include \
   -Ithird_party/onnx-mlir \
-  driver/yolo_driver.cpp \
+  -DFLINT_CONV_METRICS driver/yolo_driver.cpp \
   -L"$(dirname "$out_base.so")" \
   "-l:$(basename "$out_base.so")" \
   "-Wl,-rpath,\$ORIGIN" \
@@ -265,7 +268,7 @@ file "$out_base.o" "$out_base.so" "$driver_out"
 if [[ "$myaccel_use_xrt" == 1 ]]; then
   "$clangxx" "${target_flags[@]}" -std=c++17 -O2 "$linker_flag" \
     "${xrt_compile_flags[@]}" \
-    third_party/onnx-mlir/src/Accelerators/MyAccel/Test/HostXrtConvTest.cpp \
+    -Itests/myaccel "$myaccel/HostXrtConvTest.cpp" \
     -Wl,-rpath-link,"$target_lib_dir" "${xrt_link_flags[@]}" \
     -Wl,--no-as-needed "$shared_libm" -Wl,--as-needed \
     -o "$out_dir/host_xrt_conv_test"

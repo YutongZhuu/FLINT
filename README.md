@@ -6,13 +6,14 @@ convolutions to [FPGA kernels](hw/hls/). Other layers run on the Arm CPU.
 
 ## Start here
 
-Install Git, Make, Bash and Clang with C++17 support. Run these commands
+Install Git, Make, Bash, patch and Clang with C++17 support. Run these commands
 from the repository root.
 
 ```sh
 git submodule update --init --recursive
-make        # List commands
-make test   # Check the runtime and kernels locally
+make            # List commands
+make test       # Check the runtime and kernels locally
+make test-yolo  # Optional INT8 layer replay with ONNX Runtime
 ```
 
 The local tests run without an ONNX-MLIR build, Vitis or a board.

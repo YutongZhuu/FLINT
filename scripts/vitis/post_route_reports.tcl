@@ -16,6 +16,7 @@ open_checkpoint $routed_checkpoint
 
 report_timing_summary \
   -file [file join $report_dir timing_summary.rpt]
+report_clocks -file [file join $report_dir clocks.rpt]
 report_utilization \
   -file [file join $report_dir utilization.rpt]
 report_utilization \
@@ -25,4 +26,11 @@ report_utilization \
 report_power \
   -file [file join $report_dir power.rpt]
 
+foreach {check delay} {setup max hold min} {
+  set path [get_timing_paths -delay_type $delay -max_paths 1]
+  if {![llength $path]} { error "No routed $check path" }
+  set slack [get_property SLACK $path]
+  puts "Worst routed $check slack $slack ns"
+  if {$slack < 0} { error "Routed $check violation" }
+}
 close_design
