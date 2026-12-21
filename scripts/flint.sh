@@ -190,8 +190,18 @@ case "$action" in
       input="$tmp/input.bin"
       .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$input"
     fi
+    save_results() {
+      local result
+      result=$(mktemp -d build/run.XXXXXX)
+      mv "$tmp"/* "$result/"
+      echo "Results saved to $result"
+    }
     ssh -- "$KV260_HOST" "cd flint/runtime && bash run.sh $action$iterations" < "$input" |
-      tar -xzf - -C "$tmp"
+      tar -xzf - -C "$tmp" || {
+        status=$?
+        if [[ $action == profile && -f $tmp/run.log ]]; then save_results; fi
+        exit "$status"
+      }
     if [[ -n $iterations ]] && ! grep -q '^YOLO_BENCHMARK ' "$tmp/run.log"; then
       echo "Missing benchmark summary. Rebuild and deploy the runtime." >&2
       exit 1
@@ -199,8 +209,6 @@ case "$action" in
     if [[ $action != probe ]]; then
       .venv/bin/python scripts/yolo/postprocess_yolo.py "$image" "$tmp/output.bin"
     fi
-    result=$(mktemp -d build/run.XXXXXX)
-    mv "$tmp"/* "$result/"
-    echo "Results saved to $result"
+    save_results
     ;;
 esac

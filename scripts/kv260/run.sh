@@ -57,7 +57,14 @@ if [[ -n ${XRT_INI_PATH:-} ]]; then
   mkdir profile
   cd profile
 fi
-"${command[@]}" 2>&1 | tee "$work/run.log" >&2
+"${command[@]}" 2>&1 | tee "$work/run.log" >&2 || {
+  status=$?
+  # A rejected benchmark can still leave useful XRT traces.
+  if [[ $action == profile ]]; then
+    tar -czf - -C "$work" run.log profile
+  fi
+  exit "$status"
+}
 if [[ -n ${XRT_INI_PATH:-} ]]; then
   [[ -s xrt.run_summary && ( -s summary.csv || -s profile_summary.csv ) ]] ||
     { echo "Missing XRT summary" >&2; exit 1; }

@@ -27,6 +27,10 @@
  #include "MyAccelXrt.h"
 +#include "conv_metrics.h"
  #include "onnx-mlir/Runtime/OMTensor.h"
+@@ -430,2 +431,2 @@
+-  const int profile = getenv("MYACCEL_PROFILE") != NULL;
++  const int profile = env_flag_enabled("MYACCEL_PROFILE");
+   if (profile)
 @@ -475,2 +476,3 @@
 
 +  const double hostStart = now_seconds();

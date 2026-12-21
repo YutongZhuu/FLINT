@@ -121,8 +121,9 @@ void reportBenchmark(double cold, int64_t warmup, std::vector<double> &times) {
   const double median = (times[(n - 1) / 2] + times[n / 2]) / 2;
   const double p95 = times[(95 * n + 99) / 100 - 1]; // nearest rank
   const double mean = std::accumulate(times.begin(), times.end(), 0.0) / n;
+  const char *profile = std::getenv("MYACCEL_PROFILE");
   std::cerr << "YOLO_BENCHMARK backend=" << (enabled("CPU") ? "cpu" : "fpga")
-            << " profile=" << enabled("MYACCEL_PROFILE")
+            << " profile=" << (profile && *profile && std::string(profile) != "0")
             << " cold_ms=" << cold << " warmup=" << warmup
             << " runs=" << n << " median_ms=" << median << " p95_ms=" << p95
             << " mean_ms=" << mean << "\n";
