@@ -27,7 +27,7 @@ struct kernel {
   template<typename... A>
   run operator()(bo &x, bo &w, bo &b, bo &y, A... args) {
     assert(worker == flint_mac_worker());
-    if constexpr (sizeof...(A) == 19)
+    if constexpr (sizeof...(A) == 21)
       mac_i8(x.fpga.data(), w.fpga.data(), (int32_t *)b.fpga.data(),
           y.fpga.data(), args...);
     else

@@ -3,7 +3,7 @@
 struct MacStorage {
   struct Constants {
     ReusableBo weights, bias;
-    const void *w = nullptr, *b = nullptr;
+    const void *w = nullptr, *b = nullptr, *lut = nullptr;
     size_t weightBytes = 0, biasBytes = 0;
   };
   struct Value {
@@ -11,13 +11,15 @@ struct MacStorage {
     size_t bytes;
     int remaining;
     bool onDevice;
+    unsigned ready;
   };
   std::map<int, Constants> constants;
   std::map<int, ReusableBo> activations;
   std::map<int, Value> live;
   uint64_t frame = 0;
 
-  void reserve(int id, int offset, size_t bytes, int readers, bool onDevice) {
+  void reserve(int id, int offset, size_t bytes, int readers, bool onDevice,
+      unsigned ready = 3) {
     if (offset >= 0)
       for (const auto &entry : live) {
         const Value &v = entry.second;
@@ -25,7 +27,7 @@ struct MacStorage {
             size_t(v.offset) < offset + bytes / 4)
           throw std::runtime_error("overlapping live MAC activations");
       }
-    if (readers < 1 || !live.emplace(id, Value{offset, bytes, readers, onDevice}).second)
+    if (readers < 1 || !live.emplace(id, Value{offset, bytes, readers, onDevice, ready}).second)
       throw std::runtime_error("invalid MAC tensor lifetime");
   }
 };
@@ -35,11 +37,13 @@ struct MacTransfer {
   MacStorage::Constants *constants = nullptr;
   bool upload = true, readback = true;
   int src = -1, dst = -1, stage = 0;
+  size_t outputBytes;
+  uint32_t outputBase = 0;
 
   MacTransfer(KernelBufferPool &pool, MacStorage &storage, xrt::kernel &kernel,
       size_t xBytes, size_t yBytes)
       : input(&pool.input), weight(&pool.weight), bias(&pool.bias),
-        output(&pool.output) {
+        output(&pool.output), outputBytes(yBytes) {
     const int32_t *p = flint_plan();
     if (!p)
       return;
@@ -64,7 +68,7 @@ struct MacTransfer {
       storage.reserve(x, src, xBytes, p[MAC_READERS], false);
     }
     auto &value = storage.live.at(x);
-    if (value.offset != src || value.bytes != xBytes)
+    if (value.offset != src || value.bytes != xBytes || value.ready != 3)
       throw std::runtime_error("MAC consumer disagrees with producer");
     upload = !value.onDevice;
     stage = upload && src >= 0;
@@ -74,11 +78,29 @@ struct MacTransfer {
     // When ports have incompatible BO groups, take the explicit host path.
     const bool forward = dst >= 0 || kernel.group_id(0) == kernel.group_id(3);
     readback = p[MAC_READBACK] || !forward;
-    if (p[MAC_USERS]) {
+    const unsigned part = p[MAC_PART];
+    if (part) {
+      // Bits 0 and 1 denote the two equal channel ranges. Either branch
+      // can finish first. No consumer may observe a partial tensor.
+      if (part > 2 || dst >= 0 || p[MAC_READBACK] || !p[MAC_USERS] || y == x)
+        throw std::runtime_error("invalid MAC output slice");
+      if (!storage.live.count(y))
+        storage.reserve(y, -1, 2 * yBytes, p[MAC_USERS], forward, 0);
+      auto &joined = storage.live.at(y);
+      if (joined.bytes != 2 * yBytes || joined.remaining != p[MAC_USERS] ||
+          joined.onDevice != forward || (joined.ready & part))
+        throw std::runtime_error("inconsistent MAC output slices");
+      joined.ready |= part;
+      flint_set_join_forwarding(forward);
+      if (forward) {
+        outputBytes = 2 * yBytes;
+        outputBase = (part - 1) * (yBytes / 4);
+      }
+    } else if (p[MAC_USERS]) {
       storage.reserve(y, dst, yBytes, p[MAC_USERS], forward);
-      if (dst < 0 && forward)
-        output = &storage.activations[y];
     }
+    if (p[MAC_USERS] && dst < 0 && forward)
+      output = &storage.activations[y];
     // The slot remains locked until all accesses finish. A failed call
     // invalidates the entire frame, so it can never publish these tags.
     value.onDevice = true;

@@ -13,8 +13,8 @@ struct bo {
     assert(bytes % 4 == 0);
   }
   void write(const void *src, size_t n, size_t off) {
-    assert(!off && n <= host.size() * 4);
-    std::memcpy(host.data(), src, n);
+    assert(off + n <= host.size() * 4);
+    std::memcpy(reinterpret_cast<uint8_t *>(host.data()) + off, src, n);
   }
   void read(void *dst, size_t n, size_t off) {
     assert(!off && n <= host.size() * 4);

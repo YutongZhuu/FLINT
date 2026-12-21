@@ -3,7 +3,9 @@
 The [kernel](../hw/hls/MacInt8.cpp) uses one multiply-accumulate loop for
 every INT8 convolution in YOLOv5n. Each iteration targets 8 output channels
 × 4 adjacent pixels × 4 reduction lanes, or 128 MACs. Four requantizers
-convert the final sums and bias to one packed INT8 word. The inner loop
+convert the final sums and bias to four INT8 codes. Each lane optionally
+applies its own copy of a 256-byte SiLU table before packing the word.
+The inner loop
 targets an initiation interval of one cycle. Loading operands, preparing
 windows, filling the pipeline and storing results also take cycles.
 
@@ -38,7 +40,7 @@ dilations and incompatible bias scales fall back to the CPU.
 The [activation residency plan](residency.md) adds a separate persistent
 256 KiB SRAM per CU and determines which transfers are required.
 
-## Memory requests per 640×640 frame without residency
+## Memory requests per 640×640 frame for convolution alone
 
 `make test-yolo` compares each native layer with ONNX Runtime and counts
 32-bit words at the four kernel ports. One MAC is one multiply-accumulate.
@@ -54,7 +56,9 @@ MB is decimal.
 | Combined | 39.998 → 17.818 | 54.211 → 32.031 | 37.95 → 64.22 |
 
 The 6×6 stem adds 1.229 MB of input and 2.869 MB total. The 60-layer
-target is 34,899,556 requested bytes per frame. This count excludes
+target is 34,899,556 requested bytes per frame with SiLU and residency
+disabled. See [activation residency](residency.md) for the full graph.
+This count excludes
 host copies, CPU layers and synchronization. Actual AXI burst lengths,
 bus widths and DDR contention require hardware measurements. In particular,
 the new input interface uses 32-bit words throughout, and small pointwise
@@ -80,7 +84,8 @@ make benchmark ASYNC=1 WARMUP=2 RUNS=30
 - Compare the two benchmark directories' `output.bin` files with `cmp`.
   [Check the model output against ONNX Runtime](build.md#compare-with-onnx-runtime).
 - Expect 42 pointwise, 17 spatial and one stem device completion per frame,
-  with zero host fallbacks. Check that both worker IDs appear in async runs.
+  with zero host fallbacks and `device_silu=49` in `YOLO_IO`.
+  Check that both worker IDs appear in async runs.
   Compare wall-clock FPS, median and p95 latency with the same runs on the
   baseline. Record whether the baseline ran the stem on the CPU.
 - For a separate profiling run, build with `VITIS_PROFILE=counters`, deploy

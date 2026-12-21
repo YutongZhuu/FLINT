@@ -16,7 +16,7 @@ typedef struct {
   FlintKernelStats conv1, conv3, stem;
   unsigned other;
   uint64_t input_bytes, constant_bytes, output_bytes, local_reads, local_writes;
-  unsigned planned;
+  unsigned planned, silu;
 } FlintConvStats;
 
 // Zero-based CU affinity belongs to the graph caller, across frames.

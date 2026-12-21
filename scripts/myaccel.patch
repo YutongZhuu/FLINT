@@ -22,21 +22,21 @@
 +  mac_i8(packedX.data(), packedWeight.data(), bias.data(), packedActual.data(),
 +      test.n, test.c, test.h, test.w, test.m, ohSize, owSize, test.kernel,
 +      test.pad, test.pad, test.stride, test.stride, test.xZeroPoint,
-+      test.wZeroPoint, test.multiplierBits, test.outputZeroPoint, -1, -1, 0);
++      test.wZeroPoint, test.multiplierBits, test.outputZeroPoint, -1, -1, 0, 0, 0);
    const std::vector<int8_t> actual =
 @@ -310,4 +301,4 @@
 
 -  conv1x1_i8_kernel(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
 -      1, 3, 4, 0, 0, 0x3f000000U, 0);
 +  mac_i8(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
-+      1, 3, 4, 1, 3, 1, 0, 0, 1, 1, 0, 0, 0x3f000000U, 0, -1, -1, 0);
++      1, 3, 4, 1, 3, 1, 0, 0, 1, 1, 0, 0, 0x3f000000U, 0, -1, -1, 0, 0, 0);
    for (uint32_t value : output)
 @@ -318,4 +309,4 @@
 
 -  conv3x3_i8_kernel(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
 -      4, 5, 4, 4, 4, 1, 1, 1, 1, 0, 0, 0x3f000000U, 0);
 +  mac_i8(x.data(), weight.data(), bias.data(), output.data(), 1, 4,
-+      4, 5, 4, 4, 4, 3, 1, 1, 1, 1, 0, 0, 0x3f000000U, 0, -1, -1, 0);
++      4, 5, 4, 4, 4, 3, 1, 1, 1, 1, 0, 0, 0x3f000000U, 0, -1, -1, 0, 0, 0);
    for (uint32_t value : output)
 @@ -326,2 +317,8 @@
 
@@ -52,9 +52,9 @@
 +#include "residency_probe.inc"
 +
  int main() {
-+  if (!checkResidentChain([](auto x, auto w, auto b, auto y, int src, int dst, int stage) {
++  if (!checkResidentChain([](auto x, auto w, auto b, auto y, int src, int dst, int stage, int silu) {
 +        mac_i8(x, w, b, y, 1, 4, 1, 4, 4, 1, 4, 1, 0, 0, 1, 1,
-+            0, 0, 0x3f800000U, 0, src, dst, stage);
++            0, 0, 0x3f800000U, 0, src, dst, stage, silu, dst < 0 ? 4u : 0u);
 +        return true;
 +      }) || flint_mac_layout(0, 4, 3, 4, 0) ||
 +      flint_mac_layout(-1, 4, FLINT_SRAM_WORDS - 3, 4, 0) ||
@@ -90,7 +90,7 @@
 +  auto run = kernel(xBo, weightBo, biasBo, outputBo, test.n, test.c, test.h,
 +      test.w, test.m, ohSize, owSize, test.kernel, test.pad, test.pad,
 +      test.stride, test.stride, test.xZeroPoint, test.wZeroPoint,
-+      test.multiplierBits, test.outputZeroPoint, -1, -1, 0);
++      test.multiplierBits, test.outputZeroPoint, -1, -1, 0, 0, 0);
 +  const auto state = run.wait(runTimeoutMs);
 +  if (state == ERT_CMD_STATE_TIMEOUT)
 +    (void)run.abort();
@@ -103,17 +103,17 @@
 +
 +bool probeResident(xrt::device &device, xrt::kernel &kernel, unsigned timeout) {
 +  xrt::bo x(device, 16, kernel.group_id(0)), w(device, 16, kernel.group_id(1)),
-+      b(device, 16, kernel.group_id(2)), y(device, 16, kernel.group_id(3));
++      b(device, 16 + 256, kernel.group_id(2)), y(device, 32, kernel.group_id(3));
 +  return checkResidentChain([&](auto input, auto weights, auto bias, auto output,
-+                                int src, int dst, int stage) {
++                                int src, int dst, int stage, int silu) {
 +    x.write(input, 16, 0);
 +    w.write(weights, 16, 0);
-+    b.write(bias, 16, 0);
++    b.write(bias, 16 + 256, 0);
 +    x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 +    w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 +    b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 +    auto run = kernel(x, w, b, y, 1, 4, 1, 4, 4, 1, 4, 1, 0, 0, 1, 1,
-+        0, 0, 0x3f800000U, 0, src, dst, stage);
++        0, 0, 0x3f800000U, 0, src, dst, stage, silu, dst < 0 ? 4u : 0u);
 +    auto state = run.wait(timeout);
 +    if (state == ERT_CMD_STATE_TIMEOUT)
 +      (void)run.abort();
@@ -121,7 +121,7 @@
 +      return false;
 +    if (dst < 0) {
 +      y.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-+      y.read(output, 16, 0);
++      y.read(output, 32, 0);
 +    }
 +    return true;
 +  });
@@ -282,16 +282,22 @@
 +  }
 +  const double hostStart = now_seconds();
    int8_t *columns = 0;
-@@ -566,3 +537,7 @@
+@@ -566,3 +537,13 @@
    free(columns);
 -}
++  const int8_t *lut = flint_silu();
++  if (lut) {
++    const int64_t count = omTensorGetNumElems(yTensor);
++    for (int64_t i = 0; i < count; ++i)
++      y[i] = lut[y[i] + 128];
++  }
 +  flint_record_host(khSize == kwSize ? (int)khSize : 0,
 +      (now_seconds() - hostStart) * 1000.0);
 +}
 +
 +#include "planned_conv.inc"
 
-@@ -574,2 +549,4 @@
+@@ -574,2 +555,4 @@
      int64_t sh, int64_t sw) {
 +  // An FP32 call is unexpected in the INT8 benchmark.
 +  flint_record_host(0, 0.0);
@@ -536,7 +542,15 @@
 +    KernelSlot &slot = flint_mac_worker() == 0 ? ctx->mac1 : ctx->mac2;
 +    const char *kernelName = slot.name;
 
-@@ -473,14 +476,8 @@
+@@ -469,3 +472,6 @@
+                     sizeof(int8_t);
+-    size_t bBytes = (size_t)m_size * sizeof(int32_t);
++    const int8_t *lut = flint_silu();
++    const size_t biasBytes = (size_t)m_size * sizeof(int32_t);
++    const size_t lutBytes = lut ? FLINT_LUT_WORDS * sizeof(int32_t) : 0;
++    const size_t bBytes = biasBytes + lutBytes;
+     size_t yBytes = (size_t)n_size * m_size * oh_size * ow_size * sizeof(int8_t);
+@@ -473,14 +479,8 @@
      const auto queueStart = Clock::now();
 -    std::lock_guard<std::mutex> executionLock(ctx->executionMutex);
 +    std::unique_lock<std::mutex> executionLock(slot.mutex);
@@ -555,7 +569,7 @@
 +    if (!kernel)
 +      return 0;
      const auto kernelOpenEnd = Clock::now();
-@@ -489,13 +486,15 @@
+@@ -489,13 +489,15 @@
      KernelBufferPool &buffers =
 -        useBufferPool ? *persistentPool : transientPool;
 +        useBufferPool ? slot.buffers : transientPool;
@@ -574,9 +588,9 @@
 +    if (io.bias->ensure(ctx->device, bBytes, kernel->group_id(2)))
        allocationMask |= 4;
 -    if (buffers.output.ensure(ctx->device, yBytes, kernel->group_id(3)))
-+    if (io.output->ensure(ctx->device, io.dst < 0 ? yBytes : 4, kernel->group_id(3)))
++    if (io.output->ensure(ctx->device, io.dst < 0 ? io.outputBytes : 4, kernel->group_id(3)))
        allocationMask |= 8;
-@@ -503,15 +502,23 @@
+@@ -503,15 +505,27 @@
 
 -    xrt::bo &xBo = buffers.input.get();
 -    xrt::bo &wBo = buffers.weight.get();
@@ -588,7 +602,8 @@
 +    xrt::bo &yBo = io.output->get();
 +    auto *cached = io.constants;
 +    const bool loadConstants = !cached || (allocationMask & 6) || cached->w != weight ||
-+        cached->b != bias || cached->weightBytes != wBytes || cached->biasBytes != bBytes;
++        cached->b != bias || cached->lut != lut ||
++        cached->weightBytes != wBytes || cached->biasBytes != bBytes;
 +    if (loadConstants && cached)
 +      cached->w = nullptr;
 
@@ -604,10 +619,13 @@
      const auto wWriteEnd = Clock::now();
      const auto bWriteStart = Clock::now();
 -    bBo.write(bias, bBytes, 0);
-+    if (loadConstants)
-+      bBo.write(bias, bBytes, 0);
++    if (loadConstants) {
++      bBo.write(bias, biasBytes, 0);
++      if (lut)
++        bBo.write(lut, lutBytes, biasBytes);
++    }
      const auto bWriteEnd = Clock::now();
-@@ -519,11 +526,20 @@
+@@ -519,11 +533,21 @@
      const auto xSyncStart = Clock::now();
 -    xBo.sync(XCL_BO_SYNC_BO_TO_DEVICE, xBytes, 0);
 +    if (io.upload)
@@ -627,11 +645,12 @@
 +    if (loadConstants && cached) {
 +      cached->w = weight;
 +      cached->b = bias;
++      cached->lut = lut;
 +      cached->weightBytes = wBytes;
 +      cached->biasBytes = bBytes;
 +    }
      const auto submitStart = Clock::now();
-@@ -532,49 +548,27 @@
+@@ -532,49 +556,28 @@
      Clock::time_point waitEnd;
 -    ert_cmd_state runState = ERT_CMD_STATE_NEW;
 -    auto quarantineExecution = [&]() {
@@ -642,7 +661,8 @@
 +      return (*kernel)(xBo, wBo, bBo, yBo, n_size, c_size, h_size,
 +          input_w_size, m_size, oh_size, ow_size, kh_size, pad_left,
 +          pad_top, stride_h, stride_w, x_zero_point, w_zero_point,
-+          requant_multiplier_bits, output_zero_point, io.src, io.dst, io.stage);
++          requant_multiplier_bits, output_zero_point, io.src, io.dst, io.stage,
++          lut ? 1 : 0, io.outputBase);
      };
 -    try {
 -      if (is1x1) {
@@ -700,12 +720,12 @@
 +        milliseconds(xWriteStart, bSyncEnd) + milliseconds(ySyncStart, readEnd),
 +        milliseconds(queueStart, queueEnd));
      if (profile) {
-@@ -583,3 +577,3 @@
+@@ -583,3 +586,3 @@
            "shape=%dx%dx%dx%d->%dx%dx%d kernel_shape=%dx%d "
 -          "bytes=x:%zu,w:%zu,b:%zu,y:%zu pool=%s alloc_mask=0x%x "
 +          "src=%d dst=%d stage=%d bytes=x:%zu,w:%zu,b:%zu,y:%zu pool=%s alloc_mask=0x%x "
            "context=%.3f queue=%.3f kernel_open=%.3f alloc=%.3f "
-@@ -590,3 +584,5 @@
+@@ -590,3 +593,5 @@
            kernelName, n_size, c_size, h_size, input_w_size, m_size, oh_size,
 -          ow_size, kh_size, kw_size, xBytes, wBytes, bBytes, yBytes,
 +          ow_size, kh_size, kw_size, io.src, io.dst, io.stage,

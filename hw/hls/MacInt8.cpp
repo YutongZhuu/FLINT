@@ -202,7 +202,8 @@ GatherWords:
 extern "C" void mac_i8(const uint32_t *x, const uint32_t *weight,
     const int32_t *bias, uint32_t *output, int n, int c, int h, int w, int m,
     int oh, int ow, int k, int left, int top, int sh, int sw, int x_zero,
-    int w_zero, uint32_t multiplier, int y_zero, int src_offset, int dst_offset, int stage) {
+    int w_zero, uint32_t multiplier, int y_zero, int src_offset, int dst_offset,
+    int stage, int silu, uint32_t output_base) {
 #pragma HLS INTERFACE m_axi port=x offset=slave bundle=gmem0 max_read_burst_length=64 num_read_outstanding=16
 #pragma HLS INTERFACE m_axi port=weight offset=slave bundle=gmem1 max_read_burst_length=64 num_read_outstanding=16
 #pragma HLS INTERFACE m_axi port=bias offset=slave bundle=gmem2
@@ -230,6 +231,8 @@ extern "C" void mac_i8(const uint32_t *x, const uint32_t *weight,
 #pragma HLS INTERFACE s_axilite port=src_offset bundle=control
 #pragma HLS INTERFACE s_axilite port=dst_offset bundle=control
 #pragma HLS INTERFACE s_axilite port=stage bundle=control
+#pragma HLS INTERFACE s_axilite port=silu bundle=control
+#pragma HLS INTERFACE s_axilite port=output_base bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
 
   if (!x || !weight || !bias || !output ||
@@ -239,8 +242,28 @@ extern "C" void mac_i8(const uint32_t *x, const uint32_t *weight,
 
   const uint32_t xwords = (uint32_t)n * c * h * w / 4;
   const uint32_t ywords = (uint32_t)n * m * oh * ow / 4;
-  if (!flint_mac_layout(src_offset, xwords, dst_offset, ywords, stage))
+  if (!flint_mac_layout(src_offset, xwords, dst_offset, ywords, stage) ||
+      (silu != 0 && silu != 1) || (output_base && dst_offset >= 0) ||
+      output_base > UINT32_MAX - ywords)
     return;
+
+  // One read per pixel lane during the drain. Load once per launch, even
+  // when a deep filter requires several passes over the same activation.
+  uint32_t lut[P][64];
+#pragma HLS ARRAY_PARTITION variable=lut complete dim=1
+#pragma HLS BIND_STORAGE variable=lut type=ram_1p impl=lutram
+  if (silu) {
+  LoadSiLU:
+    for (int i = 0; i < 64; ++i) {
+#pragma HLS PIPELINE II=1
+      const uint32_t entry = (uint32_t)bias[m + i];
+      COUNT_WORD(2);
+      for (int p = 0; p < P; ++p) {
+#pragma HLS UNROLL
+        lut[p][i] = entry;
+      }
+    }
+  }
 
   // One private store per linked instance. The runtime tracks live regions
   // and never consumes a word until the producing launch has completed.
@@ -389,11 +412,14 @@ OutputBlocks:
 #pragma HLS UNROLL
                 const int32_t sum = sums[local % M][p][(local / M) * words + i];
                 const int8_t q = myaccel_int8::requantize(sum, b, multiplier, y_zero);
-                packed |= (uint32_t)(uint8_t)q << (8 * p);
+                const uint8_t code = (uint8_t)(q + 128);
+                const uint8_t value = silu ?
+                    (uint8_t)(lut[p][code >> 2] >> (8 * (code & 3))) : (uint8_t)q;
+                packed |= (uint32_t)value << (8 * p);
               }
               const uint32_t index = offset + y * row_words + x0 + i;
               if (dst_offset < 0) {
-                output[index] = packed;
+                output[output_base + index] = packed;
                 COUNT_WORD(3);
               } else {
                 sram[dst_offset + index] = packed;

@@ -3,7 +3,9 @@
 FLINT compiles YOLOv5n for a local CPU or a Kria KV260. On the board, the
 [MyAccel runtime](third_party/onnx-mlir) uses XRT to offload supported
 convolutions to the FPGA. Two instances of the [INT8 MAC array](docs/mac.md)
-can each run all 60 YOLOv5n convolutions. Other layers run on the Arm CPU.
+can each run all 60 YOLOv5n convolutions and 49 of 57 SiLU activations.
+The [memory planner](docs/residency.md) keeps intermediate values on
+the FPGA or in device DDR between calls. The Arm CPU runs the remaining ops.
 
 ## Start here
 

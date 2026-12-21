@@ -88,7 +88,7 @@ export KV260_APP_NAME=flint
 ./scripts/vitis/package_firmware.sh build/flint.xclbin build/flint.dtbo result/firmware
 (
   cd result/firmware
-  printf '%s mac-v2\n' "$profile" > build-info
+  printf '%s mac-v3\n' "$profile" > build-info
   sha256sum flint.bit.bin flint.dtbo flint.xclbin shell.json build-info > SHA256SUMS
 )
 touch complete

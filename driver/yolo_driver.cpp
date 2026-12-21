@@ -124,7 +124,7 @@ void checkRoutes(int64_t index, int64_t warmup, double elapsed) {
   log << "YOLO_IO planned=" << s.planned << " input_bytes=" << s.input_bytes
       << " constants_bytes=" << s.constant_bytes << " output_bytes=" << s.output_bytes
       << " sram_input_bytes=" << s.local_reads << " sram_output_bytes=" << s.local_writes
-      << "\n";
+      << " device_silu=" << s.silu << "\n";
   auto report = [&](const char *name, const FlintKernelStats &k) {
     log << "YOLO_CONV kernel=" << name << " completed=" << k.device
         << " host=" << k.host << " wait_ms=" << k.wait_ms
@@ -141,7 +141,8 @@ void checkRoutes(int64_t index, int64_t warmup, double elapsed) {
   if (!cpu && !enabled("FLINT_DISABLE_RESIDENCY") && !enabled("MYACCEL_DISABLE_BO_POOL") &&
       s.planned != 60)
     throw std::runtime_error("missing FLINT memory plan, benchmark rejected");
-  if (s.other || !matches(s.conv1, 42, !cpu) || !matches(s.conv3, 17, !cpu) ||
+  if (s.other || s.silu != (cpu ? 0u : 49u) ||
+      !matches(s.conv1, 42, !cpu) || !matches(s.conv3, 17, !cpu) ||
       !matches(s.stem, 1, !cpu))
     throw std::runtime_error("unexpected YOLOv5n routing, benchmark rejected");
 }
