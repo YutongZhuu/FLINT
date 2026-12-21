@@ -1,0 +1,109 @@
+"""Exercise the KV260 deployment boundary without SSH, root or an FPGA."""
+import hashlib
+from io import BytesIO
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import call, patch
+
+from scripts.kv260 import deploy
+
+
+def bundle(extra=None, corrupt=False):
+    files = {"flint.bit.bin": b"bitstream", "flint.dtbo": b"overlay", "flint.xclbin": b"xclbin",
+             "shell.json": b'{"shell_type":"XRT_FLAT","num_slots":"1"}',
+             "build-info": b"0 npu-v1 256 2\n"}
+    files["SHA256SUMS"] = "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()).encode()
+    if corrupt:
+        files["flint.xclbin"] = b"changed"
+    files["install.sh"] = b"exit 99"
+    out = BytesIO()
+    with tarfile.open(mode="w:gz", fileobj=out) as archive:
+        for name, data in files.items():
+            item = tarfile.TarInfo("./" + name)
+            item.size = len(data)
+            archive.addfile(item, BytesIO(data))
+        if extra:
+            archive.addfile(extra)
+    out.seek(0)
+    return out
+
+
+class TestDeployment(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.active = self.root / "flint"
+        self.active.mkdir()
+        (self.active / "old").write_bytes(b"previous")
+        root = patch.object(deploy, "ROOT", self.root)
+        root.start()
+        self.addCleanup(root.stop)
+
+    @patch.object(deploy, "xmutil")
+    def test_install_only_firmware(self, xmutil):
+        deploy.deploy(bundle())
+        self.assertEqual({f.name for f in self.active.iterdir()}, {*deploy.FILES, "SHA256SUMS"})
+        self.assertEqual((self.root / ".flint.previous/old").read_bytes(), b"previous")
+        self.assertEqual(xmutil.call_args_list, [
+            call("listapps"), call("unloadapp"), call("loadapp", "flint"), call("listapps")])
+
+    @patch.object(deploy, "xmutil")
+    def test_reject_before_unload(self, xmutil):
+        link = tarfile.TarInfo("flint.dtbo")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc/shadow"
+        for data in [bundle(corrupt=True), bundle(tarfile.TarInfo("../escape")),
+                     bundle(tarfile.TarInfo("build-info")), bundle(link), BytesIO(b"")]:
+            with self.assertRaises((ValueError, tarfile.TarError)):
+                deploy.deploy(data)
+        xmutil.assert_not_called()
+        self.assertEqual((self.active / "old").read_bytes(), b"previous")
+
+    @patch.object(deploy, "xmutil")
+    def test_restore_previous_on_failed_load(self, xmutil):
+        xmutil.side_effect = [None, None, subprocess.CalledProcessError(1, "xmutil"), None]
+        with self.assertRaises(subprocess.CalledProcessError):
+            deploy.deploy(bundle())
+        self.assertEqual((self.active / "old").read_bytes(), b"previous")
+        self.assertEqual(xmutil.call_args_list[-2:], [call("loadapp", "flint")] * 2)
+
+
+class TestWorkflow(unittest.TestCase):
+    def test_setup_and_unattended_deploy(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            shutil.copy("Makefile", root)
+            shutil.copy("scripts/flint.sh", root / "scripts")
+            shutil.copytree("scripts/kv260", root / "scripts/kv260")
+            ssh = root / "ssh"
+            ssh.write_text("""#!/bin/bash
+set -eu
+[[ $2 == -- && $3 == board ]]
+echo "$1 $4" >> calls
+case "$4" in
+  'sudo /bin/bash -s '*) bash -n <<< "$4" ;;
+  'test -x /usr/local/sbin/flint-hls-deploy') exit 0 ;;
+  'sudo -n /usr/local/sbin/flint-hls-deploy && xbutil examine') cat > received ;;
+  *) exit 1 ;;
+esac
+""")
+            ssh.chmod(0o755)
+            env = {"KV260_HOST": "board", "PATH": str(root) + os.pathsep + os.environ["PATH"]}
+            subprocess.run(["make", "hls-deploy-setup"], cwd=root, check=True, env=env, capture_output=True)
+            setup = (root / "calls").read_text()
+            self.assertTrue(setup.startswith("-t sudo /bin/bash -s "))
+            self.assertIn(Path("scripts/kv260/deploy.py").read_text().strip(), setup)
+            payload = bundle().getvalue()
+            (root / "build").mkdir()
+            (root / "build/firmware.tar.gz").write_bytes(payload)
+            subprocess.run(["make", "hls-deploy"], cwd=root, check=True, env=env, capture_output=True)
+            self.assertIn("-T sudo -n /usr/local/sbin/flint-hls-deploy", (root / "calls").read_text())
+            self.assertEqual((root / "received").read_bytes(), payload)

@@ -42,6 +42,19 @@ case "$action" in
     exit 0
     ;;
   sysroot-jammy) exec ./scripts/mac/fetch_sysroot.sh ;;
+  hls-deploy-setup)
+    require KV260_HOST
+    # Keep the terminal for sudo. Send trusted setup code from this checkout
+    # directly to the remote shell, outside the firmware upload directory.
+    setup=$(cat scripts/kv260/deploy-setup.sh)
+    helper=$(cat scripts/kv260/deploy.py)
+    exec ssh -t -- "$KV260_HOST" "sudo /bin/bash -s <<'FLINT_SETUP'
+$setup
+install_deployer <<'FLINT_HELPER'
+$helper
+FLINT_HELPER
+FLINT_SETUP"
+    ;;
   health)
     require KV260_HOST
     exec ssh -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
@@ -123,6 +136,14 @@ case "$action" in
   hls-deploy)
     [[ ! -e build/.hls-pending && -s build/firmware.tar.gz ]] ||
       { echo "Run make hls-fetch before deploying firmware." >&2; exit 2; }
+    # Keep binary data off the PTY. Never retry a failed activation.
+    if ssh -T -- "$KV260_HOST" 'test -x /usr/local/sbin/flint-hls-deploy'; then
+      exec ssh -T -- "$KV260_HOST" 'sudo -n /usr/local/sbin/flint-hls-deploy && xbutil examine' \
+        < build/firmware.tar.gz
+    elif [[ $? != 1 ]]; then
+      echo "Could not check the KV260 deployment helper." >&2
+      exit 1
+    fi
     ssh -- "$KV260_HOST" 'set -e
       mkdir -p flint
       cd flint
