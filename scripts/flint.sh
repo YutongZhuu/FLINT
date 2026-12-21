@@ -137,6 +137,7 @@ case "$action" in
       test -f complete || { echo "FLINT_ERROR stage=hls-fetch HLS build failed. See make hls-logs." >&2; exit 1; }
       tar -czf - -C result .' > "$tmp/result.tar.gz"
     tar -xzf "$tmp/result.tar.gz" -C "$tmp"
+    cp "$tmp/firmware/SHA256SUMS" "$tmp/reports/SHA256SUMS"
     cp scripts/kv260/install.sh "$tmp/firmware/"
     tar -czf "$tmp/firmware.tar.gz" -C "$tmp/firmware" .
     if [[ -d build/reports ]]; then mv build/reports "$tmp/previous-reports"; fi

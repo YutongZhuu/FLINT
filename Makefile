@@ -3,7 +3,7 @@
 
 workflow := hls-build hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
 inference := run-local run probe benchmark profile
-.PHONY: help build test simulate sim-sweep $(inference) $(workflow)
+.PHONY: help build test simulate sim-sweep profile-suite $(inference) $(workflow)
 
 help:
 	@printf '%s\n' \
@@ -25,6 +25,7 @@ help:
 	  'make run             Run on the KV260 and print detections (IMAGE=path)' \
 	  'make benchmark       Time warm frames (WARMUP=1 RUNS=10 ASYNC=0)' \
 	  'make profile         Benchmark with XRT profiling and fetch results' \
+	  'make profile-suite   Compare KV260 schedules and write build/profile-comment.md' \
 	  'make clean           Remove local outputs and keep the sysroot'
 
 $(workflow):
@@ -42,6 +43,9 @@ simulate: build/bus-input.bin .venv/.onnxruntime
 
 sim-sweep: .venv/.onnxruntime
 	@.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
+
+profile-suite: .venv/.onnxruntime
+	@.venv/bin/python -m scripts.profile_suite
 
 kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h
 native_flags := -O3 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-label

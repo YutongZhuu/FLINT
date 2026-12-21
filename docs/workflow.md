@@ -141,6 +141,37 @@ output. The disassembler, JSON reports and CSV files keep their data formats.
 
 ## Benchmark and profile
 
+### Collect a PR comment
+
+After `make build` and deployment, run the following on the Mac with
+the board available. Use the default build schedule so the untiled
+comparison changes only the tile height. Leave `RUNS`, `WARMUP` and
+`ASYNC` unset in `.env` so the suite can set them for each run.
+
+```sh
+make profile-suite && pbcopy < build/profile-comment.md
+```
+
+Review the Markdown printed in the terminal and paste it into a PR
+comment. The command copies the report to the clipboard. It never posts
+to GitHub. Full logs, images, and traces stay in the local run directories.
+
+The suite checks board health and verifies the probe, then measures
+50 batches each for the baseline, untiled schedule, two CUs when available,
+and a repeat of the baseline. It checks the decoded results against the
+probe and profiles each supported worker count separately. Each counter
+profile has eight launches per active CU including cold and warmup.
+Trace firmware uses two launches per CU to limit trace volume.
+
+The report labels modeled DDR traffic and includes selected XRT summary
+rows. Missing counter labels are flagged for review. Local synthesis and
+routing excerpts are included only when the XCLBIN checksum recorded by
+`make hls-fetch` matches the installed firmware. The suite uses the
+currently deployed image. To collect device counters, build it with
+`VITIS_PROFILE=counters` as described below.
+
+### Run a single benchmark or profile
+
 ```sh
 make benchmark WARMUP=2 RUNS=30
 make benchmark ASYNC=1 WARMUP=2 RUNS=30

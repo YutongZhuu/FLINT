@@ -56,18 +56,20 @@ def firmware_layout():
     if info and info[0] in ("0", "1", "counters", "trace"):
         if (len(info) == 4 and info[1] == "npu-v1" and
                 info[2] in ("256", "512") and info[3] in ("1", "2")):
-            return "flint_npu", int(info[3])
+            return info
     raise ValueError("expected npu-v1 firmware")
 
 
 def bundle():
-    firmware_layout()
+    mode, abi, kib, cus = firmware_layout()
     lines = (firmware / "SHA256SUMS").read_text().splitlines()
     hashes = {name: digest for digest, name in map(str.split, lines)}
     for name in ("flint.bit.bin", "flint.dtbo", "flint.xclbin", "shell.json", "build-info"):
         data = (firmware / name).read_bytes()
         if not data or hashlib.sha256(data).hexdigest() != hashes.get(name):
             raise ValueError(f"missing or mismatched checksum for {name}")
+    print(f"FLINT_FIRMWARE profile={mode} abi={abi} sram_kib={kib} cus={cus} "
+          f"xclbin_sha256={hashes['flint.xclbin']}")
     return "installed bitstream, overlay, XCLBIN and metadata match SHA256SUMS"
 
 
@@ -121,8 +123,8 @@ def live_overlay():
         if len(reg) < 16 or int.from_bytes(reg[:8], "big") != address:
             raise ValueError(f"live device tree does not map {kernel} at {address:#x}")
         kernels[(kernel, instance)] = address
-    name, count = firmware_layout()
-    required = {(name, f"{name}_{i + 1}") for i in range(count)}
+    count = int(firmware_layout()[3])
+    required = {("flint_npu", f"flint_npu_{i + 1}") for i in range(count)}
     missing = required - kernels.keys()
     if missing:
         raise ValueError(f"missing compute units {sorted(missing)}")
