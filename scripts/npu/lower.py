@@ -6,7 +6,7 @@ import numpy as np
 import onnxruntime as ort
 from onnx import TensorProto as T, helper, numpy_helper
 
-from .qdq import CALL, DOMAIN, lower_mac_graph, scalar_int8
+from .qdq import is_flint_conv, lower_mac_graph, scalar_int8
 from .isa import ADD_PARAMS, CONV_PARAMS, Op
 
 
@@ -131,7 +131,7 @@ def lower(original):
             continue
         x = node.input[0]
         attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
-        if node.domain == DOMAIN and node.op_type == CALL:
+        if is_flint_conv(node):
             xs, xz, w, ws, wz, b, bs, bz, ys, yz = [params[v] for v in node.input[1:]]
             left, top, sh, sw = descriptors[y].geometry
             lut = descriptors[y].lut
@@ -172,6 +172,6 @@ def lower(original):
     # All terminal quantized convolutions are exported, in original graph order.
     used = {x for layer in layers for x in layer.inputs}
     outputs = tuple(l.out for l in layers if l.out not in used)
-    if len(outputs) != 3 or any(source[y].op_type != CALL for y in outputs):
+    if len(outputs) != 3 or any(not is_flint_conv(source[y]) for y in outputs):
         raise ValueError("expected terminal INT8 convolutions")
     return Graph(image, outputs, shapes, layers, bytes(constants))

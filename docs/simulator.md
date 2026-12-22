@@ -94,6 +94,12 @@ or whether a configuration fits after routing.
 
 ## Lowering and scheduling
 
+The compiler uses the `flint` dialect in its intermediate ONNX graph.
+The operation `flint.conv_i8` has domain `flint`, opset version 1 and operator
+type `conv_i8`. It represents a quantized convolution with an optional SiLU
+table. Command selection maps it to the existing `CONV` opcode. The input
+model and exported host graphs use standard ONNX operations.
+
 1. [Lowering](../scripts/npu/lower.py) uses the static
    [QDQ normalization pass](../scripts/npu/qdq.py). It preserves the original
    convolution quantizer and 49 SiLU tables. Four unary maps cover two

@@ -91,26 +91,30 @@ struct Worker {
   xrt::kernel kernel;
   xrt::bo arena, status;
   Words heads;
+  uint32_t info[4] = {};
   unsigned launches = 0;
   Worker(xrt::device &device, const xrt::uuid &uuid, unsigned id, const Plan &plan)
       : kernel(device, uuid, "flint_npu:{flint_npu_" + std::to_string(id) + "}"),
-        arena(device, plan.header.ddr, kernel.group_id(1)), status(device, 16, kernel.group_id(2)) {
+        arena(device, plan.header.ddr, kernel.group_id(1)), status(device, sizeof(info), kernel.group_id(2)) {
     size_t size = 0;
     for (const auto &out : plan.outputs)
       size += out.size() / 4;
     heads.resize(size);
   }
 
-  void collect(const Plan &plan, unsigned id, uint32_t capacity, bool verbose) {
-    uint32_t info[4];
+  void report(unsigned id, const char *phase) const {
+    std::fprintf(stderr, "FLINT_CU cu=%u phase=%s status=%u pc=%u pinned_load_bytes=%u "
+        "capacity_bytes=%u\n", id, phase, info[0], info[1], info[2], info[3]);
+  }
+
+  void collect(const Plan &plan, unsigned id, uint32_t capacity) {
     status.sync(XCL_BO_SYNC_BO_FROM_DEVICE, sizeof(info), 0);
     status.read(info, sizeof(info), 0);
     const bool cold = launches == 0;
     const bool valid = info[0] == Success && info[1] == plan.header.commands &&
         info[2] == (cold ? plan.header.pinned : 0) && info[3] == capacity;
-    if (verbose || !valid)
-      std::fprintf(stderr, "CU %u %s status=%u pc=%u pinned_load=%u capacity=%u\n",
-          id, cold ? "cold" : "warm", info[0], info[1], info[2], info[3]);
+    if (!valid)
+      report(id, cold ? "cold" : "warm");
     require(valid, "unexpected NPU status");
     ++launches;
     size_t start = 0;
@@ -154,14 +158,16 @@ void execute(const char *xclbin, const Words &program, const Words &images,
   xrt::bo code(device, bytes, group);
   code.write(program.data(), bytes, 0);
   code.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-  std::fprintf(stderr, "Program %u bytes uploaded once, %u CU(s), %u bytes in per frame\n",
-      bytes, count, size);
+  std::fprintf(stderr, "FLINT_PROGRAM program_bytes=%u commands=%u cus=%u\n",
+      bytes, plan.header.commands, count);
+  std::fprintf(stderr, "FLINT_IO input_bytes=%u head_bytes=%zu status_bytes=%zu\n",
+      size, units.front().heads.size() * 4, sizeof(units.front().info));
 
   Words results[2];
   const uint64_t tag = (uint64_t(Clock::now().time_since_epoch().count()) & ~Reload) | 1;
   // A batch submits all active CUs before waiting. Its latency includes
   // both directions of BO synchronization, including the status record.
-  auto batch = [&](unsigned active, unsigned round, bool verbose) {
+  auto batch = [&](unsigned active, unsigned round, const char *phase = nullptr) {
     const auto start = Clock::now();
     std::vector<xrt::run> runs;
     runs.reserve(active);
@@ -190,7 +196,7 @@ void execute(const char *xclbin, const Words &program, const Words &images,
       throw;
     }
     for (unsigned i = 0; i < active; ++i)
-      units[i].collect(plan, i + 1, capacity, verbose);
+      units[i].collect(plan, i + 1, capacity);
     const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     for (unsigned i = 0; i < active; ++i) {
       auto &saved = results[options.probe ? i ^ round : 0];
@@ -199,21 +205,25 @@ void execute(const char *xclbin, const Words &program, const Words &images,
       else
         require(saved == units[i].heads, "inconsistent heads for the same frame");
     }
+    if (phase) {
+      for (unsigned i = 0; i < active; ++i)
+        units[i].report(i + 1, phase);
+      std::fprintf(stderr, "FLINT_BATCH phase=%s frames=%u batch_ms=%.3f\n", phase, active, ms);
+    }
     return ms;
   };
 
-  const auto cold = batch(count, 0, true);
-  std::fprintf(stderr, "Cold batch %u frame(s) %.3f ms\n", count, cold);
+  batch(count, 0, "cold");
   if (options.probe)
-    batch(count, 1, true);
+    batch(count, 1, "warm");
   if (options.benchmark) {
     for (unsigned i = 0; i < options.warmup; ++i)
-      batch(count, 0, false);
+      batch(count, 0);
     std::vector<double> samples;
     double total = 0;
     for (unsigned done = 0; done < options.runs;) {
       const unsigned active = std::min(count, options.runs - done);
-      const auto elapsed = batch(active, 0, false);
+      const auto elapsed = batch(active, 0);
       samples.push_back(elapsed);
       total += elapsed;
       done += active;
@@ -222,7 +232,7 @@ void execute(const char *xclbin, const Words &program, const Words &images,
     auto percentile = [&](unsigned percent) {
       return samples[(samples.size() * percent + 99) / 100 - 1];
     };
-    std::fprintf(stderr, "YOLO_BENCHMARK runs=%u warmup=%u inflight=%u batches=%zu "
+    std::fprintf(stderr, "FLINT_BENCHMARK runs=%u warmup=%u inflight=%u batches=%zu "
         "total_ms=%.3f fps=%.3f batch_p50_ms=%.3f batch_p95_ms=%.3f\n",
         options.runs, options.warmup, count, samples.size(), total,
         1000.0 * options.runs / total, percentile(50), percentile(95));
@@ -232,7 +242,6 @@ void execute(const char *xclbin, const Words &program, const Words &images,
     out.write(reinterpret_cast<const char *>(results[i].data()), results[i].size() * 4);
   out.close();
   require(out.good(), "failed to write heads");
-  std::fprintf(stderr, "%zu bytes of heads + 16 bytes of status per frame\n", results[0].size() * 4);
 }
 } // namespace
 
@@ -254,6 +263,6 @@ int main(int argc, char **argv) try {
   execute(argv[1], load(argv[2]), load(argv[3]), kib == "256" ? 262144 : 524288, options);
   return 0;
 } catch (const std::exception &e) {
-  std::fprintf(stderr, "NPU runner failed: %s\n", e.what());
+  std::fprintf(stderr, "FLINT_ERROR stage=runner %s\n", e.what());
   return 1;
 }

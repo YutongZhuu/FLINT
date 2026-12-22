@@ -1,0 +1,90 @@
+"""Exercise the comment generator with synthetic run directories and XRT outputs."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from scripts import profile_suite as suite
+from scripts.npu.isa import Buffer, Command, Op, Program
+
+
+class TestProfileSuite(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory(prefix="flint runs ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.folder = self.root / "run.test"
+        profile = self.folder / "profile"
+        profile.mkdir(parents=True)
+        self.summary = profile / "profile_summary.csv"
+        self.summary.write_text("Host,private.machine\nBinary,/private/path/flint_npu.xclbin\n"
+                                "Compute Unit,Memory Stalls (%)\nflint_npu_1,7.8\n"
+                                "flint_npu_2,8.4\nm_axi_gmem0,42\nm_axi_gmem1,55\nm_axi_gmem2,1\n")
+        program = Program(256 * 1024, 8, Buffer(0, 1, 1, 4), (Buffer(4, 1, 1, 4),),
+                          (Command(Op.COPY, 0, 4, 1, 1, 4),), b"")
+        (self.folder / "program.flint").write_bytes(program.encode())
+        (self.folder / "output.bin").write_bytes(b"verified")
+        (self.folder / "plan.json").write_text(json.dumps(
+            {"summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}))
+        self.firmware = dict(profile="counters", cus="2", sram_kib="256", xclbin_sha256="abcd")
+        build = patch.object(suite, "BUILD", self.root)
+        build.start()
+        self.addCleanup(build.stop)
+
+    def run_board(self, action, *args, **settings):
+        if action == "health":
+            return self.firmware
+        if action != "probe":
+            (self.folder / "run.log").write_text(
+                f"FLINT_BENCHMARK runs={settings['RUNS']} warmup={settings['WARMUP']} "
+                f"inflight={1 + settings['ASYNC']} fps=3.25 batch_p50_ms=307 batch_p95_ms=310\n")
+        return self.folder
+
+    def test_two_cus(self):
+        with patch.object(suite, "run", side_effect=self.run_board) as run:
+            comment = suite.collect()
+        run.assert_any_call("benchmark", "--kib", "256", "--rows", "0", ASYNC=0, RUNS=50, WARMUP=3)
+        run.assert_any_call("profile", ASYNC=1, RUNS=12, WARMUP=1)
+        self.assertIn("| Dual | 2 | 100 | 3.25 |", comment)
+        self.assertIn("27.588 | 80.980", comment)
+        self.assertIn("8 expected launches", comment)
+        self.assertIn("flint_npu_2,8.4", comment)
+        for excluded in ("private", "missing markers", str(self.root)):
+            self.assertNotIn(excluded, comment)
+
+    def test_single_cu_and_incomplete_counters(self):
+        self.firmware.update(cus="1", profile="trace")
+        self.summary.write_text("Compute Unit,Calls\nflint_npu_1,2\n" * 800)
+        with patch.object(suite, "run", side_effect=self.run_board) as run:
+            comment = suite.collect()
+        run.assert_any_call("profile", ASYNC=0, RUNS=1, WARMUP=0)
+        self.assertNotIn("Dual", comment)
+        self.assertIn("missing markers", comment)
+        self.assertIn("excerpt truncated", comment)
+        self.assertLess(len(comment), 8000)
+
+    def test_reject_mismatched_output(self):
+        def mismatch(action, *args, **settings):
+            if action == "benchmark":
+                (self.folder / "output.bin").write_bytes(b"wrong")
+            return self.run_board(action, *args, **settings)
+
+        with patch.object(suite, "run", side_effect=mismatch), self.assertRaisesRegex(ValueError, "differs"):
+            suite.collect()
+
+    def test_reports_require_matching_firmware(self):
+        reports = self.root / "reports"
+        reports.mkdir()
+        (reports / "SHA256SUMS").write_text("abcd  flint.xclbin\n")
+        (reports / "multiply_csynth.rpt").write_text("| MacLoop | 128 | 1 |\n")
+        self.assertNotIn("MacLoop", suite.build_summary("other"))
+        self.assertIn("MacLoop", suite.build_summary("abcd"))
+        (reports / "summary.txt").write_text(
+            "FLINT_HLS loop=Copy achieved_ii=1\n" * 200 +
+            "FLINT_HLS loop=MacLoop achieved_ii=2\nFLINT_TIMING check=setup worst_slack_ns=0.120\n")
+        self.assertNotIn("worst_slack_ns", suite.build_summary("other"))
+        comment = suite.build_summary("abcd")
+        self.assertIn("MacLoop achieved_ii=2", comment)
+        self.assertIn("worst_slack_ns=0.120", comment)
+        self.assertIn("excerpt truncated", comment)

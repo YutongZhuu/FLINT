@@ -23,7 +23,8 @@ Values in `.env` take precedence over exported variables.
   to absolute paths on the server for Vitis 2022.1's `settings64.sh`, the
   [KV260 ispMipiRx_vcu_DP platform](https://github.com/Xilinx/kria-vitis-platforms/tree/xlnx_rel_v2022.1)
   `.xpfm` and matching device-tree-xlnx checkout. The server also needs
-  Vivado, XSCT, dtc, xclbinutil, bootgen, `flock` and GNU coreutils.
+  Vivado, XSCT, dtc, xclbinutil, bootgen, Python 3.6+ (standard library),
+  `flock` and GNU coreutils.
 - **KV260** — Install the matching XRT runtime, `xmutil` and `xbutil`.
   Firmware deployment needs sudo. Health checks use Python 3, GNU
   `timeout` and read access to `xmutil listapps`. Profiling needs GNU time.
@@ -74,6 +75,13 @@ to resume. Fetch the results before starting another job, which replaces
 `~/flint/hls/job`. The firmware archive and reports land in
 `build/firmware.tar.gz` and `build/reports/`.
 
+Every build collects synthesis and routing reports, including the default
+build with XRT counters disabled. `make hls-fetch` prints the summary and
+saves it as `build/reports/summary.txt`. If the job fails, run
+`make hls-fetch` separately before starting another build. It saves the
+available reports and build log under `build/failed-reports/`, exits with
+an error and keeps deployment blocked until a successful fetch.
+
 Review routed timing, utilization, inferred AXI bursts and the MAC loop
 interval using the [hardware notes](npu-hardware.md). **Deployment
 interrupts other FPGA users.** When the board is available, run
@@ -116,7 +124,61 @@ defaults plus the supplied arguments. Use `--kib 512` explicitly for a
 options also include `KV260_KERNEL_CLOCK_HZ` (default 100000000) and
 `VITIS_PROFILE`.
 
+## Reading FLINT output
+
+FLINT prefixes each record with `FLINT_<EVENT>`. Performance records use
+space-separated `key=value` fields. Times use milliseconds (`_ms`), routed
+slack uses nanoseconds (`_ns`) and transfer counts use bytes (`_bytes`).
+SRAM budgets use `_kib`. Paths and labels with spaces use shell quoting.
+For diagnostics, `FLINT_INFO`, `FLINT_WARN` and `FLINT_ERROR` give the stage
+and a human-readable message.
+
+| Record | What to check |
+| --- | --- |
+| `FLINT_OUTPUT` | The final path to the build, report or run directory |
+| `FLINT_PLAN`, `FLINT_COMPUTE`, `FLINT_SWEEP` | Schedule, MAC count and useful MACs per modeled DDR byte |
+| `FLINT_MEMORY`, `FLINT_TRAFFIC`, `FLINT_DDR`, `FLINT_SPILL`, `FLINT_SRAM` | Compiler estimates per frame. DDR totals include commands and constants. |
+| `FLINT_PROGRAM`, `FLINT_IO` | One-time program upload and per-frame input, head and status sizes |
+| `FLINT_CU`, `FLINT_BATCH` | Per-CU status and elapsed time for the cold batch and the probe's second batch |
+| `FLINT_VERIFY`, `FLINT_DETECTIONS`, `FLINT_DETECTION` | Correctness checks, detection count and individual boxes in original image pixels |
+
+The runner writes to stderr. Local and board runs save its output in
+`run.log` inside the run directory. On the board, stdout carries the
+result archive. Tools such as Vitis, XRT and GNU time keep their native
+output. The disassembler, JSON reports and CSV files keep their data formats.
+
 ## Benchmark and profile
+
+### Collect a PR comment
+
+After `make build` and deployment, run the following on the Mac with
+the board available. Use the default build schedule so the untiled
+comparison changes only the tile height. Leave `RUNS`, `WARMUP` and
+`ASYNC` unset in `.env` so the suite can set them for each run.
+
+```sh
+make profile-suite && pbcopy < build/profile-comment.md
+```
+
+Review the Markdown printed in the terminal and paste it into a PR
+comment. The command copies the report to the clipboard. It never posts
+to GitHub. Full logs, images, and traces stay in the local run directories.
+
+The suite checks board health and verifies the probe, then measures
+50 batches each for the baseline, untiled schedule, two CUs when available,
+and a repeat of the baseline. It checks the decoded results against the
+probe and profiles each supported worker count separately. Each counter
+profile has eight launches per active CU including cold and warmup.
+Trace firmware uses two launches per CU to limit trace volume.
+
+The report labels modeled DDR traffic and includes selected XRT summary
+rows. Missing counter labels are flagged for review. Local synthesis and
+routing excerpts are included only when the XCLBIN checksum recorded by
+`make hls-fetch` matches the installed firmware. The suite uses the
+currently deployed image. To collect device counters, build it with
+`VITIS_PROFILE=counters` as described below.
+
+### Run a single benchmark or profile
 
 ```sh
 make benchmark WARMUP=2 RUNS=30
@@ -131,11 +193,17 @@ It requires two CUs and at least two measured frames. `RUNS` counts total
 measured frames. An odd count ends with one frame. All frames use the same
 image and the runner checks each result against the first.
 
-`YOLO_BENCHMARK` reports aggregate FPS and median and p95 **batch**
+`FLINT_BENCHMARK` reports aggregate FPS and median and p95 **batch**
 latencies. Timing covers writes, synchronization, launch, completion and
-head readback. It excludes program setup, result comparison, SSH and Mac
+head readback. It excludes program setup, logging, result comparison, SSH and Mac
 preprocessing and decoding. For XRT counter totals include cold and warmup
 frames, giving `(1 + WARMUP) * inflight + RUNS` launches.
+
+Run `make build` once to refresh the Arm runner after updating the log format.
+No firmware change is required. To compare runs, extract the summary from
+each saved log with `grep -H '^FLINT_BENCHMARK ' build/run.*/run.log`.
+The fields are `runs`, `warmup`, `inflight`, `batches`, `total_ms`, `fps`,
+`batch_p50_ms` and `batch_p95_ms`. Throughput is `1000 * runs / total_ms`.
 
 `make profile` records native XRT calls and GNU time output. For device
 counters build with `make hls-build VITIS_PROFILE=counters` then fetch and

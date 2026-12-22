@@ -155,7 +155,14 @@ class TestHardware(unittest.TestCase):
             self.source.tofile(folder / "input.bin")
             (folder / "program.flint").write_bytes(self.pinned.encode())
             host.prepare(folder, folder, probe=True)
-            subprocess.run(args, cwd=d, check=True)
+            probe = subprocess.run(args, cwd=d, check=True, capture_output=True, text=True)
+            self.assertEqual(probe.stdout, "")
+            self.assertIn("FLINT_IO input_bytes=1228800 head_bytes=2142000 status_bytes=16\n", probe.stderr)
+            for phase, pinned in [("cold", self.pinned.resident), ("warm", 0)]:
+                self.assertIn(f"FLINT_BATCH phase={phase} frames=2 batch_ms=", probe.stderr)
+                for cu in (1, 2):
+                    self.assertIn(f"FLINT_CU cu={cu} phase={phase} status=0 pc={len(self.pinned.commands)} "
+                                  f"pinned_load_bytes={pinned} capacity_bytes=524288\n", probe.stderr)
             host.finish(folder, folder, probe=True)
             self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
             self.assertEqual((folder / "heads.i8").read_bytes(),
@@ -164,10 +171,23 @@ class TestHardware(unittest.TestCase):
             (folder / "reference.onnx").unlink()
             host.prepare(folder, folder, probe=False)
             for tail in (["run"], ["benchmark", "0", "3", "2"], ["benchmark", "1", "1", "1"]):
-                result = subprocess.run(args[:-1] + tail, cwd=d, check=True, capture_output=True)
+                result = subprocess.run(args[:-1] + tail, cwd=d, check=True, capture_output=True, text=True)
+                self.assertEqual(result.stdout, "")
+                lines = result.stderr.splitlines()
+                self.assertTrue(all(line.startswith("FLINT_") for line in lines))
+                bench = [line for line in lines if line.startswith("FLINT_BENCHMARK ")]
                 if tail[0] == "benchmark":
-                    self.assertIn(f"YOLO_BENCHMARK runs={tail[2]} warmup={tail[1]} inflight={tail[3]}".encode(),
-                                  result.stderr)
+                    warmup, runs, workers = map(int, tail[1:])
+                    batches = (runs + workers - 1) // workers
+                    self.assertEqual(len(bench), 1)
+                    self.assertTrue(bench[0].startswith(f"FLINT_BENCHMARK runs={runs} warmup={warmup} "
+                                                       f"inflight={workers} batches={batches} "))
+                    stats = dict(field.split("=") for field in bench[0].split()[1:])
+                    self.assertGreater(float(stats["batch_p50_ms"]), 0)
+                    self.assertGreaterEqual(float(stats["batch_p95_ms"]), float(stats["batch_p50_ms"]))
+                    self.assertAlmostEqual(float(stats["fps"]), 1000 * runs / float(stats["total_ms"]), delta=.001)
+                else:
+                    self.assertFalse(bench)
                 host.finish(folder, folder, probe=False)
                 self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
             for tail in (["probe"], ["benchmark", "0", "0", "1"], ["benchmark", "1", "1", "2"]):
@@ -181,4 +201,4 @@ class TestHardware(unittest.TestCase):
             (folder / "program.flint").write_bytes(code.tobytes())
             failed = subprocess.run(args, cwd=d, capture_output=True)
             self.assertNotEqual(failed.returncode, 0)
-            self.assertIn(b"read before write", failed.stderr)
+            self.assertIn(b"FLINT_ERROR stage=runner read before write", failed.stderr)

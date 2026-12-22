@@ -1,0 +1,152 @@
+"""Collect comparable KV260 runs and render a GitHub comment on the Mac."""
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+from .npu.isa import Program
+from .vitis import reports as vitis_reports
+
+BUILD = Path("build")
+COMMENT = BUILD / "profile-comment.md"
+
+
+def record(log, prefix):
+    matches = [line for line in log.splitlines() if line.startswith(prefix + " ")]
+    if len(matches) != 1:
+        raise ValueError(f"expected one {prefix} record")
+    return dict(field.split("=", 1) for field in shlex.split(matches[0])[1:])
+
+
+def run(action, *args, **options):
+    env = dict(os.environ, **{key: str(value) for key, value in options.items()})
+    proc = subprocess.run(["./scripts/flint.sh", action, *args], env=env,
+                          stdout=subprocess.PIPE, text=True)
+    if proc.returncode:
+        print(proc.stdout, file=sys.stderr)
+        raise ValueError(f"{action} failed")
+    if action == "health":
+        return record(proc.stdout, "FLINT_FIRMWARE")
+    folder = Path(record(proc.stdout, f"FLINT_OUTPUT stage={action}")["path"]).resolve()
+    if folder.parent != BUILD.resolve() or not folder.name.startswith("run."):
+        raise ValueError(f"unexpected {action} output path")
+    if action == "probe" and record(proc.stdout, "FLINT_VERIFY stage=probe")["status"] != "pass":
+        raise ValueError("probe failed")
+    return folder
+
+
+def details(title, lines):
+    # Keep large vendor tables bounded and literal inside the comment.
+    text = "\n".join(lines).replace("`", "'")
+    if len(text) > 6000:
+        text = text[:6000] + "\n... excerpt truncated"
+    return f"<details><summary>{title}</summary>\n\n```text\n{text}\n```\n\n</details>"
+
+
+def xrt_summary(folder, workers, launches, metrics):
+    # Preserve the vendor's column names and units. XRT versions vary in
+    # their table layouts. Never copy the file preamble or the raw trace.
+    lines = []
+    for name in ("summary.csv", "profile_summary.csv"):
+        path = folder / "profile" / name
+        if path.is_file():
+            with path.open(errors="replace") as source:
+                for line in source:
+                    if re.search(r"flint_npu|gmem[012]|compute unit|stall|kernel data transfer|"
+                                 r"cu port|transfer type|function name|api name|"
+                                 r"xrt::(?:bo::(?:sync|read|write)|run::wait)", line, re.I):
+                        if not re.search(r"(?:^|[ ,=\"'])[/~]|@|\\\\", line):
+                            lines.append(line.strip())
+    data = "\n".join(lines).lower()
+    expected = [f"flint_npu_{i+1}" for i in range(workers)] + ["stall", "gmem0", "gmem1", "gmem2"]
+    missing = [key for key in expected if key not in data]
+    warning = f" — missing markers: {', '.join(missing)}" if missing else ""
+    label = (f"XRT · {workers} CU · {metrics['fps']} FPS with profiling · "
+             f"{launches} expected launches per active CU")
+    return details(label + warning, lines or ["No matching XRT summary rows."])
+
+
+def build_summary(digest):
+    reports = BUILD / "reports"
+    manifest = reports / "SHA256SUMS"
+    checksums = manifest.read_text().splitlines() if manifest.is_file() else []
+    if not any(row.split() == [digest, "flint.xclbin"] for row in checksums):
+        return "Local synthesis reports unavailable or from a different bitstream."
+    lines = list(vitis_reports.lines(reports / "summary.txt"))
+    if not lines:
+        lines.extend(vitis_reports.synthesis_summary(reports))
+        lines.extend(vitis_reports.route_summary(reports))
+    # Keep timing, resources and the MAC loop visible when details() truncates the table.
+    lines.sort(key=lambda row: row.startswith("FLINT_HLS loop=") and "MacLoop" not in row)
+    return details("HLS and routed design", lines)
+
+
+def collect():
+    revision = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+    firmware = run("health")
+    mode, cus = firmware["profile"], int(firmware["cus"])
+    probe = run("probe")
+    reference = (probe / "output.bin").read_bytes()
+    program = (probe / "program.flint").read_bytes()
+    plan = Program.decode(program)
+    kib = plan.sram // 1024
+    heads = sum(buf.size for buf in plan.outputs)
+    report = [
+        "## FLINT · KV260 profile",
+        f"Commit `{revision}` · {cus} CU · {firmware['sram_kib']} KiB/CU · "
+        f"firmware profile `{mode}` · XCLBIN `{firmware['xclbin_sha256'][:12]}`",
+        "Health and probe passed. All decoded outputs matched the probe.",
+        f"Per frame · {plan.image.size:,} B in · {heads:,} B of heads · {kib} KiB SRAM budget",
+        "50 measured batches after 3 warmups. Latencies are per batch. DDR is modeled per frame.",
+    ]
+    table = [
+        "| Run | CU | Frames | FPS | p50 ms | p95 ms | Commands | DDR MB | Useful MAC/byte |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    ]
+
+    def measure(label, action, workers, batches, warmup, *schedule):
+        print(f"FLINT_INFO stage=profile-suite {label}", file=sys.stderr, flush=True)
+        frames = workers * batches
+        folder = run(action, *schedule, ASYNC=workers-1, RUNS=frames, WARMUP=warmup)
+        if (folder / "output.bin").read_bytes() != reference:
+            raise ValueError(f"{label} output differs from the verified probe")
+        if not schedule and (folder / "program.flint").read_bytes() != program:
+            raise ValueError(f"program changed during {label}")
+        metrics = record((folder / "run.log").read_text(errors="replace"), "FLINT_BENCHMARK")
+        if [int(metrics[k]) for k in ("inflight", "runs", "warmup")] != [workers, frames, warmup]:
+            raise ValueError(f"{label} settings changed. Check .env overrides.")
+        if action == "profile":
+            report.append(xrt_summary(folder, workers, 1 + warmup + batches, metrics))
+        else:
+            stats = json.loads((folder / "plan.json").read_text())["summary"]
+            table.append(f"| {label} | {workers} | {frames} | {metrics['fps']} | "
+                         f"{metrics['batch_p50_ms']} | {metrics['batch_p95_ms']} | "
+                         f"{stats['commands']} | {stats['ddr_total']/1e6:.3f} | "
+                         f"{stats['useful_mac_per_byte']:.3f} |")
+
+    measure("Baseline", "benchmark", 1, 50, 3)
+    measure("Untiled", "benchmark", 1, 50, 3, "--kib", str(kib), "--rows", "0")
+    if cus == 2:
+        measure("Dual", "benchmark", 2, 50, 3)
+    measure("Repeat", "benchmark", 1, 50, 3)
+    report.append("\n".join(table))
+    if mode == "0":
+        report.append("Host-only firmware. Rebuild with `VITIS_PROFILE=counters` for device counters.")
+    batches, warmup = (1, 0) if mode == "trace" else (6, 1)
+    for workers in range(1, cus + 1):
+        measure(f"XRT {workers} CU", "profile", workers, batches, warmup)
+    report.append(build_summary(firmware["xclbin_sha256"]))
+    return "\n\n".join(report) + "\n"
+
+
+if __name__ == "__main__":
+    try:
+        comment = collect()
+        COMMENT.write_text(comment)
+        print(comment, end="")
+        print(f"FLINT_OUTPUT stage=profile-suite path={COMMENT}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"FLINT_ERROR stage=profile-suite {exc}") from exc

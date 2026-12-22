@@ -1,5 +1,5 @@
 if {$argc != 2} {
-  puts stderr "usage: post_route_reports.tcl <routed.dcp> <report-directory>"
+  puts stderr "FLINT_ERROR stage=route usage: post_route_reports.tcl <routed.dcp> <report-directory>"
   exit 2
 }
 
@@ -7,7 +7,7 @@ set routed_checkpoint [file normalize [lindex $argv 0]]
 set report_dir [file normalize [lindex $argv 1]]
 
 if {![file exists $routed_checkpoint]} {
-  puts stderr "error: routed checkpoint does not exist: $routed_checkpoint"
+  puts stderr "FLINT_ERROR stage=route Missing checkpoint $routed_checkpoint"
   exit 2
 }
 
@@ -28,9 +28,9 @@ report_power \
 
 foreach {check delay} {setup max hold min} {
   set path [get_timing_paths -delay_type $delay -max_paths 1]
-  if {![llength $path]} { error "No routed $check path" }
+  if {![llength $path]} { error "FLINT_ERROR stage=route No routed $check path" }
   set slack [get_property SLACK $path]
-  puts "Worst routed $check slack $slack ns"
-  if {$slack < 0} { error "Routed $check violation" }
+  puts "FLINT_TIMING check=$check worst_slack_ns=$slack"
+  if {$slack < 0} { error "FLINT_ERROR stage=route Routed $check violation" }
 }
 close_design

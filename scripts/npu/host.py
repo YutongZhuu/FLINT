@@ -71,7 +71,8 @@ def finish(bundle, work, probe):
             np.testing.assert_array_equal(decoded, original, err_msg=f"frame {i}, decoded")
         decoded.tofile(work / ("output.bin" if i == 0 else "inverse.bin"))
     if probe:
-        print("PASS both frames on every CU, raw heads against FLNT and detections against ONNX Runtime")
+        print(f"FLINT_VERIFY stage=probe status=pass frames={count} heads={len(inputs)} "
+              f"decoded_values={decoded.size * count}")
 
 
 def main():
@@ -81,7 +82,10 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("--probe", action="store_true")
     args = parser.parse_args()
-    (prepare if args.step == "prepare" else finish)(args.bundle, args.work, args.probe)
+    try:
+        (prepare if args.step == "prepare" else finish)(args.bundle, args.work, args.probe)
+    except (OSError, ValueError, AssertionError) as exc:
+        raise SystemExit(f"FLINT_ERROR stage={args.step} {exc}") from exc
 
 
 if __name__ == "__main__":

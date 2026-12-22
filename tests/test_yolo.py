@@ -67,9 +67,10 @@ def replay(model, image):
     assert counts == {1: 42, 3: 17, 6: 1}
     for k, limit in ((1, 11_571_200), (3, 6_246_400), (6, 1_228_800)):
         assert 0 < input_bytes[k] <= limit, (k, input_bytes[k], limit)
-        print(f"Native {k}x{k} input_bytes={input_bytes[k]} total_bytes={total_bytes[k]} "
-              f"MAC/byte={macs[k] / total_bytes[k]:.2f}")
-    print("PASS all 60 native INT8 convolutions against ONNX Runtime")
+        print(f"FLINT_CONV kernel={k}x{k} layers={counts[k]} macs={macs[k]} "
+              f"input_bytes={input_bytes[k]} total_bytes={total_bytes[k]} "
+              f"mac_per_byte={macs[k] / total_bytes[k]:.3f}")
+    print("FLINT_VERIFY stage=conv status=pass layers=60")
 
 
 class TestYOLOLayers(unittest.TestCase):
