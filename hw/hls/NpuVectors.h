@@ -1,8 +1,8 @@
 #ifndef FLINT_NPU_VECTORS_H
 #define FLINT_NPU_VECTORS_H
 
-#include "MacCore.h"
 #include "Npu.h"
+#include "ProgramBlock.h"
 
 namespace flint {
 // Separate read, compute and write bursts let a single SRAM port serve
@@ -105,14 +105,16 @@ static inline uint32_t magnitude(int32_t x) {
 
 // MAP stores four byte entries per word. ADD stores one signed bias
 // per word. Replicate once per lane to serve four unrelated indices.
-static Error lookup(const Command &cmd, const uint32_t *params, int local,
+static Error lookup(const Command &cmd, const ProgramBeat *program, uint32_t params, int local,
     uint32_t *arena, uint32_t *sram) {
 #pragma HLS INLINE off
   const bool add = cmd.op == Add;
   const Region x = cmd.input(), b = cmd.second(), y = cmd.output();
   const uint32_t words = x.size() / 4;
-  const int32_t mul = add ? (int32_t)parameterWord(params, sram, local, 0, 2) : 0;
-  const uint32_t shift = add ? parameterWord(params, sram, local, 1, 2) : 0;
+  ProgramBlock<258> entries;
+  entries.load(program, params, add ? 258 : 64, local, 2);
+  const int32_t mul = add ? (int32_t)entries.parameter(sram, 0) : 0;
+  const uint32_t shift = add ? entries.parameter(sram, 1) : 0;
   if (shift > 23 || magnitude(mul) >= (1U << 24))
     return BadParameters;
   const uint32_t bound = 0x7fffffffU - (magnitude(mul) << 7);
@@ -123,7 +125,7 @@ static Error lookup(const Command &cmd, const uint32_t *params, int local,
 LoadTable:
   for (unsigned i = 0; i < (add ? 256U : 64U); ++i) {
 #pragma HLS PIPELINE II=1
-    const uint32_t value = parameterWord(params, sram, local, (add ? 2 : 0) + i, 2);
+    const uint32_t value = entries.parameter(sram, (add ? 2 : 0) + i);
     if (add && magnitude((int32_t)value) > bound)
       invalid = true;
     for (int p = 0; p < 4; ++p) {

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # The Mac sends a fresh working directory for each build.
 set -e
+action=${1:-hls-build}
+strategy=${2:-default}
+set --
 mkdir -p build result/reports
 # shellcheck disable=SC1091
 source ./vitis.env
@@ -22,6 +25,9 @@ kib=${SRAM_KIB:-256}
 compile_flags+=(--define "FLINT_NPU_KIB=$kib")
 link_flags=(--connectivity.nk "$kernel:$cus" --report_level 1
             --advanced.param compiler.addOutputTypes=hw_export)
+if [[ $strategy != default ]]; then
+  link_flags+=(--vivado.prop "run.impl_1.strategy=$strategy")
+fi
 case "$profile" in
   0) ;;
   1|counters|trace)
@@ -54,22 +60,41 @@ run_vitis() {
 }
 
 # Capture each stage before the next can fail. Runtime counters are independent.
-printf 'FLINT_BUILD kernel=%s cus=%s sram_kib=%s profile=%s requested_hz=%s\n' \
-  "$kernel" "$cus" "$kib" "$profile" "${KV260_KERNEL_CLOCK_HZ:-100000000}" |
+printf 'FLINT_BUILD kernel=%s cus=%s sram_kib=%s profile=%s requested_hz=%s action=%s strategy=%s\n' \
+  "$kernel" "$cus" "$kib" "$profile" "${KV260_KERNEL_CLOCK_HZ:-100000000}" "$action" "$strategy" |
   tee result/reports/summary.txt
 rc=0
-run_vitis "$kernel" --compile --kernel "$kernel" --include hw/hls \
-  "${compile_flags[@]}" hw/hls/Npu.cpp --output "build/$kernel.xo" 2>&1 |
-  tee result/reports/compile.log || rc=$?
+if [[ $action == hls-relink ]]; then
+  echo "FLINT_INFO stage=hls-relink Reusing verified build/$kernel.xo and synthesis reports."
+else
+  run_vitis "$kernel" --compile --kernel "$kernel" --include hw/hls \
+    "${compile_flags[@]}" hw/hls/Npu.cpp --output "build/$kernel.xo" 2>&1 |
+    tee result/reports/compile.log || rc=$?
+fi
 python3 scripts/vitis/reports.py "$kernel"
 if (( rc )); then exit "$rc"; fi
+sha256sum "build/$kernel.xo" hw/hls/* vitis.env scripts/vitis/build.sh > build/compile.sha256
 
 run_vitis link --link --clock.defaultFreqHz "${KV260_KERNEL_CLOCK_HZ:-100000000}" \
-  "${link_flags[@]}" "build/$kernel.xo" --output build/flint.xclbin 2>&1 | tee result/reports/link.log
-checkpoint=$(find build/link/tmp -type f -name '*_routed.dcp' -print -quit)
-[[ -s "$checkpoint" ]] || { echo "FLINT_ERROR stage=hls-build Missing routed Vivado checkpoint" >&2; exit 1; }
+  "${link_flags[@]}" "build/$kernel.xo" --output build/flint.xclbin 2>&1 | tee result/reports/link.log || rc=$?
+if (( rc )); then
+  # Vitis can fail timing before the normal post-link reports run.
+  timing=$(find build/link/tmp -name dr_timing_summary.rpt -type f -print -quit)
+  if [[ -s $timing ]]; then
+    cp "$timing" result/reports/timing_summary.rpt
+    python3 scripts/vitis/reports.py route
+  fi
+  exit "$rc"
+fi
+if [[ $strategy != default ]]; then
+  # The routed checkpoint can predate post-route physical optimization.
+  design=$(find build/link/tmp -type f -path '*/vpl/prj/prj.xpr' -print -quit)
+else
+  design=$(find build/link/tmp -type f -name '*_routed.dcp' -print -quit)
+fi
+[[ -s "$design" ]] || { echo "FLINT_ERROR stage=hls-build Missing routed Vivado design" >&2; exit 1; }
 vivado -mode batch -notrace -nojournal -nolog -source scripts/vitis/post_route_reports.tcl \
-  -tclargs "$checkpoint" result/reports 2>&1 | tee result/reports/route.log || rc=$?
+  -tclargs "$design" result/reports 2>&1 | tee result/reports/route.log || rc=$?
 python3 scripts/vitis/reports.py route
 if (( rc )); then exit "$rc"; fi
 for report in timing_summary clocks utilization utilization_hierarchical power; do

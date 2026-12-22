@@ -102,6 +102,19 @@ def route_summary(reports):
                     yield "FLINT_ROUTE " + values
                     break
             break
+    # A failed link may leave only dr_timing_summary.rpt. Identify which
+    # clock missed setup without copying machine paths from the report.
+    for row in timing:
+        if row.startswith("| Intra Clock Table"):
+            break
+    for row in timing:
+        if row.startswith("| Inter Clock Table"):
+            break
+        missed = re.match(r"^([\w./-]+)\s+(-\d+\.\d+)\s+(-?\d+\.\d+)\s+(\d+)\s+\d+", row)
+        if missed:
+            clock, worst, total, endpoints = missed.groups()
+            yield (f"FLINT_TIMING check=setup clock={clock} worst_slack_ns={worst} "
+                   f"total_slack_ns={total} failing_endpoints={endpoints}")
     for row in lines(reports / "power.rpt"):
         if row.startswith("| Total On-Chip Power"):
             yield "FLINT_ROUTE " + row

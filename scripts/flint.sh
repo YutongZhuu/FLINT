@@ -73,13 +73,18 @@ FLINT_SETUP"
       -- "$KV260_HOST" 'timeout -k 3s 30s python3 -u -' < scripts/kv260/health.py
     ;;
   run-local|build) ;;
-  hls-build)
+  hls-build|hls-relink)
     [[ ${SRAM_KIB:-256} =~ ^(256|512)$ && ${CUS:-2} =~ ^[12]$ ]] ||
       fail 2 "Use SRAM_KIB=256 or 512 and CUS=1 or 2."
     require VITIS_HOST VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO
     for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO; do
       [[ ${!name} == /* ]] || fail 2 "$name must be an absolute path on the Vitis server."
     done
+    strategy=${VITIS_STRATEGY:-default}
+    if [[ $action == hls-relink && -z ${VITIS_STRATEGY:-} ]]; then
+      strategy=Performance_ExplorePostRoutePhysOpt
+    fi
+    [[ $strategy =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || fail 2 "Invalid Vivado implementation strategy."
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
   hls-deploy|probe|run|benchmark|profile) require KV260_HOST ;;
@@ -92,8 +97,8 @@ tmp=$(mktemp -d "$PWD/build/.flint.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 case "$action" in
-  hls-build)
-    sources=(hw/hls/Npu.{cpp,h} hw/hls/NpuVectors.h hw/hls/Int8Requantize.h hw/hls/MacCore.h
+  hls-build|hls-relink)
+    sources=(hw/hls/Npu.{cpp,h} hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/Int8Requantize.h hw/hls/MacCore.h
              scripts/vitis/*.sh scripts/vitis/*.tcl scripts/vitis/reports.py)
     # Send only the server settings, never the Mac's .env.
     for name in SRAM_KIB CUS VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
@@ -101,7 +106,9 @@ case "$action" in
       printf 'export %s=%q\n' "$name" "${!name:-}"
     done > "$tmp/vitis.env"
 
-    tar -czf "$tmp/sources.tar.gz" "${sources[@]}" -C "$tmp" vitis.env
+    # Keep the link request separate so vitis.env also matches pre-retry builds.
+    printf '%s %s\n' "$action" "$strategy" > "$tmp/link.request"
+    tar -czf "$tmp/sources.tar.gz" "${sources[@]}" -C "$tmp" vitis.env link.request
     # The detached process inherits the lock until the build exits.
     ssh -- "$VITIS_HOST" 'set -e
       mkdir -p flint/hls
@@ -111,14 +118,18 @@ case "$action" in
       stage=$(mktemp -d upload.XXXXXX)
       trap "rm -rf \"$stage\"" EXIT
       tar -xzf - -C "$stage"
+      read -r action strategy < "$stage/link.request"
+      if [ "$action" = hls-relink ]; then
+        (cd "$stage" && bash scripts/vitis/relink.sh ../job)
+      fi
       if [ -f job/pid ]; then rm -rf job; fi
       mv -T "$stage" job
       trap - EXIT
       cd job
-      nohup bash scripts/vitis/build.sh </dev/null >build.log 2>&1 &
+      nohup bash scripts/vitis/build.sh "$action" "$strategy" </dev/null >build.log 2>&1 &
       echo $! >pid' < "$tmp/sources.tar.gz"
     touch build/.hls-pending
-    echo "FLINT_INFO stage=hls-build Started. Use make hls-logs to follow it and make hls-fetch when done."
+    echo "FLINT_INFO stage=$action strategy=$strategy Started. Use make hls-logs to follow it and make hls-fetch when done."
     ;;
   hls-logs)
     ssh -- "$VITIS_HOST" 'set -e

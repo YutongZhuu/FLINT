@@ -22,6 +22,7 @@ class TestHLSReports(unittest.TestCase):
         (self.job / "pid").write_text("1")
         (self.job / "vitis.env").write_text(
             "VITIS_SETTINGS=/dev/null\nPLATFORM=vitis.env\nDEVICE_TREE_REPO=.\n")
+        shutil.copytree("hw/hls", self.job / "hw/hls")
         shutil.copytree("scripts/vitis", self.job / "scripts/vitis")
         shutil.copytree("scripts/kv260", self.root / "scripts/kv260")
         shutil.copy("scripts/flint.sh", self.root / "scripts")
@@ -45,18 +46,24 @@ if [[ $* == *--compile* ]]; then
     echo '<Report><EstimatedClockPeriod>9.4</EstimatedClockPeriod>
           <AreaEstimates><Resources><DSP>128</DSP></Resources></AreaEstimates></Report>' > "$dest/csynth.xml"
     if [[ $FAIL == compile ]]; then exit 7; fi
+    echo "kernel object" > build/flint_npu.xo
     if [[ $FAIL != missing ]]; then echo 'top' > "$dest/flint_npu_csynth.rpt"; fi
     if [[ $VITIS_PROFILE != 0 ]]; then
         echo 'exported' > build/flint_npu/reports/hls_reports/flint_npu_csynth.rpt
     fi
 elif [[ $FAIL == link ]]; then
     echo "failed link"
+    printf 'WNS(ns) TNS(ns)\n------- -------\n -0.311 -1.858\n' > build/link/tmp/dr_timing_summary.rpt
+    printf '| Intra Clock Table\n| -----\nclk_300M -0.311 -1.858 19 72974\n| Inter Clock Table\n' >> build/link/tmp/dr_timing_summary.rpt
     exit 8
 else
+    mkdir -p build/link/tmp/link/vivado/vpl/prj
+    echo project > build/link/tmp/link/vivado/vpl/prj/prj.xpr
     echo checkpoint > build/link/tmp/test_routed.dcp
 fi
 """)
         tool(tools / "vivado", """
+echo "$*" > vivado_args
 for name in timing_summary clocks utilization utilization_hierarchical power; do
     echo "$name" > "result/reports/$name.rpt"
 done
@@ -96,6 +103,8 @@ done
     def test_default(self):
         reports = self.build()
         self.assertNotIn("--profile", (self.job / "flags").read_text())
+        self.assertNotIn("--vivado.prop", (self.job / "flags").read_text())
+        self.assertIn("test_routed.dcp", (self.job / "vivado_args").read_text())
         summary = (reports / "summary.txt").read_text()
         for field in ("latency_cycles=130", "estimated_period_ns=9.4", "dsp=128", "| DSPs |",
                       "worst_slack_ns=0.120", "0.120 0.000"):
@@ -115,6 +124,82 @@ done
         env = dict(self.env, VITIS_SETTINGS="/settings", PLATFORM="/platform", DEVICE_TREE_REPO="/dtg")
         subprocess.run(["./scripts/flint.sh", "hls-build"], cwd=self.root, env=env, check=True)
         self.assertTrue((self.root / "staged/scripts/vitis/reports.py").is_file())
+        self.assertTrue((self.root / "staged/hw/hls/ProgramBlock.h").is_file())
+        self.assertTrue((self.root / "staged/scripts/vitis/relink.sh").is_file())
+
+    def prepare_remote(self):
+        # Run the upload and job swap in the isolated fake server. Wait for
+        # the detached process so its files are ready for assertions.
+        shutil.copytree("hw/hls", self.root / "hw/hls")
+        shutil.copytree(self.job / "scripts/vitis", self.root / "scripts/vitis")
+        tool(self.root / "bin/ssh", '''[[ $1 == -- && $2 == mock ]]
+exec bash -ec "$3
+wait"''')
+        tool(self.root / "bin/mv", 'if [[ $1 == -T ]]; then shift; fi\nexec /bin/mv "$@"')
+        platform = self.root / "board.xpfm"
+        platform.touch()
+        self.env.update(VITIS_SETTINGS="/dev/null", PLATFORM=str(platform), DEVICE_TREE_REPO="/tmp",
+                        KV260_KERNEL_CLOCK_HZ="200000000", SRAM_KIB="256", CUS="1",
+                        VITIS_PROFILE="counters", VITIS_STRATEGY="", FAIL="")
+
+    def remote(self, action, *, reject=False, **settings):
+        result = subprocess.run(["./scripts/flint.sh", action], cwd=self.root,
+                                env=dict(self.env, **settings), text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, not reject, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_retry_failed_link(self):
+        self.prepare_remote()
+        self.remote("hls-build", FAIL="link")
+        self.assertIn("-0.311 -1.858", self.remote("hls-fetch", reject=True))
+        old = self.job / "result/reports"
+        compile_log = (old / "compile.log").read_bytes()
+        (self.job / "build/link/tmp/stale_routed.dcp").touch()
+        self.remote("hls-relink")
+        summary = self.remote("hls-fetch")
+        self.assertIn("action=hls-relink strategy=Performance_ExplorePostRoutePhysOpt", summary)
+        self.assertIn("achieved_ii=2", summary)
+        self.assertIn("0.120 0.000", summary)
+        self.assertNotIn("-0.311", summary)
+        self.assertFalse((self.job / "build/link/tmp/stale_routed.dcp").exists())
+        self.assertEqual(compile_log, (old / "compile.log").read_bytes())
+        self.assertIn("prj.xpr", (self.job / "vivado_args").read_text())
+        self.assertFalse((self.root / "build/.hls-pending").exists())
+        flags = (self.job / "flags").read_text()
+        self.assertNotIn("--compile", flags)
+        for flag in ("--link", "--clock.defaultFreqHz 200000000", "--connectivity.nk flint_npu:1",
+                     "--profile.data flint_npu:flint_npu_1:m_axi_gmem0:counters",
+                     "--vivado.prop run.impl_1.strategy=Performance_ExplorePostRoutePhysOpt"):
+            self.assertIn(flag, flags)
+        self.remote("hls-relink", VITIS_STRATEGY="Performance_Explore", FAIL="link")
+        self.assertIn("run.impl_1.strategy=Performance_Explore", (self.job / "flags").read_text())
+        self.assertFalse((self.job / "complete").exists())
+        self.assertFalse((self.job / "result/firmware").exists())
+        self.assertIn("-0.311 -1.858", self.remote("hls-fetch", reject=True))
+        self.assertTrue((self.root / "build/.hls-pending").exists())
+
+    def test_reject_stale_or_incomplete_kernel(self):
+        self.prepare_remote()
+        self.assertIn("No compiled kernel", self.remote("hls-relink", reject=True))
+        self.remote("hls-build", FAIL="compile")
+        self.assertIn("No compiled kernel", self.remote("hls-relink", reject=True))
+        self.remote("hls-build", VITIS_STRATEGY="Performance_ExplorePostRoutePhysOpt")
+        compile_line, link_line = (self.job / "flags").read_text().splitlines()
+        self.assertNotIn("--vivado.prop", compile_line)
+        self.assertIn("--vivado.prop", link_line)
+        self.remote("hls-fetch")
+        for setting in (dict(SRAM_KIB="512"), dict(VITIS_PROFILE="0"), dict(PLATFORM="/other")):
+            self.assertIn("settings changed", self.remote("hls-relink", reject=True, **setting))
+        self.assertIn("Invalid Vivado", self.remote("hls-relink", reject=True, VITIS_STRATEGY="bad name"))
+        source = self.root / "hw/hls/Npu.h"
+        original = source.read_bytes()
+        source.write_bytes(original + b"// modified")
+        self.assertIn("sources changed", self.remote("hls-relink", reject=True))
+        source.write_bytes(original)
+        (self.job / "build/flint_npu.xo").write_text("corrupt")
+        self.assertIn("inputs changed", self.remote("hls-relink", reject=True))
+        self.assertTrue((self.job / "complete").is_file())
+        self.assertFalse((self.root / "build/.hls-pending").exists())
 
     def test_failed_build(self):
         good = self.root / "build/reports"
@@ -131,3 +216,7 @@ done
                 self.assertEqual((good / "summary.txt").read_text(), "last good build")
                 if stage == "route":
                     self.assertIn("| DSPs |", (reports / "summary.txt").read_text())
+                if stage == "link":
+                    self.assertIn("-0.311 -1.858", (reports / "summary.txt").read_text())
+                    self.assertIn("clock=clk_300M worst_slack_ns=-0.311 total_slack_ns=-1.858 failing_endpoints=19",
+                                  (reports / "summary.txt").read_text())

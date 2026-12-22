@@ -4,7 +4,7 @@
 #include <string>
 
 // A second translation unit gives the second CU private static storage.
-extern "C" void fake_npu_2(const uint32_t *, uint32_t *, uint32_t *,
+extern "C" void fake_npu_2(const flint::ProgramBeat *, uint32_t *, uint32_t *,
     uint32_t, uint32_t, uint64_t);
 enum { ERT_CMD_STATE_COMPLETED = 4 };
 
@@ -23,7 +23,9 @@ struct kernel {
   int group_id(int i) const { return i; }
   run operator()(bo &program, bo &arena, bo &status, uint32_t bytes,
       uint32_t capacity, uint64_t tag) {
-    assert(bytes == 4 * program.fpga.size() && capacity == 4 * arena.fpga.size());
+    assert((bytes + 31) / 32 * 32 == 4 * program.fpga.size() && capacity == 4 * arena.fpga.size());
+    for (size_t i = bytes / 4; i < program.fpga.size(); ++i)
+      assert(program.fpga[i] == 0);
     assert(status.fpga.size() == 4);
     // Assert the sync budget independently of the resulting head values.
     const auto *p = program.fpga.data();
@@ -32,13 +34,15 @@ struct kernel {
     size_t outputBytes = 0;
     for (unsigned i = 0; i < header.outputs; ++i)
       outputBytes += flint::decodeRegion(p + 12 + i * 4).size();
-    assert(program.to_device == bytes && !program.from_device);
+    assert(program.to_device == 4 * program.fpga.size() && !program.from_device);
     assert(arena.to_device == (launches + 1) * image.size());
     assert(arena.from_device == launches * outputBytes);
     assert(!status.to_device && status.from_device == launches * 16);
     assert(bool(tag & flint::Reload) == (launches == 0));
     ++launches;
-    (first ? flint_npu : fake_npu_2)(program.fpga.data(), arena.fpga.data(),
+    std::vector<flint::ProgramBeat> beats(program.fpga.size() / flint::ProgramLanes);
+    std::memcpy(beats.data(), program.fpga.data(), program.to_device);
+    (first ? flint_npu : fake_npu_2)(beats.data(), arena.fpga.data(),
         status.fpga.data(), bytes, capacity, tag);
     return {};
   }

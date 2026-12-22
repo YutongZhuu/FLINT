@@ -1,18 +1,23 @@
 if {$argc != 2} {
-  puts stderr "FLINT_ERROR stage=route usage: post_route_reports.tcl <routed.dcp> <report-directory>"
+  puts stderr "FLINT_ERROR stage=route usage: post_route_reports.tcl <routed.dcp|prj.xpr> <report-directory>"
   exit 2
 }
 
-set routed_checkpoint [file normalize [lindex $argv 0]]
+set design [file normalize [lindex $argv 0]]
 set report_dir [file normalize [lindex $argv 1]]
 
-if {![file exists $routed_checkpoint]} {
-  puts stderr "FLINT_ERROR stage=route Missing checkpoint $routed_checkpoint"
+if {![file exists $design]} {
+  puts stderr "FLINT_ERROR stage=route Missing design $design"
   exit 2
 }
 
 file mkdir $report_dir
-open_checkpoint $routed_checkpoint
+if {[file extension $design] eq ".xpr"} {
+  open_project -read_only $design
+  open_run impl_1
+} else {
+  open_checkpoint $design
+}
 
 report_timing_summary \
   -file [file join $report_dir timing_summary.rpt]

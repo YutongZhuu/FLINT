@@ -1,4 +1,5 @@
 """Run the HLS entry point directly and through the board runner with fake XRT."""
+from dataclasses import replace
 from itertools import product
 import os
 from pathlib import Path
@@ -59,6 +60,49 @@ class TestHardware(unittest.TestCase):
         e.check(p, self.other, self.expected, tag=2)
         e.check(p, self.image, self.heads)
         e.check(p, self.other, self.expected)
+
+    def test_program_read_volume(self):
+        # Count 256-bit loads at the program interface. AXI burst formation
+        # and the number of physical transactions require board counters.
+        e = self.engines[256]
+        for rows in (0, 32, 64):
+            with self.subTest(rows=rows):
+                p = schedule(self.graph, 256 * 1024, rows).program
+                e.check(p, self.image, self.heads)
+                logical = len(p.encode()) - len(p.constants) + machine.measure(p)["constants"]
+                loaded = e.beats[0] * 32
+                self.assertGreaterEqual(loaded, logical)
+                self.assertLess(loaded, logical * 1.05)
+
+    def test_unaligned_parameters(self):
+        # Two outputs put commands halfway through a beat. Slide a partial
+        # filter group and its biases through all eight starting lanes.
+        e = self.engines[256]
+        rng = np.random.default_rng(321)
+        image = rng.integers(-128, 128, (4, 3, 4), dtype=np.int8)
+        conv = Command(Op.CONV, 0, image.nbytes, 4, 3, 4, m=9, oh=3, ow=4,
+                       k=3, stride=1, left=1, top=1)
+        copy = Command(Op.COPY, 0, conv.output.end, 1, 1, 4)
+        params = (CONV_PARAMS.pack(0, 0, 0, 0, 2 ** -11) + rng.bytes(conv.weights) +
+                  np.arange(conv.m, dtype="<i4").tobytes())
+        for lane in range(8):
+            with self.subTest(lane=lane):
+                constants = bytes(lane * 4) + params
+                op = replace(conv, params=lane * 4)
+                p = Program(0, copy.output.end, Buffer(0, *image.shape),
+                            (op.output, copy.output), (op, copy), constants)
+                expected = machine.run(p.encode(), image)
+                e.check(p, image, expected)
+                pinned = replace(p, sram=len(constants), resident=len(constants))
+                e.check(pinned, image, expected, tag=100 + lane)
+                cold = e.beats[0]
+                e.check(pinned, image, expected, tag=100 + lane, warm=True)
+                self.assertEqual(e.beats[0], 1 + 3 + 2 * 3)  # header, I/O and two commands
+                self.assertEqual(cold - e.beats[0], (4 + len(constants) // 4 + 7) // 8)
+                # Removing a bias must fail validation even if it would still
+                # fit inside the padded final beat.
+                status, _ = e.launch(p, image, patch={6: len(constants) - 4}, truncate=4)
+                self.assertEqual(status[:2], (6, 0))
 
     def test_validation(self):
         p = self.normal
@@ -157,6 +201,9 @@ class TestHardware(unittest.TestCase):
             host.prepare(folder, folder, probe=True)
             probe = subprocess.run(args, cwd=d, check=True, capture_output=True, text=True)
             self.assertEqual(probe.stdout, "")
+            size = len(self.pinned.encode())
+            self.assertIn(f"program_bytes={size} commands={len(self.pinned.commands)} "
+                          f"cus=2 upload_bytes={(size + 31) // 32 * 32}\n", probe.stderr)
             self.assertIn("FLINT_IO input_bytes=1228800 head_bytes=2142000 status_bytes=16\n", probe.stderr)
             for phase, pinned in [("cold", self.pinned.resident), ("warm", 0)]:
                 self.assertIn(f"FLINT_BATCH phase={phase} frames=2 batch_ms=", probe.stderr)

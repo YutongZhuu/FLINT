@@ -4,18 +4,28 @@
 #include "Npu.h"
 #include "NpuVectors.h"
 
+#ifdef FLINT_MAC_TEST_IO
+extern "C" {
+uint64_t mac_words[4] = {};
+// Total wide reads and the exclusive upper bound of their beat indices.
+uint64_t program_beats[2] = {};
+}
+#endif
+
 namespace flint {
 static_assert(FLINT_NPU_KIB > 0 && FLINT_NPU_KIB <= 4096, "unsupported SRAM size");
 constexpr uint32_t Capacity = FLINT_NPU_KIB * 1024;
 
 static Error convolution(const Command &cmd, const Header &header,
-    const uint32_t *params, int local, uint32_t *arena, uint32_t *sram) {
+    const ProgramBeat *program, uint32_t params, int local, uint32_t *arena, uint32_t *sram) {
 #pragma HLS INLINE off
+  ProgramBlock<5> record;
+  record.load(program, params, 5, local, 2);
   uint32_t meta[5];
 #pragma HLS ARRAY_PARTITION variable=meta complete
   for (int i = 0; i < 5; ++i) {
 #pragma HLS PIPELINE II=1
-    meta[i] = parameterWord(params, sram, local, i, 2);
+    meta[i] = record.parameter(sram, i);
   }
   const int32_t xz = (int32_t)meta[0], wz = (int32_t)meta[1], yz = (int32_t)meta[2];
   const uint32_t silu = meta[3], multiplier = meta[4];
@@ -29,7 +39,7 @@ static Error convolution(const Command &cmd, const Header &header,
   const uint32_t bias = 5 + weights / 4;
   const int src = x.local() ? (int)x.word() : -1;
   const int dst = y.local() ? (int)y.word() : -1;
-  runMac(arena + (x.local() ? 0 : x.word()), params + 5, params + bias, arena,
+  runMac(arena + (x.local() ? 0 : x.word()), program, params + 5, params + bias, arena,
       cmd.c, cmd.h, cmd.w, cmd.m, cmd.oh, cmd.ow, cmd.k, cmd.left, cmd.top,
       cmd.stride, xz, wz, multiplier, yz, src, dst, silu,
       y.local() ? 0 : y.word(), sram, local < 0 ? -1 : local + 5,
@@ -38,13 +48,14 @@ static Error convolution(const Command &cmd, const Header &header,
 }
 
 static Error execute(const Command &cmd, const Header &header,
-    const uint32_t *constants, uint32_t *arena, uint32_t *sram) {
+    const ProgramBeat *program, uint32_t *arena, uint32_t *sram) {
 #pragma HLS INLINE off
   const Error valid = cmd.validate(header);
   if (valid != Success)
     return valid;
   const int local = cmd.params < header.pinned ?
       (int)((header.available() + cmd.params) / 4) : -1;
+  const uint32_t params = header.data() + cmd.params / 4;
   switch (cmd.op) {
   case Load:
   case Store:
@@ -52,10 +63,10 @@ static Error execute(const Command &cmd, const Header &header,
     transfer(cmd, arena, sram);
     break;
   case Conv:
-    return convolution(cmd, header, constants + cmd.params / 4, local, arena, sram);
+    return convolution(cmd, header, program, params, local, arena, sram);
   case Map:
   case Add:
-    return lookup(cmd, constants + cmd.params / 4, local, arena, sram);
+    return lookup(cmd, program, params, local, arena, sram);
   case MaxPool:
     maxPool(cmd, arena, sram);
     break;
@@ -68,22 +79,31 @@ static Error execute(const Command &cmd, const Header &header,
   return Success;
 }
 
-static Error dispatch(const uint32_t *program, uint32_t *arena, uint32_t *sram,
+template<unsigned Words>
+static void readRecord(const ProgramBeat *program, uint32_t start, uint32_t *raw) {
+#pragma HLS INLINE
+  ProgramBlock<Words> block;
+  block.load(program, start, Words);
+  for (unsigned i = 0; i < Words; ++i) {
+#pragma HLS PIPELINE II=1
+    raw[i] = block.word(i);
+  }
+}
+
+static Error dispatch(const ProgramBeat *program, uint32_t *arena, uint32_t *sram,
     uint32_t bytes, uint32_t arenaBytes, uint64_t tag, uint32_t &pc, uint32_t &filled) {
 #pragma HLS INLINE off
   if (bytes < 32)
     return BadHeader;
   uint32_t raw[16];
 #pragma HLS ARRAY_PARTITION variable=raw complete
-  for (int i = 0; i < 8; ++i)
-    raw[i] = program[i];
+  readRecord<8>(program, 0, raw);
   const Header header = decodeHeader(raw);
   if (!header.valid(bytes, arenaBytes, Capacity))
     return BadHeader;
   Region io[MaxOutputs + 1];
   for (unsigned i = 0; i <= header.outputs; ++i) {
-    for (int j = 0; j < 4; ++j)
-      raw[j] = program[8 + 4 * i + j];
+    readRecord<4>(program, 8 + 4 * i, raw);
     const Region region = decodeRegion(raw);
     if (region.local() || !region.fits(header))
       return BadIO;
@@ -101,27 +121,26 @@ static Error dispatch(const uint32_t *program, uint32_t *arena, uint32_t *sram,
   const bool warm = tag && tag == lastTag && header.pinned == lastPinned &&
       header.sram == lastCapacity;
   lastTag = 0;
-  const uint32_t *constants = program + header.data();
   if (!warm) {
+    const uint32_t words = header.pinned / 4;
+    constexpr unsigned Chunk = 64 * ProgramLanes;
   PinWeights:
-    for (uint32_t i = 0; i < header.pinned / 4; ++i) {
+    for (uint32_t start = 0; start < words; start += Chunk) {
+      const unsigned count = words - start < Chunk ? words - start : Chunk;
+      ProgramBlock<Chunk> block;
+      block.load(program, header.data() + start, count, -1, 2);
+      for (unsigned i = 0; i < count; ++i) {
 #pragma HLS PIPELINE II=1
-      sram[header.available() / 4 + i] = constants[i];
-#ifdef FLINT_MAC_TEST_IO
-      ++mac_words[2];
-#endif
+        sram[header.available() / 4 + start + i] = block.word(i);
+      }
     }
     filled = header.pinned;
   }
 Commands:
   for (uint32_t index = 0; index < header.commands; ++index) {
-  Fetch:
-    for (int i = 0; i < 16; ++i) {
-#pragma HLS PIPELINE II=1
-      raw[i] = program[header.code() + 16 * index + i];
-    }
+    readRecord<16>(program, header.code() + 16 * index, raw);
     const Command cmd = decodeCommand(raw);
-    const Error error = execute(cmd, header, constants, arena, sram);
+    const Error error = execute(cmd, header, program, arena, sram);
     if (error != Success) {
       pc = index;
       return error;
@@ -135,7 +154,7 @@ Commands:
 }
 } // namespace flint
 
-extern "C" void flint_npu(const uint32_t *program, uint32_t *arena,
+extern "C" void flint_npu(const flint::ProgramBeat *program, uint32_t *arena,
     uint32_t *status, uint32_t program_bytes, uint32_t arena_bytes, uint64_t tag) {
 #pragma HLS INTERFACE m_axi port=program offset=slave bundle=gmem0 max_read_burst_length=64 num_read_outstanding=16
 #pragma HLS INTERFACE m_axi port=arena offset=slave bundle=gmem1 max_read_burst_length=64 max_write_burst_length=64 num_read_outstanding=16 num_write_outstanding=16

@@ -53,6 +53,20 @@ class TestProfileSuite(unittest.TestCase):
         for excluded in ("private", "missing markers", str(self.root)):
             self.assertNotIn(excluded, comment)
 
+    def test_single_cu_parameter_counters(self):
+        self.firmware.update(cus="1")
+        self.summary.write_text("Compute Units: Stall Information\n"
+                                "KV260-0,flint_npu_1/m_axi_gmem0,,HP1,READ,3814368,1158,6,0.032,64,\n"
+                                "m_axi_gmem1,55\nm_axi_gmem2,1\n")
+        with patch.object(suite, "run", side_effect=self.run_board) as run:
+            comment = suite.collect()
+        self.assertNotIn("Dual", comment)
+        for label, rows in (("Untiled", "0"), ("32-row tiles", "32")):
+            run.assert_any_call("profile", "--kib", "256", "--rows", rows, ASYNC=0, RUNS=6, WARMUP=1)
+            self.assertIn(f"XRT · 1 CU · {label}", comment)
+        self.assertEqual(comment.count("HP1,READ,3814368,"), 3)
+        self.assertEqual(comment.count("8 expected launches"), 3)
+
     def test_single_cu_and_incomplete_counters(self):
         self.firmware.update(cus="1", profile="trace")
         self.summary.write_text("Compute Unit,Calls\nflint_npu_1,2\n" * 800)

@@ -16,6 +16,7 @@ class Engine:
         self.capacity = kib * 1024
         lib = ct.CDLL(str(BUILD / f"engine{kib}.so"))
         self.words = (ct.c_uint64 * 4).in_dll(lib, "mac_words")
+        self.beats = (ct.c_uint64 * 2).in_dll(lib, "program_beats")
         self.kernel = lib.flint_npu
         self.kernel.argtypes = [ct.c_void_p] * 3 + [ct.c_uint32] * 2 + [ct.c_uint64]
         self.kernel.restype = None
@@ -24,14 +25,20 @@ class Engine:
         code = np.frombuffer(program.encode(), "<u4").copy()
         for index, value in (patch or {}).items():
             code[index] = value
+        size = code.nbytes - truncate
+        # Poison the final partial beat. It must never supply a valid word.
+        code = code[:size // 4]
+        code = np.pad(code, (0, -len(code) % 8), constant_values=0xdeadbeef)
         # Fresh poisoned DDR for each launch. Only the prefix in SRAM may persist.
         storage = np.full(program.ddr + 128, -31, np.int8)
         arena = storage[64:-64]
         arena[program.image.addr:program.image.end] = image.ravel()
         status = np.full(4, 0xffffffff, "<u4")
         self.words[:] = [0] * 4
+        self.beats[:] = [0, 0]
         self.kernel(code.ctypes.data, arena.ctypes.data, status.ctypes.data,
-                    code.nbytes - truncate, arena.nbytes, tag)
+                    size, arena.nbytes, tag)
+        assert self.beats[1] <= code.nbytes // 32, "read beyond the final program beat"
         np.testing.assert_array_equal(storage[:64], -31)
         np.testing.assert_array_equal(storage[-64:], -31)
         return tuple(map(int, status)), arena
