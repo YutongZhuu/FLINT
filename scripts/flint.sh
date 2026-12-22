@@ -93,7 +93,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 case "$action" in
   hls-build)
-    sources=(hw/hls/Npu.{cpp,h} hw/hls/NpuVectors.h hw/hls/Int8Requantize.h hw/hls/MacCore.h
+    sources=(hw/hls/Npu.{cpp,h} hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/Int8Requantize.h hw/hls/MacCore.h
              scripts/vitis/*.sh scripts/vitis/*.tcl scripts/vitis/reports.py)
     # Send only the server settings, never the Mac's .env.
     for name in SRAM_KIB CUS VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \

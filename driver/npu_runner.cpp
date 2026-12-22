@@ -140,7 +140,7 @@ unsigned number(const char *value, unsigned min, unsigned max) {
   return static_cast<unsigned>(n);
 }
 
-void execute(const char *xclbin, const Words &program, const Words &images,
+void execute(const char *xclbin, Words program, const Words &images,
     uint32_t capacity, const Options &options) {
   const unsigned count = options.workers;
   const auto plan = preflight(program, capacity);
@@ -155,11 +155,15 @@ void execute(const char *xclbin, const Words &program, const Words &images,
   const auto group = units.front().kernel.group_id(0);
   for (auto &unit : units)
     require(unit.kernel.group_id(0) == group, "CUs need shared program memory");
-  xrt::bo code(device, bytes, group);
-  code.write(program.data(), bytes, 0);
+  // A final partial beat must be backed by the BO. Keep the unpadded
+  // length for validation and the kernel's program_bytes argument.
+  program.resize((program.size() + ProgramLanes - 1) / ProgramLanes * ProgramLanes);
+  const size_t uploadBytes = program.size() * sizeof(uint32_t);
+  xrt::bo code(device, uploadBytes, group);
+  code.write(program.data(), uploadBytes, 0);
   code.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-  std::fprintf(stderr, "FLINT_PROGRAM program_bytes=%u commands=%u cus=%u\n",
-      bytes, plan.header.commands, count);
+  std::fprintf(stderr, "FLINT_PROGRAM program_bytes=%u commands=%u cus=%u upload_bytes=%zu\n",
+      bytes, plan.header.commands, count, uploadBytes);
   std::fprintf(stderr, "FLINT_IO input_bytes=%u head_bytes=%zu status_bytes=%zu\n",
       size, units.front().heads.size() * 4, sizeof(units.front().info));
 

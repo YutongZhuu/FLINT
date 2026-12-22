@@ -115,6 +115,7 @@ done
         env = dict(self.env, VITIS_SETTINGS="/settings", PLATFORM="/platform", DEVICE_TREE_REPO="/dtg")
         subprocess.run(["./scripts/flint.sh", "hls-build"], cwd=self.root, env=env, check=True)
         self.assertTrue((self.root / "staged/scripts/vitis/reports.py").is_file())
+        self.assertTrue((self.root / "staged/hw/hls/ProgramBlock.h").is_file())
 
     def test_failed_build(self):
         good = self.root / "build/reports"

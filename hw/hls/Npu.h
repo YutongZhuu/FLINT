@@ -2,6 +2,9 @@
 #define FLINT_NPU_H
 
 #include <stdint.h>
+#ifdef __SYNTHESIS__
+#include <ap_int.h>
+#endif
 
 #define FLINT_LINE_DEPTH 1024
 
@@ -9,9 +12,20 @@
 #define FLINT_NPU_KIB 256
 #endif
 
-// FLNT v1. Byte addresses in descriptors, word indices on all memory ports.
+// FLNT v1. Byte addresses in descriptors, 32-bit word offsets in the engine.
 // These definitions and guards are shared by HLS and the XRT launcher.
 namespace flint {
+// Only gmem0 is wide. The program file and all offsets still use FLNT v1.
+constexpr unsigned ProgramLanes = 8;
+#ifdef __SYNTHESIS__
+using ProgramBeat = ap_uint<32 * ProgramLanes>;
+#else
+struct ProgramBeat {
+  uint32_t words[ProgramLanes];
+};
+static_assert(sizeof(ProgramBeat) == 32, "program beat size");
+#endif
+
 constexpr uint32_t Magic = 0x544e4c46;
 constexpr uint32_t Local = 0x80000000U;
 constexpr uint32_t MaxOutputs = 16;
@@ -146,7 +160,9 @@ inline Command decodeCommand(const uint32_t *p) {
 // status[0..3] = error code, failing PC or completed count, bytes pinned
 // this launch, physical SRAM bytes. Reload forces a fill and publishes the
 // low 63 bits on success. A zero tag disables reuse.
-extern "C" void flint_npu(const uint32_t *program, uint32_t *arena,
+// The backing allocation must cover the final 32-byte beat. program_bytes
+// is the exact FLNT length, excluding transport padding.
+extern "C" void flint_npu(const flint::ProgramBeat *program, uint32_t *arena,
     uint32_t *status, uint32_t program_bytes, uint32_t arena_bytes, uint64_t tag);
 
 #endif

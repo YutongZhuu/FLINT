@@ -47,7 +47,7 @@ sim-sweep: .venv/.onnxruntime
 profile-suite: .venv/.onnxruntime
 	@.venv/bin/python -m scripts.profile_suite
 
-kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h
+kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h
 native_flags := -O3 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-label
 
 build/npu/engine%.so: $(kernel)

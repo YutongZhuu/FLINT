@@ -46,7 +46,7 @@ def details(title, lines):
     return f"<details><summary>{title}</summary>\n\n```text\n{text}\n```\n\n</details>"
 
 
-def xrt_summary(folder, workers, launches, metrics):
+def xrt_summary(folder, workers, launches, metrics, schedule):
     # Preserve the vendor's column names and units. XRT versions vary in
     # their table layouts. Never copy the file preamble or the raw trace.
     lines = []
@@ -64,7 +64,7 @@ def xrt_summary(folder, workers, launches, metrics):
     expected = [f"flint_npu_{i+1}" for i in range(workers)] + ["stall", "gmem0", "gmem1", "gmem2"]
     missing = [key for key in expected if key not in data]
     warning = f" — missing markers: {', '.join(missing)}" if missing else ""
-    label = (f"XRT · {workers} CU · {metrics['fps']} FPS with profiling · "
+    label = (f"XRT · {workers} CU · {schedule} · {metrics['fps']} FPS with profiling · "
              f"{launches} expected launches per active CU")
     return details(label + warning, lines or ["No matching XRT summary rows."])
 
@@ -108,7 +108,8 @@ def collect():
     ]
 
     def measure(label, action, workers, batches, warmup, *schedule):
-        print(f"FLINT_INFO stage=profile-suite {label}", file=sys.stderr, flush=True)
+        print(f"FLINT_INFO stage=profile-suite action={action} workers={workers} {label}",
+              file=sys.stderr, flush=True)
         frames = workers * batches
         folder = run(action, *schedule, ASYNC=workers-1, RUNS=frames, WARMUP=warmup)
         if (folder / "output.bin").read_bytes() != reference:
@@ -119,7 +120,7 @@ def collect():
         if [int(metrics[k]) for k in ("inflight", "runs", "warmup")] != [workers, frames, warmup]:
             raise ValueError(f"{label} settings changed. Check .env overrides.")
         if action == "profile":
-            report.append(xrt_summary(folder, workers, 1 + warmup + batches, metrics))
+            report.append(xrt_summary(folder, workers, 1 + warmup + batches, metrics, label))
         else:
             stats = json.loads((folder / "plan.json").read_text())["summary"]
             table.append(f"| {label} | {workers} | {frames} | {metrics['fps']} | "
@@ -137,7 +138,11 @@ def collect():
         report.append("Host-only firmware. Rebuild with `VITIS_PROFILE=counters` for device counters.")
     batches, warmup = (1, 0) if mode == "trace" else (6, 1)
     for workers in range(1, cus + 1):
-        measure(f"XRT {workers} CU", "profile", workers, batches, warmup)
+        measure("Baseline", "profile", workers, batches, warmup)
+    if mode in ("1", "counters"):
+        # Compare program-port reads on one CU with the same firmware.
+        for label, rows in (("Untiled", "0"), ("32-row tiles", "32")):
+            measure(label, "profile", 1, batches, warmup, "--kib", str(kib), "--rows", rows)
     report.append(build_summary(firmware["xclbin_sha256"]))
     return "\n\n".join(report) + "\n"
 

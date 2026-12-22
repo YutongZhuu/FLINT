@@ -79,8 +79,9 @@ Both the health check and the board script verify this marker.
 ## Data movement
 
 One program upload includes the command stream and all model constants.
-For the default graph it occupies 1,918,844 bytes. Each subsequent frame
-uses the following XRT buffer ranges, even on a cold SRAM fill.
+For the default graph the file occupies 1,918,844 bytes and the buffer
+occupies 1,918,848 bytes after padding. Each subsequent frame uses the
+following XRT buffer ranges, even on a cold SRAM fill.
 
 | Direction | Payload | Bytes |
 | --- | --- | ---: |
@@ -96,6 +97,12 @@ bytes gives the simulator's 27,587,668 logical bytes per frame. This total
 excludes 96 bytes of header and I/O descriptors and 16 bytes of status.
 Physical AXI traffic depends on burst packing and the memory controller.
 
+- [ProgramBlock.h](../hw/hls/ProgramBlock.h) reads consecutive 256-bit
+  beats covering each program range and selects 32-bit words locally.
+  Weights for up to eight output channels are staged together before bank
+  assignment and spatial packing. Adjacent ranges can share a boundary
+  beat. The native test counts all such reads, including repeated beats.
+  Pinned records use SRAM after their initial fill.
 - [MacCore.h](../hw/hls/MacCore.h) implements the blocking MAC
   array, spatial window generator, bias, requantization and optional SiLU.
   It can read inputs and parameters from SRAM and drain to SRAM or DDR.
@@ -112,7 +119,10 @@ Physical AXI traffic depends on burst packing and the memory controller.
 The three AXI masters take a read-only program (`gmem0`), read/write
 arena (`gmem1`) and four-word status buffer (`gmem2`). The remaining
 arguments are the program and arena byte lengths as unsigned 32-bit
-values and a 64-bit tag. The host must supply true buffer lengths.
+values and a 64-bit tag. Allocate a 32-byte-aligned program buffer rounded
+up to a whole 32-byte beat and zero the trailing bytes. Pass the exact
+unpadded file length as `program_bytes` so padding cannot satisfy a
+descriptor or parameter check. The arena and status ports are unchanged.
 
 A nonzero low 63-bit tag identifies immutable program bytes. Bit 63
 forces a cold fill even if that tag is already present. Start each new

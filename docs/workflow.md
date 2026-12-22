@@ -167,9 +167,17 @@ to GitHub. Full logs, images, and traces stay in the local run directories.
 The suite checks board health and verifies the probe, then measures
 50 batches each for the baseline, untiled schedule, two CUs when available,
 and a repeat of the baseline. It checks the decoded results against the
-probe and profiles each supported worker count separately. Each counter
-profile has eight launches per active CU including cold and warmup.
+probe and profiles each supported worker count separately. Counter
+firmware also profiles the untiled and 32-row schedules on one CU for
+comparison with the [original AXI measurements](https://github.com/YutongZhuu/FLINT/pull/15#issuecomment-7963993258).
+Each counter profile has eight launches per active CU including cold and warmup.
 Trace firmware uses two launches per CU to limit trace volume.
+
+Check the `m_axi_gmem0` READ row in each XRT section. To estimate program
+port bytes per frame, multiply the transfer count by the reported average
+size in KB and by 1,000, then divide by eight. The average size can be
+rounded. The top-transfer table can select a different port between runs.
+Compare host latency separately from these port measurements.
 
 The report labels modeled DDR traffic and includes selected XRT summary
 rows. Missing counter labels are flagged for review. Local synthesis and

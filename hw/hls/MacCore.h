@@ -3,12 +3,9 @@
 
 #include "Npu.h"
 #include "Int8Requantize.h"
+#include "ProgramBlock.h"
 
 #ifdef FLINT_MAC_TEST_IO
-// Native model replay counts packed words requested on each logical port.
-extern "C" {
-uint64_t mac_words[4] = {};
-}
 #define COUNT_WORD(port) (++mac_words[port])
 #else
 #define COUNT_WORD(port) ((void)0)
@@ -92,19 +89,13 @@ MacLoop:
   }
 }
 
-static inline uint32_t parameterWord(const uint32_t *port, const uint32_t *sram,
-    int local, uint32_t offset, int counter) {
-#pragma HLS INLINE
-  if (local >= 0)
-    return sram[local + offset];
-  (void)counter;
-  COUNT_WORD(counter);
-  return (uint32_t)port[offset];
-}
+// One group of M filters in their original OIHW order. macShape() bounds
+// depth to 128 words for 1x1, 288 for 3x3 and 36 for the stem.
+using FilterGroup = flint::ProgramBlock<M * (128 * 9 / R)>;
 
 // One block of 36 OIHW bytes represents either four 3x3 channels or one
 // 6x6 channel. Transpose once on load, matching the input window's R lanes.
-static void packSpatial(const uint32_t *src, const uint32_t *sram, int local,
+static void packSpatial(const FilterGroup &src, const uint32_t *sram,
     uint32_t start, uint32_t weights[M][WeightDepth],
     int lane, int base, bool stem) {
 #pragma HLS INLINE
@@ -113,7 +104,7 @@ static void packSpatial(const uint32_t *src, const uint32_t *sram, int local,
 ReadWeights:
   for (int i = 0; i < 9; ++i) {
 #pragma HLS PIPELINE II=1
-    raw[i] = parameterWord(src, sram, local, start + i, 1);
+    raw[i] = src.parameter(sram, start + i);
   }
 PackWeights:
   for (int tap = 0; tap < 9; ++tap) {
@@ -212,8 +203,8 @@ GatherWords:
 }
 
 // Negative offsets read from DDR. Other offsets select the shared SRAM.
-static void runMac(const uint32_t *x, const uint32_t *weight,
-    const uint32_t *bias, uint32_t *output, int c, int h, int w, int m,
+static void runMac(const uint32_t *x, const flint::ProgramBeat *program,
+    uint32_t weight, uint32_t bias, uint32_t *output, int c, int h, int w, int m,
     int oh, int ow, int k, int left, int top, int stride, int x_zero,
     int w_zero, uint32_t multiplier, int y_zero, int src_offset, int dst_offset,
     int silu, uint32_t output_base, uint32_t *sram,
@@ -225,10 +216,12 @@ static void runMac(const uint32_t *x, const uint32_t *weight,
 #pragma HLS ARRAY_PARTITION variable=lut complete dim=1
 #pragma HLS BIND_STORAGE variable=lut type=ram_1p impl=lutram
   if (silu) {
+    flint::ProgramBlock<64> table;
+    table.load(program, bias + m, 64, bias_local < 0 ? -1 : bias_local + m, 2);
   LoadSiLU:
     for (int i = 0; i < 64; ++i) {
 #pragma HLS PIPELINE II=1
-      const uint32_t entry = parameterWord(bias, sram, bias_local, m + i, 2);
+      const uint32_t entry = table.parameter(sram, i);
       for (int p = 0; p < P; ++p) {
 #pragma HLS UNROLL
         lut[p][i] = entry;
@@ -269,31 +262,44 @@ OutputBlocks:
     const int groups = (active + M - 1) / M;
     // Trade spatial extent for channel reuse within the same 128 addresses.
     const int stripe = groups <= 8 ? MaxWords : groups <= 16 ? 8 : 4;
+    flint::ProgramBlock<256> biasBlock;
+    biasBlock.load(program, bias + m0, active, bias_local < 0 ? -1 : bias_local + m0, 2);
+  CacheBiases:
+    for (int local = 0; local < active; ++local) {
+#pragma HLS PIPELINE II=1
+      biases[local] = (int32_t)biasBlock.parameter(sram, local);
+    }
+    // Read adjacent filters together before transposing into the MAC banks.
+    // The last group can be partial, so only fetch valid output channels.
   CacheWeights:
-    for (int local = 0; local < groups * M; ++local) {
-      const int lane = local % M;
-      const int base = (local / M) * depth;
-      const int channel = m0 + local;
-      if (local >= active) {
-      PadWeights:
-        for (int i = 0; i < depth; ++i) {
+    for (int group = 0; group < groups; ++group) {
+      const int remaining = active - group * M;
+      const int valid = remaining < M ? remaining : M;
+      const int offset = (m0 + group * M) * depth;
+      const int base = group * depth;
+      FilterGroup filters;
+      filters.load(program, weight + offset, valid * depth,
+          weight_local < 0 ? -1 : weight_local + offset, 1);
+    CacheLanes:
+      for (int lane = 0; lane < M; ++lane) {
+        const int start = lane * depth;
+        if (lane >= valid) {
+        PadWeights:
+          for (int i = 0; i < depth; ++i) {
 #pragma HLS PIPELINE II=1
-          weights[lane][base + i] = 0;
-        }
-        continue;
-      }
-      biases[local] = (int32_t)parameterWord(bias, sram, bias_local, channel, 2);
-      const uint32_t start = (uint32_t)channel * depth;
-      if (point) {
-      PointWeights:
-        for (int i = 0; i < depth; ++i) {
+            weights[lane][base + i] = 0;
+          }
+        } else if (point) {
+        PointWeights:
+          for (int i = 0; i < depth; ++i) {
 #pragma HLS PIPELINE II=1
-          weights[lane][base + i] = parameterWord(weight, sram, weight_local, start + i, 1);
+            weights[lane][base + i] = filters.parameter(sram, start + i);
+          }
+        } else {
+          for (int ic = 0; ic < channels; ++ic)
+            packSpatial(filters, sram, start + ic * 9,
+                weights, lane, base + ic * 9, stem);
         }
-      } else {
-        for (int group = 0; group < channels; ++group)
-          packSpatial(weight, sram, weight_local, start + group * 9,
-              weights, lane, base + group * 9, stem);
       }
     }
 
