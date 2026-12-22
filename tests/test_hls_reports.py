@@ -1,0 +1,133 @@
+"""Exercise the remote build and report fetch with local stand-ins for Vitis and SSH."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+
+
+def tool(path, body):
+    path.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
+    path.chmod(0o755)
+
+
+class TestHLSReports(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.job = self.root / "flint/hls/job"
+        self.job.mkdir(parents=True)
+        (self.job / "pid").write_text("1")
+        (self.job / "vitis.env").write_text(
+            "VITIS_SETTINGS=/dev/null\nPLATFORM=vitis.env\nDEVICE_TREE_REPO=.\n")
+        shutil.copytree("scripts/vitis", self.job / "scripts/vitis")
+        shutil.copytree("scripts/kv260", self.root / "scripts/kv260")
+        shutil.copy("scripts/flint.sh", self.root / "scripts")
+        tools = self.root / "bin"
+        tools.mkdir()
+        self.env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", VITIS_HOST="mock")
+        for name in ("flock", "xsct", "dtc", "xclbinutil", "bootgen"):
+            tool(tools / name, "exit 0")
+        tool(tools / "ssh", '[[ $1 == -- && $2 == mock ]]\nexec bash -ec "$3"')
+        tool(tools / "v++", """
+echo "$*" >> flags
+if [[ $* == *--compile* ]]; then
+    dest=build/flint_npu/tmp/solution/syn/report
+    mkdir -p "$dest" build/flint_npu/reports/hls_reports
+    echo "WARNING: [HLS] II violation due to limited memory ports"
+    echo '| MacLoop | 128 | 2 |' > "$dest/multiply_csynth.rpt"
+    echo 'storage details' > "$dest/binding.rpt"
+    echo '<Report><SummaryOfLoopLatency><Loop_1><Name>MacLoop</Name><PipelineII>2</PipelineII>
+          <Latency>130</Latency><TripCount>64</TripCount>
+          </Loop_1></SummaryOfLoopLatency></Report>' > "$dest/multiply_csynth.xml"
+    echo '<Report><EstimatedClockPeriod>9.4</EstimatedClockPeriod>
+          <AreaEstimates><Resources><DSP>128</DSP></Resources></AreaEstimates></Report>' > "$dest/csynth.xml"
+    if [[ $FAIL == compile ]]; then exit 7; fi
+    if [[ $FAIL != missing ]]; then echo 'top' > "$dest/flint_npu_csynth.rpt"; fi
+    if [[ $VITIS_PROFILE != 0 ]]; then
+        echo 'exported' > build/flint_npu/reports/hls_reports/flint_npu_csynth.rpt
+    fi
+elif [[ $FAIL == link ]]; then
+    echo "failed link"
+    exit 8
+else
+    echo checkpoint > build/link/tmp/test_routed.dcp
+fi
+""")
+        tool(tools / "vivado", """
+for name in timing_summary clocks utilization utilization_hierarchical power; do
+    echo "$name" > "result/reports/$name.rpt"
+done
+echo '| DSPs | 512 |' >> result/reports/utilization.rpt
+echo 'FLINT_TIMING check=setup worst_slack_ns=0.120'
+printf 'WNS(ns) TNS(ns)\n------- -------\n 0.120 0.000\n' >> result/reports/timing_summary.rpt
+if [[ $FAIL == route ]]; then exit 9; fi
+""")
+        tool(self.job / "scripts/vitis/generate_dtbo.sh", "exit 0")
+        tool(self.job / "scripts/vitis/package_firmware.sh", """
+mkdir -p result/firmware
+for name in flint.bit.bin flint.dtbo flint.xclbin shell.json; do
+    echo test > "result/firmware/$name"
+done
+""")
+        # macOS ships shasum instead of sha256sum.
+        if not shutil.which("sha256sum"):
+            tool(tools / "sha256sum", 'exec shasum -a 256 "$@"')
+
+    def build(self, mode="0", fail=""):
+        with (self.job / "build.log").open("w") as log:
+            result = subprocess.run(["bash", "scripts/vitis/build.sh"], cwd=self.job,
+                                    env=dict(self.env, VITIS_PROFILE=mode, FAIL=fail),
+                                    stdout=log, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode == 0, not fail, (self.job / "build.log").read_text())
+        self.assertEqual((self.job / "complete").exists(), not fail)
+        fetched = subprocess.run(["./scripts/flint.sh", "hls-fetch"], cwd=self.root, env=self.env,
+                                 text=True, capture_output=True)
+        self.assertEqual(fetched.returncode == 0, not fail, fetched.stderr)
+        self.assertIn("achieved_ii=2", fetched.stdout)
+        reports = self.root / "build" / ("failed-reports" if fail else "reports")
+        self.assertTrue((reports / "flint_npu/multiply_csynth.xml").exists())
+        self.assertTrue((reports / "flint_npu/binding.rpt").exists())
+        self.assertIn("port_warning_lines=1", (reports / "summary.txt").read_text())
+        return reports
+
+    def test_default(self):
+        reports = self.build()
+        self.assertNotIn("--profile", (self.job / "flags").read_text())
+        summary = (reports / "summary.txt").read_text()
+        for field in ("latency_cycles=130", "estimated_period_ns=9.4", "dsp=128", "| DSPs |",
+                      "worst_slack_ns=0.120", "0.120 0.000"):
+            self.assertIn(field, summary)
+        self.assertIn("flint.xclbin", (reports / "SHA256SUMS").read_text())
+        self.assertTrue((self.root / "build/firmware.tar.gz").exists())
+
+    def test_counters(self):
+        reports = self.build("counters")
+        self.assertIn("--profile.data", (self.job / "flags").read_text())
+        self.assertEqual(len(list(reports.rglob("flint_npu_csynth.rpt"))), 2)
+
+    def test_upload_includes_report_collector(self):
+        shutil.copytree("hw/hls", self.root / "hw/hls")
+        shutil.copytree("scripts/vitis", self.root / "scripts/vitis")
+        tool(self.root / "bin/ssh", 'mkdir staged && tar -xzf - -C staged')
+        env = dict(self.env, VITIS_SETTINGS="/settings", PLATFORM="/platform", DEVICE_TREE_REPO="/dtg")
+        subprocess.run(["./scripts/flint.sh", "hls-build"], cwd=self.root, env=env, check=True)
+        self.assertTrue((self.root / "staged/scripts/vitis/reports.py").is_file())
+
+    def test_failed_build(self):
+        good = self.root / "build/reports"
+        good.mkdir(parents=True)
+        (good / "summary.txt").write_text("last good build")
+        for stage in ("compile", "missing", "link", "route"):
+            with self.subTest(stage=stage):
+                shutil.rmtree(self.job / "build", ignore_errors=True)
+                shutil.rmtree(self.job / "result", ignore_errors=True)
+                reports = self.build(fail=stage)
+                self.assertTrue((reports / "build.log").is_file())
+                self.assertTrue((self.root / "build/.hls-pending").exists())
+                self.assertFalse((self.root / "build/firmware.tar.gz").exists())
+                self.assertEqual((good / "summary.txt").read_text(), "last good build")
+                if stage == "route":
+                    self.assertIn("| DSPs |", (reports / "summary.txt").read_text())

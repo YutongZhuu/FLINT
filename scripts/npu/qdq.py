@@ -8,8 +8,12 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto as T, helper, numpy_helper
 
-DOMAIN = "ai.flint"
-CALL = "flint_conv_i8"
+FLINT_DOMAIN = "flint"
+CONV_I8 = "conv_i8"
+
+
+def is_flint_conv(node):
+    return node.domain == FLINT_DOMAIN and node.op_type == CONV_I8
 
 
 @dataclass
@@ -120,7 +124,7 @@ def lower_convs(graph, types, params):
                 min(n, c, h, width, m, oh, ow) < 1 or params[b].shape != (m,)):
             raise ValueError(f"unsupported convolution at {node.name}")
         layers.append(Layer(operands, y, (left, top, sh, sw)))
-        nodes.append(helper.make_node(CALL, operands, [y], domain=DOMAIN, name=node.name))
+        nodes.append(helper.make_node(CONV_I8, operands, [y], domain=FLINT_DOMAIN, name=node.name))
 
     # Keep graph outputs and every live CPU path, including residuals and taps.
     live = set(outputs)
@@ -134,7 +138,7 @@ def lower_convs(graph, types, params):
             live.update(node.input)
     del graph.node[:]
     graph.node.extend(reversed(kept))
-    if len(layers) != sum(n.domain == DOMAIN for n in graph.node):
+    if len(layers) != sum(is_flint_conv(n) for n in graph.node):
         raise ValueError("unreachable convolution in graph")
     return layers
 
@@ -156,7 +160,7 @@ def lower_silu(model, layers, params, types):
         return None
 
     matches, nodes, constants = [], [], set()
-    calls = [n for n in graph.node if n.domain == DOMAIN]
+    calls = [n for n in graph.node if is_flint_conv(n)]
     for call, layer in zip(calls, layers):
         dq = only(layer.result, "DequantizeLinear")
         if dq is None or list(dq.input) != [layer.result, *layer.operands[9:11]]:
@@ -201,14 +205,19 @@ def lower_silu(model, layers, params, types):
 
 def lower_mac_graph(model):
     """Normalize the quantized graph before command selection."""
+    if (any(opset.domain == FLINT_DOMAIN for opset in model.opset_import) or
+            any(n.domain == FLINT_DOMAIN for n in model.graph.node)):
+        raise ValueError(f"reserved compiler domain {FLINT_DOMAIN}")
     model = quantize_routes(model)
     graph = model.graph
     params = {t.name: numpy_helper.to_array(t) for t in graph.initializer}
-    if any(v.name in params for v in graph.input) or any(n.domain == DOMAIN for n in graph.node):
+    if any(v.name in params for v in graph.input):
         raise ValueError("expected the original graph with immutable initializers")
     types = {v.name: (v.type.tensor_type.elem_type,
                       tuple(d.dim_value for d in v.type.tensor_type.shape.dim))
              for v in [*graph.input, *graph.value_info, *graph.output]}
     layers = lower_convs(graph, types, params)
     lower_silu(model, layers, params, types)
+    if layers:
+        model.opset_import.append(helper.make_opsetid(FLINT_DOMAIN, 1))
     return model, layers, types, params

@@ -9,17 +9,17 @@ dtbo_input=$2
 output_dir=$3
 
 if [[ ! "$app_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-  echo "error: invalid KV260_APP_NAME: $app_name" >&2
+  echo "FLINT_ERROR stage=package invalid KV260_APP_NAME: $app_name" >&2
   exit 2
 fi
 
 if [ ! -f "$xclbin_input" ]; then
-  echo "error: xclbin not found: $xclbin_input" >&2
+  echo "FLINT_ERROR stage=package xclbin not found: $xclbin_input" >&2
   exit 2
 fi
 
 if [ ! -s "$dtbo_input" ]; then
-  echo "error: missing DTBO $dtbo_input" >&2
+  echo "FLINT_ERROR stage=package missing DTBO $dtbo_input" >&2
   exit 2
 fi
 
@@ -40,12 +40,12 @@ firmware_name=$(sed -n \
   "$dtbo_dts")
 expected_firmware_name=$app_name.bit.bin
 if [ -z "$firmware_name" ]; then
-  echo "error: DTBO has no firmware-name property: $dtbo_input" >&2
+  echo "FLINT_ERROR stage=package DTBO has no firmware-name property: $dtbo_input" >&2
   exit 2
 fi
 if [ "$firmware_name" != "$expected_firmware_name" ]; then
   cat >&2 <<EOF
-error: DTBO firmware-name does not match this firmware application.
+FLINT_ERROR stage=package DTBO firmware-name does not match this firmware application.
   expected: $expected_firmware_name
   actual:   $firmware_name
   DTBO:     $dtbo_input
@@ -70,14 +70,14 @@ awk '
   }
 ' "$xclbin_info" >"$accelerator_map"
 if [ ! -s "$accelerator_map" ]; then
-  echo "error: xclbin contains no compute-unit instance/address metadata" >&2
+  echo "FLINT_ERROR stage=package xclbin contains no compute-unit instance/address metadata" >&2
   exit 2
 fi
 
 while read -r instance address; do
   if [[ ! "$instance" =~ ^[A-Za-z0-9_]+$ ]] ||
       [[ ! "$address" =~ ^0[xX][0-9A-Fa-f]+$ ]]; then
-    echo "error: malformed xclbin compute-unit metadata: $instance $address" \
+    echo "FLINT_ERROR stage=package malformed xclbin compute-unit metadata: $instance $address" \
       >&2
     exit 2
   fi
@@ -100,7 +100,7 @@ while read -r instance address; do
   if [[ -z "$symbol_path" ]] ||
       [[ "$symbol_path" != *@"$normalized_address" ]]; then
     cat >&2 <<EOF
-error: DTBO does not contain the xclbin compute-unit address mapping.
+FLINT_ERROR stage=package DTBO does not contain the xclbin compute-unit address mapping.
   instance: $instance
   address:  $address
   xclbin:   $xclbin_input
@@ -167,7 +167,7 @@ EOF
     END { exit(found ? 0 : 1) }
   ' "$dtbo_dts"; then
     cat >&2 <<EOF
-error: DTBO compute-unit node has no matching control-address reg property.
+FLINT_ERROR stage=package DTBO compute-unit node has no matching control-address reg property.
   instance: $instance
   node:     $node_name@$normalized_address
   address:  $address
@@ -197,7 +197,7 @@ mkdir -p "$output_dir"
 
 generated_bit_bin=$raw_bit.bin
 if [ ! -s "$generated_bit_bin" ]; then
-  echo "error: bootgen did not produce $generated_bit_bin" >&2
+  echo "FLINT_ERROR stage=package bootgen did not produce $generated_bit_bin" >&2
   exit 1
 fi
 cp "$generated_bit_bin" "$output_dir/$app_name.bit.bin"
@@ -216,5 +216,7 @@ cat >"$output_dir/shell.json" <<'EOF'
 }
 EOF
 
-echo "[done] Kria firmware bundle:"
-find "$output_dir" -maxdepth 1 -type f -print | sort
+printf 'FLINT_OUTPUT stage=package path=%q\n' "$output_dir"
+for file in "$output_dir"/*; do
+  if [[ -f $file ]]; then printf 'FLINT_ARTIFACT stage=package path=%q\n' "$file"; fi
+done

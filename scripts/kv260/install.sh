@@ -16,4 +16,5 @@ sudo mv "$stage" "$root/flint"
 trap - EXIT
 sudo xmutil loadapp flint
 sudo xmutil listapps
+echo "FLINT_INFO stage=hls-deploy Activated firmware."
 xbutil examine

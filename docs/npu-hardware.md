@@ -36,10 +36,22 @@ then retrieve the reports.
 make hls-build build hls-logs hls-fetch
 ```
 
-Inspect `build/reports/flint_npu_csynth.rpt`, the function reports in
-`build/reports/flint_npu/`, routed timing and utilization. Check the
-`MacLoop` initiation interval, AXI burst inference, URAM mapping and any
-port conflicts in the vector loops. The default requests two CUs, each
+Start with `build/reports/summary.txt`. The build records estimated clock
+period, loop initiation intervals and latency when Vitis supplies XML,
+the `MacLoop` table row, and counts of relevant compiler warning lines.
+These counts can overlap. Inspect `compile.log` and the HLS reports for
+the causes of port conflicts, missed AXI bursts or an initiation interval
+above one. An unknown loop latency can result from a variable trip count.
+
+| File under `build/reports/` | What to inspect |
+| --- | --- |
+| `flint_npu_csynth.rpt`, `csynth.rpt` when emitted | Top-level [HLS estimates and resource bindings](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/Synthesis-Summary) |
+| `flint_npu/` | Function reports, loop details, storage mappings and available HLS logs |
+| `timing_summary.rpt`, `clocks.rpt` | Routed setup and hold slack and clock constraints |
+| `utilization.rpt`, `utilization_hierarchical.rpt`, `power.rpt` | Routed resource use, hierarchy and estimated power |
+| `compile.log`, `link.log`, `route.log` | Full output from each completed tool invocation |
+
+The default requests two CUs, each
 with 256 KiB of shared activation and constant storage, in addition to the
 MAC's weight, line and accumulator buffers. If routing is tight, try
 `make hls-build CUS=1`. A larger single-CU experiment uses

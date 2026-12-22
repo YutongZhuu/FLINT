@@ -13,16 +13,16 @@ def check_detections(reference, actual, min_iou):
 
     expected, _, boxes = detections(reference)
     classes, _, candidates = detections(actual)
-    print(f"detections_expected={len(expected)} detections_actual={len(classes)}")
+    print(f"FLINT_DETECTIONS expected={len(expected)} count={len(classes)}")
     if len(classes) != len(expected):
-        raise SystemExit("post-NMS detection count mismatch")
+        raise SystemExit("FLINT_ERROR stage=compare post-NMS detection count mismatch")
     # Match high-confidence references first, using each candidate only once.
     available = np.ones(len(classes), dtype=bool)
     for cls, box in zip(expected, boxes):
         ids = np.flatnonzero(available & (classes == cls))
         overlaps = iou(box, candidates[ids])
         if not np.any(overlaps >= min_iou):
-            raise SystemExit(f"no matching class {cls} detection at IoU >= {min_iou}")
+            raise SystemExit(f"FLINT_ERROR stage=compare no matching class {cls} detection at IoU >= {min_iou}")
         available[ids[overlaps.argmax()]] = False
 
 
@@ -70,7 +70,7 @@ def main():
     actual = np.fromfile(args.actual, dtype=np.float32)
 
     if not np.isfinite(actual).all() or not np.isfinite(reference).all():
-        raise SystemExit("all_finite=False (nonfinite actual or reference output)")
+        raise SystemExit("FLINT_ERROR stage=compare nonfinite actual or reference output")
     if args.reference_output:
         reference.tofile(args.reference_output)
     reference = reference.reshape(-1)
@@ -78,26 +78,24 @@ def main():
     max_abs = difference.max()
     rmse = np.sqrt(np.mean(difference ** 2))
     worst = int(np.argmax(difference))
-    print(f"output_shape={session.get_outputs()[0].shape}")
-    print(f"elements={actual.size}")
-    print("all_finite=True")
-    print(f"max_abs={max_abs:.9g}")
-    print(f"mean_abs={difference.mean():.9g}")
-    print(f"rmse={rmse:.9g}")
-    print(f"exact_percent={100 * np.mean(actual == reference):.6f}")
+    output_shape = "x".join(map(str, session.get_outputs()[0].shape))
+    print(f"FLINT_COMPARE output_shape={output_shape} elements={actual.size} all_finite=true "
+          f"max_abs={max_abs:.9g} mean_abs={difference.mean():.9g} rmse={rmse:.9g} "
+          f"exact_percent={100 * np.mean(actual == reference):.6f}")
     for tolerance in (1e-4, 1e-3, 1e-2):
         percent = 100 * np.mean(difference <= tolerance)
-        print(f"within_{tolerance:g}_percent={percent:.6f}")
+        print(f"FLINT_TOLERANCE max_abs={tolerance:g} within_percent={percent:.6f}")
     print(
-        f"worst_index={worst} actual={actual[worst]:.9g} "
+        f"FLINT_WORST index={worst} actual={actual[worst]:.9g} "
         f"reference={reference[worst]:.9g}"
     )
     if args.max_abs is not None and max_abs > args.max_abs:
-        raise SystemExit(f"max_abs exceeds {args.max_abs}")
+        raise SystemExit(f"FLINT_ERROR stage=compare max_abs exceeds {args.max_abs}")
     if args.max_rmse is not None and rmse > args.max_rmse:
-        raise SystemExit(f"rmse exceeds {args.max_rmse}")
+        raise SystemExit(f"FLINT_ERROR stage=compare rmse exceeds {args.max_rmse}")
     if args.min_detection_iou is not None:
         check_detections(reference, actual, args.min_detection_iou)
+    print("FLINT_VERIFY stage=compare status=pass")
 
 
 if __name__ == "__main__":
