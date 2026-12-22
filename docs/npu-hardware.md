@@ -56,6 +56,8 @@ with 256 KiB of shared activation and constant storage, in addition to the
 MAC's weight, line and accumulator buffers. If routing is tight, try
 `make hls-build CUS=1`. A larger single-CU experiment uses
 `SRAM_KIB=512 CUS=1`. Each new build replaces the previous remote job.
+For a timing failure with a compiled kernel, [retry implementation](workflow.md#retry-timing-closure)
+with `make hls-relink` before changing the kernel clock or CU count.
 
 **Deployment interrupts anyone using the FPGA.** Once the build is ready,
 install the image and test both the baseline and the pinned schedule.

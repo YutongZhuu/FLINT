@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
 
-workflow := hls-build hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
+workflow := hls-build hls-relink hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
 inference := run-local run probe benchmark profile
 .PHONY: help build test simulate sim-sweep profile-suite $(inference) $(workflow)
 
@@ -15,6 +15,7 @@ help:
 	  'Set SSH hosts and Vitis paths in .env (see .env.example).' \
 	  'make sysroot-jammy   Fetch the Ubuntu arm64 sysroot' \
 	  'make hls-build       Start Vitis firmware build (SRAM_KIB=256 CUS=2)' \
+	  'make hls-relink      Retry implementation with the last matching kernel (VITIS_STRATEGY=...)' \
 	  'make build           Compile the FLNT program, host endpoints and Arm XRT runner' \
 	  'make hls-logs        Follow the Vitis job until it finishes' \
 	  'make hls-fetch       Download firmware and reports, or diagnostics after a failed build' \

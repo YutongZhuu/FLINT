@@ -80,7 +80,9 @@ build with XRT counters disabled. `make hls-fetch` prints the summary and
 saves it as `build/reports/summary.txt`. If the job fails, run
 `make hls-fetch` separately before starting another build. It saves the
 available reports and build log under `build/failed-reports/`, exits with
-an error and keeps deployment blocked until a successful fetch.
+an error and keeps deployment blocked until a successful fetch. If Vitis
+emits `dr_timing_summary.rpt` on link failure, the fetch saves it as
+`timing_summary.rpt` and the summary identifies any clocks that missed setup.
 
 Review routed timing, utilization, inferred AXI bursts and the MAC loop
 interval using the [hardware notes](npu-hardware.md). **Deployment
@@ -104,6 +106,35 @@ make run IMAGE=path/to/photo.jpg
   runner, program and inputs in a temporary directory. The directory is
   removed on exit. Updating software requires only `make build`.
   Result directories are described in [Compilation and inference](build.md).
+
+### Retry timing closure
+
+After fetching a failed link, keep the same Vitis host, paths, build settings
+and kernel sources. Use `hls-relink` to skip HLS compilation and try a fresh
+Vivado implementation. For the one-CU 200 MHz counter build, run
+
+```sh
+make hls-relink hls-logs hls-fetch CUS=1 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters
+```
+
+The retry defaults to `Performance_ExplorePostRoutePhysOpt`. A regular
+`hls-build` keeps the tool default. Set `VITIS_STRATEGY` on either target to
+choose a [Vivado implementation strategy](https://docs.amd.com/r/2024.2-English/ug904-vivado-implementation/Implementation-Strategy-Descriptions)
+or use `VITIS_STRATEGY=default` for the tool default. Check the action and
+strategy in `FLINT_BUILD`. A retry reuses only the compiled kernel and
+synthesis reports from the last remote job. Linking, timing checks and
+firmware packaging run again. Fetch any diagnostics before the next attempt.
+
+If the previous kernel is unavailable or incompatible, the retry stops
+before replacing the job. For a fresh build with the same timing strategy
+and a matching runner, run
+
+```sh
+make hls-build build hls-logs hls-fetch CUS=1 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters VITIS_STRATEGY=Performance_ExplorePostRoutePhysOpt
+```
+
+Use a fresh build after changing the Vitis installation or platform files
+in place. The retry checks their configured paths.
 
 ## Configuration
 
@@ -175,8 +206,9 @@ Trace firmware uses two launches per CU to limit trace volume.
 
 Check the `m_axi_gmem0` READ row in each XRT section. To estimate program
 port bytes per frame, multiply the transfer count by the reported average
-size in KB and by 1,000, then divide by eight. The average size can be
-rounded. The top-transfer table can select a different port between runs.
+size in KB and by 1,000, then divide by the expected launches per active
+CU shown in that section (eight for counters, two for trace). The average
+size can be rounded. The top-transfer table can select a different port between runs.
 Compare host latency separately from these port measurements.
 
 The report labels modeled DDR traffic and includes selected XRT summary
