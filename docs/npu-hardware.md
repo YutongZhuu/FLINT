@@ -153,7 +153,7 @@ make probe SIM_ARGS='--order chain --pin 16'
 The [runner](../driver/npu_runner.cpp) probes the image and its intensity
 inverse in sequence. On dual-CU firmware it submits a frame to each CU
 before waiting, swaps frames on the second round and checks that both
-CUs agree. On the pinned schedule, expect 16,060
+CUs agree. On the pinned schedule, expect 15,804
 bytes loaded per CU on the first frame and zero on the second. The Mac
 checks both sets of raw heads against the simulator and compares decoded
 predictions against the original model. See [build outputs](build.md).
