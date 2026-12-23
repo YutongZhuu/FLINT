@@ -36,13 +36,14 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
     auto now = [&] { return Ms(Clock::now() - epoch).count(); };
     struct Frame {
       unsigned first, id, waiting;
-      double arrival, start, ready;
+      double arrival, requested, start, ready;
       Image image;
     };
     auto available = [&](double time, unsigned first) {
       return unsigned(std::clamp(time / period, double(first), double(runs - 1)));
     };
     auto take = [&](unsigned first, unsigned wake) {
+      const double requested = now();
       if (period)
         std::this_thread::sleep_until(epoch + std::chrono::milliseconds(int64_t(wake) * period));
       const double start = now();
@@ -50,7 +51,7 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
       const unsigned id = mode == "latest" ? newest : first;
       auto image = prepare(id);
       return Frame{first, id, newest - first, period ? double(id) * period : start,
-                   start, now(), std::move(image)};
+                   requested, start, now(), std::move(image)};
     };
     auto pending = std::async(policy, take, 0U, 0U);
     std::future<void> output;
@@ -66,10 +67,11 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
         ++refreshed;
       }
       if (frame.id + 1 < runs) {
-        // Target the newest arrival by completion. Start earlier when
-        // the resize takes more than one camera period.
+        // Allow for both wake-up delay and resize time. An already
+        // queued frame could only be prepared after we requested it.
         const auto next = frame.id + 1;
-        const double lead = std::max(0., frame.ready - frame.start - period);
+        const double due = std::max(frame.arrival, frame.requested);
+        const double lead = std::max(0., frame.ready - due - period);
         const auto wake = skipAhead ? available(now() + fastest - lead, next) : next;
         pending = std::async(policy, take, next, wake);
       }
