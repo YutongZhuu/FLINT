@@ -295,11 +295,11 @@ module {
     def test_program_digests(self):
         # FLNT v1 programs for the checked-in model, including DDR placement.
         for options, digest in [
-                ((256, 64), "d7ddfb8f52e998181a7b24e011d3e9f0111c46d4bbfbbce47f7524b7e8aea5e3"),
+                ((256, 64), "7b2d35cccd51be76e91115f6024db31a2ad3df3ae1c557e33c1970216ce02c87"),
                 ((256, 64, "chain", True, "first", 16),
-                 "459dcfb64a2d6c72f137308f92b1550300053c6289a1fe92ee71e35334430298"),
+                 "bdbdfe8724c524e1207889f3c8978bbc9a1558ba155657baf42902af964e6640"),
                 ((128, 8, "graph", False, "reuse"),
-                 "318fe49de7b5ac906b8869bd2d68511147870f298e669f0de43cda79439b4c43")]:
+                 "503b04cca72cafbfa10fb341ae0f6726ba6debc3c612539c6b7bbee7863d70c2")]:
             with self.subTest(options=options):
                 data = compile_graph(self.graph, *options).data
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)

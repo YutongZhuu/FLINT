@@ -34,7 +34,8 @@ See `make help` for the full list.
 
 The [200 MHz single-CU build](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
 passed both board probes and reached 5.399 FPS with the default untiled
-schedule. This measures prepared INT8 input through dense head readback.
+schedule. That run used the earlier INT8 weights and measured prepared
+INT8 input through dense head readback.
 
 Complete the [one-time setup](docs/workflow.md#one-time-setup).
 Trusted board administrators can optionally run
