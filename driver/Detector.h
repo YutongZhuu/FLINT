@@ -8,7 +8,6 @@ namespace flint {
 struct Image {
   int width, height, left, top;
   float scale;
-  std::vector<int8_t> pixels; // quantized CHW
 };
 
 struct Detection {
@@ -20,7 +19,7 @@ struct Detection {
 
 class Detector {
   int width, height;
-  uint32_t offsets[3];
+  uint32_t inputOffset, offsets[3];
   int8_t quantize[256];
   struct Head {
     float probability[256], size[3][2][256];
@@ -29,7 +28,7 @@ class Detector {
 
 public:
   Detector(const char *path, Region input, const std::vector<Region> &outputs);
-  Image prepare(const char *path) const;
+  Image prepare(const char *path, int8_t *arena) const;
   std::vector<Detection> decode(const Image &image, const int8_t *arena, float threshold = .25f) const;
   void report(const std::vector<Detection> &boxes) const;
 };
