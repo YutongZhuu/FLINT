@@ -11,6 +11,10 @@ CONV_PARAMS = Struct("<iiiIf")  # x zero, w zero, y zero, SiLU flag, multiplier
 ADD_PARAMS = Struct("<iI256i")  # signed multiplier, right shift, per-code bias
 MAGIC = b"FLNT"
 VERSION = 1
+# FLNT limits shared with hw/hls/Npu.h, independent of the configured SRAM.
+MAX_OUTPUTS = 16
+MAX_WIDTH = 1024
+LINE_DEPTH = 1024
 
 
 class Op(IntEnum):
@@ -54,8 +58,8 @@ class Buffer:
 
     def check(self, sram, ddr):
         limit = sram if self.addr & SRAM else ddr
-        if (min(self.shape) <= 0 or self.plane < self.h * self.w or
-                self.end > limit or self.offset % 4 or self.plane % 4):
+        if (min(self.shape) <= 0 or max(self.shape) > 65535 or self.plane < self.h * self.w or
+                self.end > limit or self.offset % 4 or self.plane % 4 or self.h * self.w % 4):
             raise ValueError(f"invalid or out-of-range buffer {self}")
 
     def overlaps(self, other):
@@ -154,14 +158,20 @@ class Command:
             raise ValueError("overlapping input and output")
         if self.params % 4 or self.params + self.constant_bytes(constants) > len(constants):
             raise ValueError("invalid constant range")
+        if self.op in (Op.MAXPOOL, Op.RESIZE) and (self.w > MAX_WIDTH or self.w % 4):
+            raise ValueError("invalid vector row width")
         if self.op == Op.CONV:
+            # Three rows per four input channels, or three pairs per stem channel.
+            lines = 3 * (self.c if self.k == 6 else self.c // 4)
             if (self.k not in (1, 3, 6) or self.stride not in (1, 2) or
-                    self.left >= self.k or self.top >= self.k or self.weights % 4 or
-                    self.c > 512 or self.m > 65535 or
+                    self.left >= self.k or self.top >= self.k or self.c > 512 or
+                    max(self.h, self.w, self.oh, self.ow) > 32767 or
+                    (self.k != 6 and self.c % 4) or
                     (self.k == 1 and (self.stride != 1 or (self.h, self.w) != (self.oh, self.ow))) or
-                    (self.k == 3 and (self.c > 128 or self.c % 4)) or
+                    (self.k == 3 and self.c > 128) or
                     (self.k == 6 and self.c > 4) or
-                    (self.k != 1 and (self.w % 4 or self.ow % 4)) or
+                    (self.k != 1 and (self.w % 4 or self.ow % 4 or
+                                      lines * ((self.w + 7) // 8) > LINE_DEPTH)) or
                     (self.oh - 1) * self.stride >= self.h + self.top or
                     (self.ow - 1) * self.stride >= self.w + self.left or
                     (self.oh - 1) * self.stride + self.k < self.h + self.top):
@@ -203,8 +213,9 @@ class Program:
 
     def check(self):
         if not (0 <= self.resident <= min(self.sram, len(self.constants)) and
-                self.resident % 4 == 0 and 0 <= self.sram < SRAM and 0 < self.ddr < SRAM and
-                self.outputs and self.commands):
+                (self.sram | self.ddr | self.resident | len(self.constants)) % 4 == 0 and
+                0 <= self.sram < SRAM and 0 < self.ddr < SRAM and
+                1 <= len(self.outputs) <= MAX_OUTPUTS and self.commands):
             raise ValueError("invalid program dimensions")
         for buf in (self.image, *self.outputs):
             if buf.addr & SRAM or buf.pitch:
