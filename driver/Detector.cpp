@@ -95,7 +95,8 @@ Image Detector::prepare(const char *path) const {
   const int nw = std::max(1, int(std::nearbyint(w * scale)));
   const int nh = std::max(1, int(std::nearbyint(h * scale)));
   Image image{w, h, (width - nw) / 2, (height - nh) / 2, float(scale), {}};
-  image.pixels.assign(3 * width * height, quantize[114]);
+  const int plane = width * height;
+  image.pixels.assign(3 * plane, quantize[114]);
   // The bundled table subtracts 128. Selecting that path outside the
   // pixel loop lets the Arm compiler vectorize all three channels.
   bool centered = true;
@@ -106,7 +107,7 @@ Image Detector::prepare(const char *path) const {
     auto store = [&](auto encode) {
       for (int x = 0; x < nw; ++x)
         for (int c = 0; c < 3; ++c)
-          dst[c * width * height + x] = encode(sample(c, x));
+          dst[c * plane + x] = encode(sample(c, x));
     };
     if (centered)
       store([](int v) { return v - 128; });
@@ -126,22 +127,26 @@ Image Detector::prepare(const char *path) const {
     return image;
   }
   const auto horizontal = filters(w, nw), vertical = filters(h, nh);
+  const int step = nw > 2 && w % nw == 0 ? w / nw : 0;
+  // At integer reductions every interior column has column 1's filter.
+  // Pair equal weights before multiplying. Odd steps have a single
+  // center tap and a trailing zero, so reflect one position earlier.
   // Rounding each normalized tap adds at most 0.5. At the 16,384-pixel
   // limit, 255 * (Unit + 8192) + Unit/2 < 256 * Unit in either pass.
-  auto resizeRow = [&](uint8_t *dst, int taps) {
-    for (int x = 0; x < nw; ++x) {
-      const auto *src = row.data() + horizontal.first[x] * 3;
-      unsigned r = Unit / 2, g = Unit / 2, b = Unit / 2;
+  auto resizeRow = [&](uint8_t *dst, int taps, bool paired = false, int stride = 1) {
+    const int edge = paired ? 1 : 0;
+    for (int x = edge; x < nw - edge; x += stride) {
+      const int first = paired ? x * taps - taps / 2 : horizontal.first[x];
+      const auto *src = row.data() + 3 * first;
+      const auto *weights = horizontal.taps.data() + (paired ? 2 * taps : x * taps);
+      unsigned sum[3] = {Unit / 2, Unit / 2, Unit / 2};
       for (int j = 0; j < taps; ++j) {
-        const unsigned tap = horizontal.taps[x * taps + j];
-        r += src[0] * tap;
-        g += src[1] * tap;
-        b += src[2] * tap;
-        src += 3;
+        const int k = paired ? 2 * taps - 1 - (taps & 1) - j : j;
+        for (int c = 0; c < 3; ++c)
+          sum[c] += (src[3 * j + c] + (k == j ? 0 : src[3 * k + c])) * weights[j];
       }
-      dst[x] = r / Unit;
-      dst[nw + x] = g / Unit;
-      dst[nw * 2 + x] = b / Unit;
+      for (int c = 0; c < 3; ++c)
+        dst[c * nw + x] = sum[c] / Unit;
     }
   };
   // Each source row is read once. Keep just the rows covered by a vertical filter.
@@ -158,8 +163,18 @@ Image Detector::prepare(const char *path) const {
       auto *src = resized.data() + (source % window) * nw * 3;
       if (source == next) {
         readRow();
-        // Let the compiler unroll upsampling and common 720p/1080p filters.
-        if (horizontal.width == 2)
+        // Keep clipped endpoints separate and unroll common camera ratios.
+        if (step == 2 || step == 3 || step == 4 || step == 6) {
+          resizeRow(src, horizontal.width, false, nw - 1);
+          if (step == 2)
+            resizeRow(src, 2, true);
+          else if (step == 3)
+            resizeRow(src, 3, true);
+          else if (step == 4)
+            resizeRow(src, 4, true);
+          else
+            resizeRow(src, 6, true);
+        } else if (horizontal.width == 2)
           resizeRow(src, 2);
         else if (horizontal.width == 4)
           resizeRow(src, 4);
