@@ -161,8 +161,11 @@ make hls-deploy health
 make probe SIM_ARGS='--kib 512 --order chain --policy reuse --rows 32'
 ```
 
-`make build` defaults to untiled inference. To enable row tiling, use
-`make build SIM_ARGS='--rows 64'`. On `run`, `probe`, `stream`,
+`make build` defaults to untiled inference. Tiling, `profile-suite` and
+`tile-suite` need firmware built with convolution channel strides.
+The [verified untiled bitstream](npu-hardware.md#verified-kv260-configuration)
+rejects those commands with `BadGeometry`. To enable tiling after updating
+firmware, use `make build SIM_ARGS='--rows 64'`. On `run`, `probe`, `stream`,
 `benchmark` or `profile`, `SIM_ARGS` compiles a temporary replacement from compiler
 defaults plus the supplied arguments. Use `--kib 512` explicitly for a
 512 KiB override. A smaller program also runs on larger hardware. Firmware

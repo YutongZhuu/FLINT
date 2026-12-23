@@ -47,7 +47,8 @@ def LoadOp : Instruction<"load", (ins I64Attr:$srcPitch)>;
 def StoreOp : Instruction<"store", (ins I64Attr:$dstPitch)>;
 def CopyOp : Instruction<"copy", (ins I64Attr:$srcPitch, I64Attr:$dstPitch)>;
 def ConvolveOp : Instruction<"conv", (ins DenseI64ArrayAttr:$outputShape,
-    I64Attr:$kernel, I64Attr:$stride, I64Attr:$left, I64Attr:$top, I64Attr:$params)>;
+    I64Attr:$kernel, I64Attr:$stride, I64Attr:$left, I64Attr:$top, I64Attr:$params,
+    I64Attr:$srcPitch, I64Attr:$dstPitch)>;
 def LookupOp : Instruction<"map", (ins I64Attr:$params)>;
 def ResidualOp : Instruction<"add", (ins I64Attr:$rhs, I64Attr:$params)>;
 def MaxPoolOp : Instruction<"maxpool", (ins)>;

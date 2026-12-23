@@ -79,6 +79,12 @@ class TestMachine(unittest.TestCase):
         self.assertEqual(reads(replace(copy, c=2, w=32, b=64)), 2)
         self.assertEqual(reads(replace(copy, op=Op.STORE, a=SRAM)), 0)
         self.assertEqual(machine.measure(self.program)["gmem1_reads"], 4)
+        # Each successive channel starts four bytes earlier in its page.
+        # The last three 16-byte rows cross a page boundary.
+        tile = Command(Op.CONV, 0, 16384, 4, 1, 16, m=1, oh=1, ow=16,
+                       k=3, stride=1, left=1, top=1, pitch=4092)
+        params = CONV_PARAMS.pack(0, 0, 0, 0, 1) + bytes(tile.weights + 4)
+        self.assertEqual(machine.traffic(tile, params)["gmem1_reads"], 7)
 
     def test_invalid_accesses(self):
         p = self.program
@@ -231,11 +237,11 @@ module {
     def test_program_digests(self):
         # FLNT v1 programs for the checked-in model, including DDR placement.
         for options, digest in [
-                ((256, 64), "e2a2a3786bc459bc6b2ccf6e2513ab768b133edc40ac15dd73a0b44662404025"),
+                ((256, 64), "e4e24c9a1dd34c7f520d5be113fc95007b8c4eeb63c6fad99a504e86b8be8abc"),
                 ((256, 64, "chain", True, "first", 16),
-                 "984804ce5f3b198c50bc0ff5a43b2630d56658ec94707b59836859223b78f455"),
+                 "2fc1b610a52470fb625515b986caf811c3b4c610b537b43b6344a58d93c32f64"),
                 ((128, 8, "graph", False, "reuse"),
-                 "479835bc3a2c4414082895c7f7e1b46b80aaa1ef43dfa8923bbfda9c7e5be64d")]:
+                 "81a2344bd9667f6c49c645f402503200f0b86c51798915a66f68a430e70d71ad")]:
             with self.subTest(options=options):
                 data = compile_graph(self.graph, *options).data
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
@@ -270,6 +276,8 @@ module {
     def test_native_tiled(self):
         plan = compile_graph(self.graph, 256, 64)
         self.assertTrue(plan.tiled)
+        self.assertFalse(any(c.op in (Op.LOAD, Op.STORE, Op.COPY) for c in plan.program.commands))
+        self.assertEqual(len(plan.program.commands), 106)
         native = NativeMAC()
         with patch.object(machine, "conv", native):
             self.ref.check(plan.data, self.image)
@@ -311,7 +319,7 @@ module {
         self.assertLess(tiled["ddr_total"], whole["ddr_total"])
         self.assertGreater(tiled["macs"], whole["macs"])
         self.assertGreater(tiled["constants"], whole["constants"])
-        self.assertEqual((whole["gmem1_reads"], tiled["gmem1_reads"]), (153856, 133148))
+        self.assertEqual((whole["gmem1_reads"], tiled["gmem1_reads"]), (153856, 132738))
 
     def test_window_reuse(self):
         plan = compile_graph(self.graph, 256, order="chain", policy="reuse")
@@ -328,6 +336,9 @@ module {
         stats = machine.measure(plan.program)
         self.assertLess(stats["ddr_total"], machine.measure(base)["ddr_total"])
         self.assertEqual(stats["gmem1_reads"], 100248)
+        # Two-row tiles at the small fork would issue more DDR reads.
+        tiled = compile_graph(self.graph, 256, 64, "chain", True, "reuse")
+        self.assertEqual([n for _, n in tiled.tiled], [7, 3, 4])
 
     def test_resident_constants(self):
         plan = compile_graph(self.graph, 256, 64, order="chain", pin=16)

@@ -10,6 +10,7 @@ struct Case {
   const char *name;
   unsigned c, m, h, w, k, stride, pad, oh, ow;
   bool local;
+  bool pitched = false;
 };
 
 // Keep the original four transactions in order for comparison with a36b22a.
@@ -31,6 +32,7 @@ static const Case diagnose[] = {
     {"local", 8, 16, 1, 16, 1, 1, 0, 1, 16, true},
     {"stem-ddr", 3, 16, 4, 640, 6, 2, 2, 1, 320, false},
     {"stem-sram", 3, 16, 4, 640, 6, 2, 2, 1, 320, true},
+    {"pitched", 8, 33, 2, 132, 1, 1, 0, 2, 132, false, true},
     full[0],
 };
 
@@ -41,7 +43,7 @@ static unsigned pixel(const Case &t, unsigned index) {
 }
 
 static int run(const Case &t) {
-  const unsigned n = t.local ? 3 : 1;
+  const unsigned n = t.local ? 3 : t.pitched ? 2 : 1;
   const unsigned addr = t.local ? Local : 0;
   const unsigned dst = t.c * t.h * t.w;
   const unsigned outputs = t.m * t.oh * t.ow;
@@ -59,14 +61,22 @@ static int run(const Case &t) {
   const uint32_t load[16] = {Load, 0, addr, t.c, t.h, t.w};
   const uint32_t store[16] = {Store, addr + dst, dst, t.m, t.oh, t.ow};
   const uint32_t copy[16] = {Copy, 0, dst, t.c, t.h, t.w};
-  const uint32_t conv[16] = {Conv, addr, addr + dst, t.c, t.h, t.w, 0, t.m, t.oh, t.ow,
-                             t.k, t.stride, t.pad, t.pad};
+  // Split the two-row pointwise case into two independent row tiles.
+  const uint32_t conv[16] = {Conv, addr, addr + dst, t.c, t.pitched ? 1 : t.h, t.w,
+      t.pitched ? t.oh * t.ow : 0, t.m, t.pitched ? 1 : t.oh, t.ow,
+      t.k, t.stride, t.pad, t.pad, 0, t.pitched ? t.h * t.w : 0};
   for (unsigned i = 0; i < 16; ++i) {
     if (t.local) {
       raw[16 + i] = load[i];
       raw[48 + i] = store[i];
     }
     raw[(t.local ? 32 : 16) + i] = t.k ? conv[i] : copy[i];
+    if (t.pitched)
+      raw[32 + i] = conv[i];
+  }
+  if (t.pitched) {
+    raw[32 + 1] += t.w;
+    raw[32 + 2] += t.ow;
   }
   // Unit weights. Eight identical input planes scale exactly by 1/8.
   // The cropped stem has three planes of ones and uses unit scale.

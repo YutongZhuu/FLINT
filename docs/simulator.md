@@ -62,19 +62,19 @@ The existing MAC weight, line and accumulator buffers are separate.
 | SRAM (KiB) | Whole tensors | With tiling allowed | Order | Placement | Row cap |
 | ---: | ---: | ---: | --- | --- | ---: |
 | 0 | 40.968 | 40.968 | graph | first | 0 |
-| 64 | 40.558 | 35.890 | chain | reuse | 16 |
-| 128 | 37.998 | 31.778 | graph | first | 32 |
-| 256 | 32.520 | 27.192 | chain | reuse | 64 |
-| 512 | 24.635 | 20.159 | chain | first | 32 |
-| 1,024 | 15.931 | 12.919 | chain | first | 16 |
+| 64 | 40.558 | 33.330 | chain | reuse | 32 |
+| 128 | 37.998 | 30.975 | graph | first | 64 |
+| 256 | 32.520 | 26.991 | chain | reuse | 64 |
+| 512 | 24.635 | 19.869 | chain | first | 64 |
+| 1,024 | 15.931 | 12.786 | chain | first | 32 |
 | 2,048 | 7.739 | 5.319 | chain | reuse | 64 |
 | 4,096 | 5.282 | 5.282 | graph | first | 0 |
 
 At 256 KiB, `--order chain --policy reuse` keeps the three max pools and
 the input to a four-pass convolution in SRAM. Untiled, the model uses
-76 commands. A 64-row cap cuts logical traffic by 16.4% but raises the
-count to 166 commands and adds 7,864,320 halo MACs. Reserving 16 KiB
-for constants lowers traffic to 27.072 MB with 280 commands. Compare
+76 commands. A 64-row cap cuts logical traffic by 17.0% but raises the
+count to 98 commands and adds 3,973,120 halo MACs. Reserving 16 KiB
+for constants lowers traffic to 26.873 MB with 110 commands. Compare
 [board timings](npu-hardware.md#verified-kv260-configuration) only for
 the same order, placement and tile settings.
 
@@ -121,16 +121,16 @@ one or more `flint_isa.conv` instructions. Run
    layer. It counts input passes, up to 256 bytes per burst, row limits
    on spatial reads and single-word pool reads. Both policies use first
    fit over closed live intervals.
-4. `--rows N` caps the final output height of each tile. The default is
-   zero because [untiled inference was faster on the KV260](npu-hardware.md#verified-kv260-configuration).
+4. `--rows N` caps the final output height of each tile. Zero selects
+   the default [untiled schedule](npu-hardware.md#verified-kv260-configuration).
    For adjacent convolutions with a single-use DDR intermediate,
    the scheduler looks for scratch space free over both calls. It works
    backwards from each output strip through both kernels, clips the halo
-   at image boundaries and adjusts top padding. Two scratch buffers
-   suffice because the second convolution can overwrite the input strip
-   after the first finishes. A transfer gathers or scatters consecutive
-   rows of every channel. The scheduler accepts a pair only when external
-   bytes decrease including extra commands and uncached constants.
+   at image boundaries and adjusts top padding. Only the intermediate
+   strip needs a scratch buffer. Each convolution steps between channels
+   using the original plane size for its external operand. A pair must
+   reduce external bytes, including commands and uncached constants,
+   without increasing estimated activation reads before page splits.
    It then allocates DDR, skipping the intermediate and extending the
    source lifetime until the last tile drains. The input and outputs have
    disjoint addresses. Temporaries reuse the image after its last read and
@@ -152,11 +152,10 @@ DDR placement runs again with those intermediates removed. Disabled pairs
 cannot be replaced by overlapping candidates.
 
 After `make build`, run `make tile-suite` on a free KV260. One SSH session
-times all 16 masks at 256 KiB with row limits of 64 and 8, then repeats
+times all 32 masks at 256 KiB with row limits of 64 and 8, then repeats
 in reverse order. Each trial uses CU 1 and verifies all raw heads against
 the same ONNX-checked sample. `tiles.csv` records each trial’s p50/p95,
-halo MACs, parameter bytes, `gmem1_reads` and mean tile DMA length in words.
-Physical AXI bursts can be shorter.
+halo MACs, parameter bytes, `gmem1_reads` and total SRAM bytes.
 
 The suite selects pairs that lower mean p50 at 64 rows and evaluates that
 fixed mask at 8 rows. `gap_ms` compares it with the fastest measured mask.
@@ -183,11 +182,11 @@ no runtime allocation calls, pointers to host tensors or hidden callbacks.
 | 0 | Opcode |
 | 1–2 | Source A and destination addresses |
 | 3–5 | Source C, H, W |
-| 6 | Source B for ADD, destination channel stride in bytes for STORE or COPY |
+| 6 | Source B for ADD, destination channel stride in bytes for CONV, STORE or COPY |
 | 7–9 | CONV output channels, height, width |
 | 10–13 | CONV square kernel size, stride, left and top padding |
 | 14 | Byte offset from the start of constants |
-| 15 | Source channel stride in bytes for LOAD or COPY |
+| 15 | Source channel stride in bytes for CONV, LOAD or COPY |
 
 Unused operands are zero. Zero channel stride means contiguous planes.
 The input and output shape of each vector operation agree except for RESIZE.

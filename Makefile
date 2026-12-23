@@ -49,7 +49,7 @@ help:
 	  'make benchmark       Time warm frames (WARMUP=1 RUNS=10 ASYNC=0)' \
 	  'make profile         Benchmark with XRT profiling and fetch results' \
 	  'make profile-suite   Compare KV260 schedules and write build/profile-comment.md' \
-	  'make tile-suite      Time all 16 tile combinations on one KV260 CU' \
+	  'make tile-suite      Time all 32 tile combinations on one KV260 CU' \
 	  'make clean           Remove local outputs and keep the sysroot'
 
 $(workflow):

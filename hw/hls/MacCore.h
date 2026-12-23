@@ -106,7 +106,7 @@ using Results = hls::stream<Result>;
 // A batch is a contiguous part of one output row (one flat plane for 1x1).
 // The loader and window generator share exactly the same input row bounds.
 struct Batch {
-  int c, h, w, k, left, stride;
+  int c, h, w, k, left, stride, inputWords;
   int rowWords, stripe, step, depth, active, groups;
   int x0, firstY, beginRow, endRow;
   int width(int x) const { return rowWords - x < stripe ? rowWords - x : stripe; }
@@ -118,14 +118,13 @@ static void loadInputs(const uint32_t *arena, const uint32_t *sram,
     uint32_t src, bool local, Batch b, WordStream &inputs) {
 #pragma HLS INLINE off
   const bool point = b.k == 1;
-  const int plane = b.h * b.w / 4;
   const int step = b.step;
   const int begin = point ? b.x0 : b.beginRow * step;
   const int end = point ? b.x0 + b.rowWords : b.endRow * step;
   for (int offset = begin; offset < end; offset += step) {
     const int count = end - offset < step ? end - offset : step;
     for (int ic = 0; ic < b.c; ++ic) {
-      const uint32_t start = src + ic * plane + offset;
+      const uint32_t start = src + ic * b.inputWords + offset;
       if (local) {
       LoadLocal:
         for (int i = 0; i < count; ++i) {
@@ -569,8 +568,9 @@ static void runMac(uint32_t *arena, const flint::ProgramBeat *program,
   const int depth = channels * taps;
   // Select a power-of-two output block that fits all reduction words.
   const int block = depth <= 128 ? 256 : depth <= 256 ? 128 : 64;
-  const int output_words = oh * ow / 4;
-  const int row_words = point ? output_words : ow / 4;
+  const int input_words = cmd.pitch ? cmd.pitch / 4 : h * w / 4;
+  const int output_words = cmd.b ? cmd.b / 4 : oh * ow / 4;
+  const int row_words = point ? oh * ow / 4 : ow / 4;
   const int rows = point ? 1 : oh;
 
   uint32_t weights[WeightBanks][WeightDepth];
@@ -651,7 +651,7 @@ OutputBlocks:
 #ifndef __SYNTHESIS__
         assert(words * active <= BatchWords);
 #endif
-        const Batch b{c, h, w, k, (int)cmd.left, stride, words, stripe, step, depth,
+        const Batch b{c, h, w, k, (int)cmd.left, stride, input_words, words, stripe, step, depth,
                       active, groups, x0, first, loaded, end};
 #ifdef FLINT_MAC_TEST_IO
         ++mac_batches;

@@ -82,7 +82,7 @@ struct Command {
   uint32_t op, a, dst, c, h, w, b, m, oh, ow, k, stride, left, top, params, pitch;
   Region input() const { return {a, c, h, w}; }
   Region second() const { return {b, c, h, w}; }
-  uint32_t dstPitch() const { return op == Copy || op == Store ? b : 0; }
+  uint32_t dstPitch() const { return op == Copy || op == Store || op == Conv ? b : 0; }
   Region output() const {
     if (op == Conv)
       return {dst, m, oh, ow};
@@ -115,8 +115,8 @@ struct Command {
   Error validate(const Header &header) const {
     if (op < Load || op > Resize)
       return BadOpcode;
-    if ((op != Add && op != Copy && op != Store && b) ||
-        (op != Load && op != Copy && pitch) ||
+    if ((op != Add && op != Conv && op != Copy && op != Store && b) ||
+        (op != Load && op != Copy && op != Conv && pitch) ||
         (op != Conv && op != Add && op != Map && params) ||
         (op != Conv && (m | oh | ow | k | stride | left | top)))
       return BadGeometry;

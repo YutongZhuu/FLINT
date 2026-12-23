@@ -43,6 +43,7 @@ class TestHardware(unittest.TestCase):
     def test_schedules(self):
         # Optional full sweep across both firmware sizes, schedules and tile heights.
         plans = [(0, 0, "graph", True, "first"), (128, 7, "graph", False, "first"),
+                 (128, 7, "graph", False, "reuse"),
                  (256, 64, "graph", True, "first"), (512, 32, "chain", True, "reuse")]
         if os.environ.get("SWEEP") == "1":
             plans.extend(product((0, 64, 128, 256, 512), (0, 4, 8, 16, 32, 64),
@@ -59,22 +60,22 @@ class TestHardware(unittest.TestCase):
         untiled = compile_graph(self.graph, 256)
         for rows in (64, 8):
             baseline = compile_graph(self.graph, 256, rows)
-            self.assertEqual(len(baseline.tiled), 4)
-            for mask in range(16):
+            self.assertEqual(len(baseline.tiled), 5)
+            for mask in range(32):
                 with self.subTest(rows=rows, mask=mask):
                     plan = compile_graph(self.graph, 256, rows, tile_mask=mask)
                     self.assertEqual(plan.tiled, [p for i, p in enumerate(baseline.tiled) if mask & (1 << i)])
-                    if mask in (0, 15):
+                    if mask in (0, 31):
                         self.assertEqual(plan.data, baseline.data if mask else untiled.data)
-                    if mask in (5, 10) or os.environ.get("SWEEP") == "1":
+                    if mask in (21, 10) or os.environ.get("SWEEP") == "1":
                         self.engines[256].check(plan.program, self.image, self.heads, binary=plan.data)
-        for rows, mask in ((64, 16), (0, 1)):
+        for rows, mask in ((64, 32), (0, 1)):
             with self.assertRaisesRegex(ValueError, "unavailable pair"):
                 compile_graph(self.graph, 256, rows, tile_mask=mask)
 
     def test_mac_width(self):
         # Count useful issue slots separately from feedback bubbles and stalls.
-        for rows, stripes in ((0, 7374), (32, 7496), (64, 7491)):
+        for rows, stripes in ((0, 7374), (32, 7445), (64, 7435)):
             plan = compile_graph(self.graph, 256, rows)
             program = plan.program
             convs = [cmd for cmd in program.commands if cmd.op == Op.CONV]
@@ -247,23 +248,49 @@ class TestHardware(unittest.TestCase):
         p = self.normal
         e = self.engines[256]
         code = 8 + 4 * (1 + len(p.outputs))
-        conv = code + 16
         data = code + 16 * len(p.commands)
         none = 0xffffffff
-        self.assertEqual([cmd.op for cmd in p.commands[:2]], [Op.LOAD, Op.CONV])
+        self.assertEqual([cmd.op for cmd in p.commands[:2]], [Op.CONV, Op.CONV])
+        self.assertEqual((p.commands[0].pitch, p.commands[1].b), (640 * 640, 160 * 160))
         for patch, error, pc in [
                 ({0: 0}, 1, none), ({2: 512 * 1024}, 1, none), ({3: p.ddr + 4}, 1, none),
                 ({5: 0xffffffff}, 1, none), ({8: SRAM}, 2, none), ({12: 0}, 2, none),
                 ({code: 99}, 3, 0), ({code + 2: SRAM + p.sram}, 5, 0),
-                ({code + 15: 0xfffffffc}, 5, 0), ({conv + 10: 4}, 4, 1),
-                ({conv + 2: p.commands[1].a}, 7, 1), ({conv + 14: len(p.constants)}, 6, 1),
-                ({data + 3: 2}, 6, 1), ({data + 4: 0}, 6, 1), ({7: 20}, 6, 1)]:
+                ({code + 15: 0xfffffffc}, 5, 0), ({code + 15: 4}, 5, 0),
+                ({code + 16 + 6: 4}, 5, 1), ({code + 16 + 6: 0xfffffffc}, 5, 1),
+                ({code + 10: 4}, 4, 0), ({code + 2: p.commands[0].a}, 7, 0),
+                ({code + 14: len(p.constants)}, 6, 0), ({data + 3: 2}, 6, 0),
+                ({data + 4: 0}, 6, 0), ({7: 20}, 6, 0)]:
             with self.subTest(patch=patch):
                 status, _ = e.launch(p, self.image, patch=patch)
                 self.assertEqual(status[:2], (error, pc))
         for truncate in (4, len(self.normal_bytes) - 8):
             status, _ = e.launch(p, self.image, truncate=truncate)
             self.assertEqual(status[:2], (1, none))
+
+    def test_pitched_convolution(self):
+        # The first and last rows of every plane stay outside the tile.
+        # Both the pointwise and 3x3 cases cross a filter-block boundary.
+        rng = np.random.default_rng(418)
+        for k, c, m, h, w, stride, pad in ((1, 4, 257, 2, 36, 1, 0),
+                                          (3, 128, 65, 5, 16, 2, 1),
+                                          (6, 3, 16, 6, 640, 2, 2)):
+            image = rng.integers(-128, 128, (c, h + 2, w), dtype=np.int8)
+            oh, ow = (h + 2 * pad - k) // stride + 1, (w + 2 * pad - k) // stride + 1
+            op = Command(Op.CONV, w, image.size + ow, c, h, w, m=m, oh=oh, ow=ow,
+                         k=k, left=pad, top=pad, stride=stride, pitch=(h + 2) * w, b=(oh + 2) * ow)
+            copy = Command(Op.COPY, op.dst, op.output.end + ow, m, oh, ow, pitch=op.b)
+            params = CONV_PARAMS.pack(7, -1, 3, 0, 2 ** -13) + rng.bytes(op.weights) + bytes(4 * m)
+            p = Program(0, copy.output.end, Buffer(0, *image.shape), (copy.output,), (op, copy), params)
+            expected = machine.conv(op, image[:, 1:-1], params)
+            np.testing.assert_array_equal(machine.run(pack_fixture(p), image)[0], expected)
+            for width, engine in self.widths.items():
+                with self.subTest(k=k, width=width):
+                    status, arena = engine.launch(p, image)
+                    self.assertEqual(status[0], 0)
+                    tile = arena[image.size:copy.dst].reshape(m, oh + 2, ow)
+                    np.testing.assert_array_equal(tile[:, [0, -1]], -31)
+                    np.testing.assert_array_equal(arena[copy.dst:], expected.ravel())
 
     def test_conv_tails(self):
         # Partial output groups, multi-pass filters and nontrivial zero points.

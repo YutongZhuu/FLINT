@@ -32,7 +32,7 @@ SmallVector<Gap> gaps(ArrayRef<Allocation> placed, unsigned start, unsigned stop
   return free;
 }
 
-Command transfer(Region src, uint32_t dst, unsigned srcPitch = 0, unsigned dstPitch = 0) {
+Command transfer(Region src, uint32_t dst) {
   Command cmd{};
   cmd.op = !((src.address ^ dst) & Local) ? Copy : src.local() ? Store : Load;
   cmd.a = src.address;
@@ -40,8 +40,6 @@ Command transfer(Region src, uint32_t dst, unsigned srcPitch = 0, unsigned dstPi
   cmd.c = src.c;
   cmd.h = src.h;
   cmd.w = src.w;
-  cmd.pitch = srcPitch;
-  cmd.b = dstPitch;
   return cmd;
 }
 
@@ -57,30 +55,28 @@ std::pair<unsigned, unsigned> crop(Command &c, unsigned start, unsigned stop) {
 }
 
 SmallVector<Command> tilePair(Command a, Command b, Gap gap, unsigned rows) {
-  unsigned slot = 0;
-  // After the first convolution, the output can overwrite the source tile.
+  // Only the intermediate needs a local tile. Read and write the original CHW planes.
   for (rows = std::min(rows, b.oh); rows; --rows) {
     unsigned mid = std::min(b.h, (rows - 1) * b.stride + b.k);
-    unsigned in = std::min(a.h, (mid - 1) * a.stride + a.k);
-    slot = std::max(in * a.c * a.w, rows * b.m * b.ow);
-    if (uint64_t(slot) + mid * b.c * b.w <= gap.size)
+    if (uint64_t(mid) * b.c * b.w <= gap.size)
       break;
   }
   SmallVector<Command> result;
   if (!rows)
     return result;
-  uint32_t first = Local + gap.base, middle = first + slot;
+  uint32_t middle = Local + gap.base;
   for (unsigned start = 0; start < b.oh; start += rows) {
     unsigned stop = std::min(start + rows, b.oh);
     Command x = a, y = b;
     auto [lo, hi] = crop(y, start, stop);
     unsigned offset = crop(x, lo, hi).first;
-    result.push_back(transfer({a.a + offset * a.w, a.c, x.h, a.w}, first, a.h * a.w));
-    x.a = y.dst = first;
+    x.a += offset * a.w;
+    x.pitch = a.h * a.w;
+    y.dst += start * b.ow;
+    y.b = b.oh * b.ow;
     x.dst = y.a = middle;
     result.push_back(x);
     result.push_back(y);
-    result.push_back(transfer(y.output(), b.dst + start * b.ow, 0, b.oh * b.ow));
   }
   return result;
 }
@@ -280,18 +276,30 @@ struct Planner {
     return c;
   }
 
-  // Compare cold external bytes before post-schedule weight pinning.
-  uint64_t cost(ArrayRef<Command> steps) const {
-    uint64_t bytes = 64 * steps.size();
+  // Splitting small pointwise planes can cost more input runs than the
+  // intermediate saves. Count each channel independently before page splits.
+  struct Cost { uint64_t bytes, reads; };
+  Cost cost(ArrayRef<Command> steps) const {
+    Cost total{64 * steps.size(), 0};
     for (auto &c : steps) {
-      if (c.op == Conv)
-        bytes += params.sizes.lookup(c.params);
-      if (!c.input().local())
-        bytes += uint64_t(c.input().size()) * inputPasses(c);
+      total.bytes += params.sizes.lookup(c.params);
+      if (!c.input().local()) {
+        total.bytes += uint64_t(c.input().size()) * inputPasses(c);
+        if (c.k == 1) {
+          for (unsigned m = 0; m < c.m; m += 256) {
+            unsigned active = std::min(256u, c.m - m);
+            unsigned span = c.c > 256 || active > 128 ? 64 :
+                            c.c > 128 || active > 64 ? 128 : 256;
+            total.reads += uint64_t(c.c) * llvm::divideCeil(c.input().plane(), span);
+          }
+        } else {
+          total.reads += uint64_t(c.c) * c.h * inputPasses(c) * llvm::divideCeil(c.w, 256);
+        }
+      }
       if (!c.output().local())
-        bytes += c.output().size();
+        total.bytes += c.output().size();
     }
-    return bytes;
+    return total;
   }
 
   void chooseTiles() {
@@ -310,7 +318,8 @@ struct Planner {
         if (gap.size > best.size)
           best = gap;
       auto trial = tilePair(a, b, best, opts.rows);
-      if (!trial.empty() && cost(trial) < cost({a, b})) {
+      auto tiled = cost(trial), whole = cost({a, b});
+      if (!trial.empty() && tiled.bytes < whole.bytes && tiled.reads <= whole.reads) {
         // Consume both layers even if this pair is disabled. Otherwise
         // the consumer could become a substitute producer in the next pair.
         if (!opts.tileMask || (mask & 1))
@@ -372,8 +381,8 @@ struct Planner {
         auto *next = layers[i + 1];
         auto steps = tilePair(compute(op), compute(next), pairs[i], opts.rows);
         for (unsigned j = 0; j < steps.size(); ++j)
-          add(steps[j], j % 4 < 2 ? y : next->getResult(0));
-        tiled.push_back(llvm::json::Array{tensor(y).str(), steps.size() / 4});
+          add(steps[j], j % 2 ? next->getResult(0) : y);
+        tiled.push_back(llvm::json::Array{tensor(y).str(), steps.size() / 2});
         alloc.erase(y);
         ++i;
       } else if (isa<ConcatOp>(op)) {

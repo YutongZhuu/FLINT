@@ -25,12 +25,12 @@ def _activation_reads(cmd, x):
     start, words = x.addr // 4, x.size // 4
     if cmd.op == Op.MAXPOOL:
         return words  # Conditional reads inside the padded row loop.
-    if cmd.op == Op.RESIZE or (cmd.op == Op.CONV and cmd.k != 1):
-        return cmd.passes * _bursts(start, words, x.w // 4)
 
     def planes(span):
         return sum(_bursts(start + i * (x.plane // 4), words // x.c, span) for i in range(x.c))
 
+    if cmd.op == Op.RESIZE or (cmd.op == Op.CONV and cmd.k != 1):
+        return cmd.passes * planes(x.w // 4)
     if cmd.op == Op.CONV:
         return sum(planes(span) for _, _, span in cmd.mac_blocks())
     if x.plane != x.h * x.w or cmd.output.plane != x.h * x.w:
