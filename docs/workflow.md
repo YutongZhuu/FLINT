@@ -103,7 +103,7 @@ make run IMAGE=path/to/photo.jpg
   access, firmware checksums, kernel addresses and the loaded UUID if
   available. It leaves the XCLBIN unloaded if it was unloaded.
 - `probe` tests the image and its intensity inverse on every CU, checks
-  raw heads against the simulator and compares all decoded floats with
+  raw FPGA outputs against the simulator and compares all decoded floats with
   ONNX Runtime. The pinned schedule checks SRAM reuse on the second frame.
 - `run` sends original RGB pixels to the Arm detector and uses CU 1.
   Each board command stages a fresh

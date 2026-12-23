@@ -9,7 +9,7 @@
 #include <thread>
 
 namespace flint {
-// infer() keeps the returned dense heads valid through the next launch.
+// infer() keeps the returned FPGA outputs valid through the next launch.
 // Only this thread owns XRT. The two CPU tasks each own one frame.
 template<class Infer>
 void replay(const Detector &detector, const std::string &dir, unsigned sources,
