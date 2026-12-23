@@ -26,18 +26,17 @@ See `make help` for the full list.
 
 ## Run on the KV260
 
-**Hardware validation is blocked.** At 200 MHz the [16-channel probes timed
-out and the 32-channel build missed timing](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387).
-Keep the working PR #17 image on the board while running the
-[16-channel RTL diagnostic](docs/npu-hardware.md#profile-the-pipeline).
+The [200 MHz single-CU build](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7984382022)
+passed both board probes and reached 4.299 FPS untiled. This measures
+prepared INT8 input through dense head readback.
 
 Complete the [one-time setup](docs/workflow.md#one-time-setup).
 Trusted board administrators can optionally run
 [`make hls-deploy-setup`](docs/workflow.md#optional-passwordless-firmware-deployment)
 to enable passwordless firmware deployment.
 
-After RTL validation, the following sequence builds firmware and host software, then checks
-two frames and prints sample detections. **Deployment interrupts
+Build firmware and host software, then check two frames and print
+sample detections. **Deployment interrupts
 anyone using the FPGA.**
 
 ```sh

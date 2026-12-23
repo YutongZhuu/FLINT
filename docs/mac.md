@@ -47,13 +47,9 @@ idle slots to keep the [accumulator feedback distance](https://docs.amd.com/r/20
 at least four. These slots consume no stream data. None occur on the three
 YOLOv5n schedules below.
 
-The [16-channel build that hung on the KV260](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387)
-streamed DDR outputs through the same AXI master used for input. This
-coupled write progress to a chain of FIFOs fed by reads on that master.
-The hang's cause remains unconfirmed. The revised pipeline only reads
-the DDR arena and SRAM. Its last stage can finish without any AXI write
-response. This also keeps SRAM writes outside the dataflow region, as
-required by the [earlier synthesis failure](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7975264487).
+The pipeline reads the DDR arena and SRAM while the requantizer writes
+to staging RAM. Keeping output writes outside the dataflow region lets
+all four processes finish independently of AXI write responses.
 
 Each batch covers up to four stripes of one output row. For 1×1 layers
 the row spans the flattened plane. At most 1,024 words per stripe across
@@ -66,10 +62,10 @@ so later batches on the same row consume no new input words. The
 
 ## Comparison with the aligned loader
 
-The [PR #17 KV260 profile](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
-measured the earlier 8-channel CU at 200 MHz with 256 KiB SRAM and counters.
-Untiled inference reached 3.498 FPS versus 3.284 FPS for 64-row tiles,
-despite higher logical DDR traffic. Those numbers predate the pipeline.
+At 200 MHz with one CU, 256 KiB SRAM and counters, untiled throughput
+rose from [3.498 FPS with the 8-channel loader](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
+to [4.299 FPS with the 16-channel pipeline](npu-hardware.md#verified-kv260-configuration).
+Both the width and dataflow changed.
 
 Native replay matched the merged kernel's three raw heads, logical port
 counts and 256-bit program reads at all three widths. The two columns for
