@@ -16,6 +16,8 @@ class Graph:
     shape: tuple
     outputs: tuple
     bytecode: bytes
+    dense_outputs: tuple
+    projections: bytes
 
 
 @dataclass(frozen=True)
@@ -40,12 +42,17 @@ def invoke(source, directory, options, data=None):
     return json.loads(result.stdout)
 
 
-def import_model(model):
+def import_model(model, arm_heads=False):
     """Reuse one logical MLIR module across all schedules in a sweep."""
     with TemporaryDirectory() as folder:
-        meta = invoke("-", folder, ["--import-only"], model.SerializeToString())
+        options = ["--import-only"]
+        if arm_heads:
+            options.append("--arm-heads")
+        meta = invoke("-", folder, options, model.SerializeToString())
         return Graph(meta["image"], tuple(meta["shape"]), tuple(meta["outputs"]),
-                     (Path(folder) / "graph.mlirbc").read_bytes())
+                     (Path(folder) / "graph.mlirbc").read_bytes(),
+                     tuple(meta.get("dense_outputs", meta["outputs"])),
+                     (Path(folder) / "projections.bin").read_bytes() if arm_heads else b"")
 
 
 def compile_graph(graph, kib, rows=0, order="graph", alias=True, policy="first", pin=0, emit_dir=None,

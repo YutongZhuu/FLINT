@@ -1,4 +1,5 @@
 #include "Compiler.h"
+#include "Parameters.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
@@ -21,6 +22,7 @@ cl::opt<uint64_t> tileMask("tile-mask", cl::desc("Select baseline tile pairs, lo
 cl::opt<std::string> order("order", cl::init("graph"), cl::desc("graph or chain"));
 cl::opt<std::string> policy("policy", cl::init("first"), cl::desc("first or reuse"));
 cl::opt<bool> copyJoins("copy", cl::desc("Copy channel joins"));
+cl::opt<bool> armHeads("arm-heads", cl::desc("Emit the final YOLO projections for the Arm CPU"));
 cl::opt<bool> dumpIR("emit-mlir", cl::desc("Write both MLIR stages"));
 cl::opt<bool> importOnly("import-only", cl::desc("Save reusable logical MLIR bytecode"));
 
@@ -37,7 +39,7 @@ void writeFile(StringRef file, llvm::function_ref<void(llvm::raw_ostream &)> wri
   }
 }
 
-void endpoints(ModuleOp module, llvm::json::Object &report) {
+void prepareEndpoints(ModuleOp module, llvm::json::Object &report) {
   auto &ops = module.getBody()->getOperations();
   require(!ops.empty() && isa<InputOp>(ops.front()) && isa<OutputOp>(ops.back()),
           "expected flint.input and flint.output");
@@ -62,6 +64,28 @@ void endpoints(ModuleOp module, llvm::json::Object &report) {
   for (Value v : heads.getHeads())
     outputs.push_back(tensor(v).str());
   require(!outputs.empty() && outputs.size() <= MaxOutputs, "invalid output count");
+  if (armHeads) {
+    // Cut before placement so the feature maps stay live in DDR without
+    // copying them. Reuse the exact parameter encoding of the dense kernel.
+    require(outputs.size() == 3, "expected three YOLO projections");
+    report["dense_outputs"] = std::move(outputs);
+    outputs = llvm::json::Array{};
+    Parameters params;
+    for (unsigned i = 0; i < 3; ++i) {
+      Value y = heads->getOperand(i);
+      auto conv = y.getDefiningOp<ConvOp>();
+      require(conv && y.hasOneUse() && !conv.getSilu() && conv.getStride() == 1 &&
+                  conv.getWeights().getType().getShape()[2] == 1 &&
+                  region(conv.getInput()).c == (64U << i) && region(y).c == 255 &&
+                  region(y).h * (8U << i) == shape.h && region(y).w * (8U << i) == shape.w,
+              "expected terminal 1x1 YOLO projection");
+      params.append(conv);
+      outputs.push_back(tensor(conv.getInput()).str());
+      heads->setOperand(i, conv.getInput());
+      conv.erase();
+    }
+    writeFile("projections.bin", [&](auto &os) { os << params.data; });
+  }
   report["outputs"] = std::move(outputs);
 }
 } // namespace
@@ -91,7 +115,7 @@ int main(int argc, char **argv) {
       PassManager fusion(&ctx);
       fusion.addPass(fuseSilu());
       require(succeeded(fusion.run(*module)), "fusion failed");
-      endpoints(*module, report);
+      prepareEndpoints(*module, report);
       if (dumpIR)
         writeFile("flint.mlir", [&](auto &os) { module->print(os); });
       if (importOnly) {
@@ -104,7 +128,7 @@ int main(int argc, char **argv) {
         require(succeeded(backend.run(*module)), "ISA lowering failed");
       }
     } else {
-      require(!importOnly, "expected logical graph for import");
+      require(!importOnly && !armHeads, "expected logical graph for import or Arm heads");
     }
     if (!importOnly) {
       if (dumpIR)

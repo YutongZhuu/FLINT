@@ -113,7 +113,7 @@ build/npu/second.o: $(kernel) Makefile
 	$(CXX) -std=c++14 $(native_flags) $(width_flag) -DFLINT_NPU_KIB=512 -Dflint_npu=fake_npu_2 -c $< -o $@
 
 host_flags := -std=c++17 $(native_flags) -ffp-contract=off -Ihw/hls -Idriver
-build/npu/detector: tests/npu/detector.cpp driver/Detector.cpp driver/Detector.h hw/hls/Npu.h Makefile
+build/npu/detector: tests/npu/detector.cpp driver/Detector.cpp driver/Detector.h hw/hls/Npu.h hw/hls/Int8Requantize.h Makefile
 	@mkdir -p $(@D)
 	$(CXX) $(host_flags) $< driver/Detector.cpp -o $@
 

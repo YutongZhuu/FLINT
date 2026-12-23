@@ -47,7 +47,7 @@ def save(plan, args):
     data = plan.data
     (directory / "program.flint").write_bytes(data)
     (directory / "commands.txt").write_text("\n".join(listing(p, plan.origins)) + "\n")
-    schedule = {k: getattr(args, k) for k in ("order", "policy", "pin", "copy", "rows", "tile_mask")}
+    schedule = {k: getattr(args, k) for k in ("order", "policy", "pin", "copy", "rows", "tile_mask", "arm_heads")}
     schedule["shape"] = f"{p.image.w}x{p.image.h}"
     report = dict(summary=summary(plan), schedule=schedule, opcodes=Counter(cmd.op.name for cmd in p.commands),
                   tiled=plan.tiled, aliases=plan.aliases,
@@ -70,12 +70,12 @@ def save_outputs(folder, heads):
         head.tofile(folder / f"head{i}.i8")
 
 
-def load_model(path, shape=None):
+def load_model(path, shape=None, arm_heads=False):
     import onnx
     model = onnx.load(path)
     if shape and shape != "640x640":
         reshape(model, *SIZES[shape])
-    return model, import_model(model)
+    return model, import_model(model, arm_heads)
 
 
 def print_plan(args, stats):
@@ -99,7 +99,7 @@ def print_plan(args, stats):
 
 def compile_program(args):
     from .reference import Reference
-    model, graph = load_model(args.model, args.shape)
+    model, graph = load_model(args.model, args.shape, args.arm_heads)
     plan = compile_graph(graph, args.kib, args.rows, args.order, not args.copy, args.policy,
                          pin=args.pin, emit_dir=args.out if args.emit_mlir else None, tile_mask=args.tile_mask)
     data, stats = save(plan, args)
@@ -121,7 +121,7 @@ def compile_program(args):
 
 def sweep(args):
     from .reference import Reference
-    model, graph = load_model(args.model, args.shape)
+    model, graph = load_model(args.model, args.shape, args.arm_heads)
     if args.verify:
         ref = Reference(model, graph)
         image = load_input(args.verify, (1, *graph.shape))
@@ -194,6 +194,7 @@ def main():
     explore.add_argument("--pins", type=nonnegative, nargs="+", default=[0], help="constant budgets in KiB")
     explore.set_defaults(action=sweep)
     for cmd in (build, explore):
+        cmd.add_argument("--arm-heads", action="store_true", help="evaluate YOLO projections on the Arm CPU")
         cmd.add_argument("--verify", type=Path, metavar="IMAGE_OR_FLOAT_INPUT", help="compare with the original model")
         cmd.add_argument("--shape", choices=SIZES,
                          help="specialize the bundled detector to WIDTHxHEIGHT (default 640x640)")
