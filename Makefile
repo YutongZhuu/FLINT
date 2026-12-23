@@ -1,12 +1,20 @@
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
 
-.PHONY: compiler compiler-deps
+.PHONY: compiler compiler-deps arm-check
 compiler-deps:
 	@bash compiler/setup.sh
 
 compiler:
 	@$(MAKE) -f compiler/Makefile build/flint-compile
+
+arm-check: build/arm-check/sysroot/.ready
+	@./scripts/mac/cross_compile.sh --check
+	@echo "FLINT_OUTPUT stage=arm-check path=build/arm-check/npu_runner"
+
+build/arm-check/sysroot/.ready: scripts/mac/fetch_sysroot.py
+	@python3 $< --check
+	@touch $@
 
 workflow := hls-build hls-relink hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
 inference := run-local stream-local run stream probe benchmark profile
@@ -15,6 +23,7 @@ inference := run-local stream-local run stream probe benchmark profile
 help:
 	@printf '%s\n' \
 	  'make compiler-deps   Install local compiler tools on Apple Silicon' \
+	  'make arm-check       Cross-link the Arm runner against public XRT without a board' \
 	  'make compiler        Build the native MLIR compiler' \
 	  'make test            Run local compiler, kernel, host and runner checks (SWEEP=1 for 120 more schedules)' \
 	  'make run-local       Run the native kernel and print detections (IMAGE=path)' \

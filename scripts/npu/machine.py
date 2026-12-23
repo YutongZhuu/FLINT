@@ -6,12 +6,46 @@ import numpy as np
 from .isa import ADD_PARAMS, COMMAND, CONV_PARAMS, SRAM, Op, Program
 
 
+def _bursts(start, words, span):
+    """Unit-stride loops in 32-bit words, split at 64 beats and 4 KiB pages."""
+    def requests(n):
+        return (n + 63) // 64
+
+    full, tail = divmod(words, span)
+    count = full * requests(span) + requests(tail)
+    for cut in range(1024 - start % 1024, words, 1024):
+        left = cut % span
+        right = min(span - left, words - cut)
+        count += requests(left) + requests(right) - requests(left + right)
+    return count
+
+
+def _activation_reads(cmd, x):
+    """Estimate gmem1 read requests on the 16-channel KV260 kernel."""
+    start, words = x.addr // 4, x.size // 4
+    if cmd.op == Op.MAXPOOL:
+        return words  # Conditional reads inside the padded row loop.
+    if cmd.op == Op.RESIZE or (cmd.op == Op.CONV and cmd.k != 1):
+        return cmd.passes * _bursts(start, words, x.w // 4)
+
+    def planes(span):
+        return sum(_bursts(start + i * (x.plane // 4), words // x.c, span) for i in range(x.c))
+
+    if cmd.op == Op.CONV:
+        return sum(planes(span) for _, _, span in cmd.mac_blocks())
+    if x.plane != x.h * x.w or cmd.output.plane != x.h * x.w:
+        return planes(128)
+    return _bursts(start, words, 128)
+
+
 def traffic(cmd, constants, resident=0):
     """Logical data-port requests, including repeated passes and tile halos."""
     counts = Counter(commands=1, command_bytes=COMMAND.size)
     for x in cmd.inputs:
         port = "sram_read" if x.addr & SRAM else "ddr_read"
         counts[port] += x.size * cmd.passes
+        if not x.addr & SRAM:
+            counts["gmem1_reads"] += _activation_reads(cmd, x)
     y = cmd.output
     counts["sram_write" if y.addr & SRAM else "ddr_write"] += y.size
     count = cmd.constant_bytes(constants)
@@ -27,15 +61,19 @@ def traffic(cmd, constants, resident=0):
 
 def measure(program):
     counts = Counter()
+    # The planner reuses the image only after its last read, including
+    # pitched halo reads. Only the final contents of each head survive.
+    image_live = True
+    image_reads = 0
     for cmd in program.commands:
         counts.update(traffic(cmd, program.constants, program.resident))
-        for x in cmd.inputs:
-            if not x.addr & SRAM and not program.image.overlaps(x):
-                counts["spill_read"] += x.size * cmd.passes
-        if not cmd.dst & SRAM and not any(y.overlaps(cmd.output) for y in program.outputs):
-            counts["spill_write"] += cmd.output.size
+        if image_live:
+            image_reads += sum(x.size * cmd.passes for x in cmd.inputs if program.image.overlaps(x))
+            image_live = not program.image.overlaps(cmd.output)
     counts["host_input"] = program.image.size
     counts["host_output"] = sum(x.size for x in program.outputs)
+    counts["spill_read"] = counts["ddr_read"] - image_reads
+    counts["spill_write"] = counts["ddr_write"] - counts["host_output"]
     counts["ddr_total"] = sum(counts[k] for k in ("ddr_read", "ddr_write", "constants", "command_bytes"))
     counts["ddr_cold"] = counts["ddr_total"] + program.resident
     return counts

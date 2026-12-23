@@ -53,7 +53,8 @@ def prepare(folder):
             stats = measure(plan.program)
             plans[key] = dict(rows=rows, mask=mask, commands=stats["commands"],
                               halo_macs=stats["macs"] - plan.useful_macs, parameter_bytes=stats["constants"],
-                              ddr_bytes=stats["ddr_total"], dma_words=dma_words(plan.program))
+                              ddr_bytes=stats["ddr_total"], gmem1_reads=stats["gmem1_reads"],
+                              dma_words=dma_words(plan.program))
     # Reverse the second pass to balance linear drift across the experiment.
     order = list(plans)
     random.Random(260).shuffle(order)

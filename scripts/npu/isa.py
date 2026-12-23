@@ -113,6 +113,14 @@ class Command:
         depth = self.c * self.k * self.k // 4
         return 256 if depth <= 128 else 128 if depth <= 256 else 64
 
+    def mac_blocks(self):
+        """Active filters, words per stripe and pointwise DDR words per run."""
+        span = 64 if self.c <= 128 else 32 if self.c <= 256 else 16
+        for start in range(0, self.m, self.block_channels):
+            active = min(self.block_channels, self.m - start)
+            stripe = 16 if active <= 64 else 8 if active <= 128 else 4
+            yield active, stripe, min(span, 4 * stripe)
+
     @property
     def passes(self):
         # The MAC reads its input once per block of output channels.

@@ -30,7 +30,7 @@ def summary(plan):
                 tiles=sum(n for _, n in plan.tiled), commands=len(p.commands),
                 macs=counts["macs"], extra_macs=counts["macs"] - plan.useful_macs,
                 useful_mac_per_byte=round(plan.useful_macs / counts["ddr_total"], 3),
-                ddr_read=counts["ddr_read"], ddr_write=counts["ddr_write"],
+                ddr_read=counts["ddr_read"], ddr_write=counts["ddr_write"], gmem1_reads=counts["gmem1_reads"],
                 spill_read=counts["spill_read"], spill_write=counts["spill_write"],
                 constants=counts["constants"], command_bytes=counts["command_bytes"],
                 ddr_total=counts["ddr_total"], ddr_cold=counts["ddr_cold"], host_input=counts["host_input"],
@@ -50,7 +50,7 @@ def save(plan, directory):
     (directory / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
     with (directory / "traffic.csv").open("w", newline="") as file:
         cols = ["pc", "origin", "opcode", "macs", "ddr_read", "ddr_write", "constants",
-                "command_bytes", "pinned_read", "sram_read", "sram_write"]
+                "command_bytes", "pinned_read", "sram_read", "sram_write", "gmem1_reads"]
         writer = csv.writer(file)
         writer.writerow(cols)
         for i, cmd in enumerate(p.commands):
@@ -81,7 +81,8 @@ def print_plan(args, stats):
     print(f"FLINT_MEMORY activation_peak_bytes={stats['activation_watermark']} "
           f"pinned_bytes={stats['pinned']} ddr_arena_bytes={stats['ddr_arena']}")
     print(f"FLINT_TRAFFIC ddr_bytes={stats['ddr_total']} ddr_cold_bytes={stats['ddr_cold']} "
-          f"host_input_bytes={stats['host_input']} host_output_bytes={stats['host_output']}")
+          f"host_input_bytes={stats['host_input']} host_output_bytes={stats['host_output']} "
+          f"gmem1_reads={stats['gmem1_reads']}")
     print(f"FLINT_DDR activation_read_bytes={stats['ddr_read']} activation_write_bytes={stats['ddr_write']} "
           f"constant_bytes={stats['constants']} command_bytes={stats['command_bytes']}")
     print(f"FLINT_SPILL read_bytes={stats['spill_read']} write_bytes={stats['spill_write']}")

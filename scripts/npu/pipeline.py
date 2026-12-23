@@ -33,10 +33,8 @@ def work(commands, channels):
         if cmd.op != Op.CONV:
             continue
         depth = cmd.c * cmd.k * cmd.k // 4
-        for start in range(0, cmd.m, cmd.block_channels):
-            active = min(cmd.block_channels, cmd.m - start)
+        for active, stripe, step in cmd.mac_blocks():
             groups = (active + channels - 1) // channels
-            stripe = 16 if active <= 64 else 8 if active <= 128 else 4
             for words, loads in batches(cmd, stripe):
                 full, tail = divmod(words, stripe)
                 stripes = full + bool(tail)
@@ -44,9 +42,14 @@ def work(commands, channels):
                 windows = words * depth
                 issues = windows * groups
                 stores = words * active
-                # Spatial layers fill before gathering. Each batch drains into
-                # BRAM before its DDR or SRAM commit can begin.
+                # The first pointwise stripe streams through. Later stripes
+                # in the same DDR run need a separate pass over the line store.
                 prepare = loads + (windows if cmd.k != 1 else 0)
+                if cmd.k == 1 and not cmd.a & SRAM:
+                    runs = range(0, words, step)
+                    direct = sum(min(stripe, words - x) for x in runs)
+                    prepare += (words - direct) * depth
+                    counts.update(point_reads=len(runs) * cmd.c, point_words=loads)
                 drain = stores + words * groups
                 counts["sram_commits" if cmd.dst & SRAM else "ddr_commits"] += stores
                 counts.update(loads=loads, windows=windows, prepare=prepare, issues=issues,

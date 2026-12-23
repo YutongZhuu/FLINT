@@ -29,7 +29,7 @@ logical memory requests. No board is required.
 | `program.flint` | All instructions, constants and memory requirements |
 | `commands.txt` | Disassembly with originating graph values |
 | `plan.json` | Allocations, inclusive layer lifetimes, channel slices, tiled pairs and totals |
-| `traffic.csv` | Per-command MACs and byte counts |
+| `traffic.csv` | Per-command MACs, byte counts and estimated activation read requests |
 | `image.i8`, `head0.i8` to `head2.i8`, `output.bin` | Quantized input, simulated outputs and host-decoded FP32 detections |
 | `sweep.csv` | One row per schedule from `make sim-sweep` |
 
@@ -62,26 +62,21 @@ The existing MAC weight, line and accumulator buffers are separate.
 | SRAM (KiB) | Whole tensors | With tiling allowed | Order | Placement | Row cap |
 | ---: | ---: | ---: | --- | --- | ---: |
 | 0 | 40.968 | 40.968 | graph | first | 0 |
-| 64 | 40.558 | 35.942 | chain | reuse | 16 |
+| 64 | 40.558 | 35.890 | chain | reuse | 16 |
 | 128 | 37.998 | 31.778 | graph | first | 32 |
-| 256 | 33.237 | 27.588 | graph | first | 64 |
-| 512 | 26.222 | 21.788 | chain | reuse | 32 |
-| 1,024 | 16.187 | 13.175 | graph | reuse | 16 |
-| 2,048 | 7.739 | 7.739 | graph | first | 0 |
+| 256 | 32.520 | 27.192 | chain | reuse | 64 |
+| 512 | 24.635 | 20.159 | chain | first | 32 |
+| 1,024 | 15.931 | 12.919 | chain | first | 16 |
+| 2,048 | 7.739 | 5.319 | chain | reuse | 64 |
 | 4,096 | 5.282 | 5.282 | graph | first | 0 |
 
-At 256 KiB, tiling four pairs cuts external requests by 17.0%. The number of
-commands rises from 76 to 200. Recomputing halo rows costs 9,175,040 MACs
-(0.41% more). Useful MACs per external byte rise from 67.22 to 80.98.
-The numerator stays at 2,234,060,800 model MACs so recomputation gets no
-credit. The three detection heads remain live until the program completes.
-
-For a **fixed 256 KiB budget**, reserving 16 KiB for whole convolution
-constant records yielded 27.507 MB with 282 commands, only 0.29% less
-traffic than the default. Reserving 64 KiB raised the minimum to 30.253 MB.
-At 512 KiB the best sampled result used the full budget for activations.
-The default keeps that simpler allocation. If hardware resources allow,
-test the 512 KiB schedule next to the 256 KiB baseline.
+At 256 KiB, `--order chain --policy reuse` keeps the three max pools and
+the input to a four-pass convolution in SRAM. Untiled, the model uses
+76 commands. A 64-row cap cuts logical traffic by 16.4% but raises the
+count to 166 commands and adds 7,864,320 halo MACs. Reserving 16 KiB
+for constants lowers traffic to 27.072 MB with 280 commands. Compare
+[board timings](npu-hardware.md#verified-kv260-configuration) only for
+the same order, placement and tile settings.
 
 The [traffic model](../scripts/npu/machine.py) counts activation reads
 including output-channel passes, writes, constant fetches, tile halos
@@ -91,6 +86,14 @@ are the intermediate activation portions of DDR reads and writes. The
 totals exclude CPU processing, the program upload, padding to bus bursts,
 controller latency and contention. They cannot predict clock rate, FPS,
 or whether a configuration fits after routing.
+
+`gmem1_reads` estimates DDR activation read requests per frame on the
+16-channel kernel. It splits contiguous runs at 64 words and 4 KiB page
+boundaries and accounts for the conditional single-word pool reads.
+`make profile-suite` scales the estimate to the number of launches per CU
+for comparison with XRT. It matches the three [measured schedules](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
+with their original addresses. Moving buffers can change the count while
+leaving logical bytes unchanged.
 
 ## Lowering and scheduling
 
@@ -107,14 +110,17 @@ one or more `flint_isa.conv` instructions. Run
    activations therefore execute in the simulated stream. Pooling and
    nearest resize use INT8.
 2. [Scheduling](../compiler/Lower.cpp) follows graph order or
-   prioritizes a ready sole consumer (`--order chain`). It places channel
+   prioritizes a ready sole consumer (`--order chain`). At a fork, chain
+   runs a pointwise map early so that its source can die before the
+   branches rejoin. The planner places channel
    branches at consecutive offsets of a shared allocation spanning all
    uses of the slices. This eliminates 13 joins on this model. `--copy`
    emits explicit transfers to compare the cost.
-3. `--policy first` allocates whole values by first use. `reuse` tries
-   more frequently referenced values per live layer first. Both use
-   first fit over closed live intervals. Long-lived or oversized values
-   can use device DDR directly.
+3. `--policy first` allocates whole values by first use. `reuse` ranks
+   values by estimated DDR read requests saved per SRAM byte per live
+   layer. It counts input passes, up to 256 bytes per burst, row limits
+   on spatial reads and single-word pool reads. Both policies use first
+   fit over closed live intervals.
 4. `--rows N` caps the final output height of each tile. Zero disables
    tiling. For adjacent convolutions with a single-use DDR intermediate,
    the scheduler looks for scratch space free over both calls. It works
@@ -125,7 +131,11 @@ one or more `flint_isa.conv` instructions. Run
    rows of every channel. The scheduler accepts a pair only when external
    bytes decrease including extra commands and uncached constants.
    It then allocates DDR, skipping the intermediate and extending the
-   source lifetime until the last tile drains.
+   source lifetime until the last tile drains. The input and outputs have
+   disjoint addresses. Temporaries reuse the image after its last read and
+   output space before its first write. Reload the image for every launch.
+   The dense model fits in 3,370,800 bytes of DDR per arena, the combined
+   size of its input and three heads.
 5. `--pin N` withholds N KiB before activation placement and packs whole
    weight, bias and activation-table records by descending read frequency,
    breaking ties by size. Unfilled space in that reservation stays unused.
@@ -144,7 +154,7 @@ After `make build`, run `make tile-suite` on a free KV260. One SSH session
 times all 16 masks at 256 KiB with row limits of 64 and 8, then repeats
 in reverse order. Each trial uses CU 1 and verifies all raw heads against
 the same ONNX-checked sample. `tiles.csv` records each trial’s p50/p95,
-halo MACs, parameter bytes and mean contiguous tile DMA length in words.
+halo MACs, parameter bytes, `gmem1_reads` and mean tile DMA length in words.
 Physical AXI bursts can be shorter.
 
 The suite selects pairs that lower mean p50 at 64 rows and evaluates that

@@ -54,6 +54,32 @@ class TestMachine(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Program.decode(bad)
 
+    def test_spills_in_reused_io(self):
+        p = self.program
+        # Read one input strip twice, then reuse both I/O ranges as scratch.
+        cmds = (p.commands[0], *p.commands, Command(Op.COPY, 16, 0, 2, 2, 4),
+                Command(Op.COPY, 0, 16, 2, 2, 4))
+        program = replace(p, commands=cmds)
+        out, = machine.run(pack_fixture(program), self.image)
+        np.testing.assert_array_equal(out, self.image)
+        counts = machine.measure(program)
+        self.assertEqual((counts["ddr_read"], counts["ddr_write"]), (56, 48))
+        self.assertEqual((counts["spill_read"], counts["spill_write"]), (32, 32))
+
+    def test_activation_bursts(self):
+        def reads(cmd):
+            return machine.traffic(cmd, b"")["gmem1_reads"]
+
+        # A page cut adds a request only if the split cannot fit in the
+        # existing 64-word transfers. The second plane starts a new loop.
+        copy = Command(Op.COPY, 0, 8192, 1, 1, 320)
+        self.assertEqual(reads(copy), 2)
+        self.assertEqual(reads(replace(copy, a=4096 - 128)), 2)
+        self.assertEqual(reads(replace(copy, a=4096 - 32)), 3)
+        self.assertEqual(reads(replace(copy, c=2, w=32, b=64)), 2)
+        self.assertEqual(reads(replace(copy, op=Op.STORE, a=SRAM)), 0)
+        self.assertEqual(machine.measure(self.program)["gmem1_reads"], 4)
+
     def test_invalid_accesses(self):
         p = self.program
         for cmd in (replace(p.commands[0], dst=SRAM + 4), replace(p.commands[0], pitch=2),
@@ -178,14 +204,14 @@ module {
                 import_model(original)
             del original.opset_import[-1]
 
-    def test_binary_compatibility(self):
-        # FLNT v1 output from 6a9f839 for the checked-in model and reference runtime.
+    def test_program_digests(self):
+        # FLNT v1 programs for the checked-in model, including DDR placement.
         for options, digest in [
-                ((256, 64), "a74339920fa300171e54f13041995755103d3f7769b4adb0f710838c47d43bed"),
+                ((256, 64), "e2a2a3786bc459bc6b2ccf6e2513ab768b133edc40ac15dd73a0b44662404025"),
                 ((256, 64, "chain", True, "first", 16),
-                 "5054ee2c8d5d0b57be1c445f9d960aeb0045059f79253f7399709657447cde35"),
+                 "984804ce5f3b198c50bc0ff5a43b2630d56658ec94707b59836859223b78f455"),
                 ((128, 8, "graph", False, "reuse"),
-                 "d111ee78e3717f06d14c63be5ee8a43e685f71821d7f956e55f7879b2414f4cc")]:
+                 "479835bc3a2c4414082895c7f7e1b46b80aaa1ef43dfa8923bbfda9c7e5be64d")]:
             with self.subTest(options=options):
                 data = compile_graph(self.graph, *options).data
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
@@ -204,6 +230,7 @@ module {
             self.assertEqual(records["FLINT_OUTPUT"], {"stage": "compile", "path": folder})
             self.assertEqual(int(records["FLINT_PLAN"]["commands"]), stats["commands"])
             self.assertEqual(int(records["FLINT_TRAFFIC"]["ddr_bytes"]), stats["ddr_total"])
+            self.assertEqual(int(records["FLINT_TRAFFIC"]["gmem1_reads"]), stats["gmem1_reads"])
             self.assertEqual(sum(map(int, records["FLINT_DDR"].values())), stats["ddr_total"])
             self.assertEqual(float(records["FLINT_COMPUTE"]["useful_mac_per_byte"]), stats["useful_mac_per_byte"])
             # Disassembly is a data stream and must remain free of log records.
@@ -237,6 +264,7 @@ module {
                 self.ref.check(data, x)
                 counts = machine.measure(plan.program)
                 self.assertEqual((counts["host_input"], counts["host_output"]), (1228800, 2142000))
+                self.assertEqual(plan.program.ddr, counts["host_input"] + counts["host_output"])
                 if kib == 4096:
                     self.assertEqual(counts["ddr_read"], counts["host_input"])
                     self.assertEqual(counts["ddr_write"], counts["host_output"])
@@ -254,6 +282,23 @@ module {
         self.assertLess(tiled["ddr_total"], whole["ddr_total"])
         self.assertGreater(tiled["macs"], whole["macs"])
         self.assertGreater(tiled["constants"], whole["constants"])
+        self.assertEqual((whole["gmem1_reads"], tiled["gmem1_reads"]), (153856, 133148))
+
+    def test_window_reuse(self):
+        plan = compile_graph(self.graph, 256, order="chain", policy="reuse")
+        self.ref.check(plan.data, self.image)
+        commands = plan.program.commands
+        pools = [c for c in commands if c.op == Op.MAXPOOL]
+        self.assertEqual(len(pools), 3)
+        self.assertTrue(all(c.a & c.dst & SRAM for c in pools))
+        repeated = [c for c in commands if c.passes == 4]
+        self.assertEqual(len(repeated), 1)
+        self.assertTrue(repeated[0].a & SRAM)
+        base = compile_graph(self.graph, 256).program
+        self.assertEqual(len(commands), len(base.commands))
+        stats = machine.measure(plan.program)
+        self.assertLess(stats["ddr_total"], machine.measure(base)["ddr_total"])
+        self.assertEqual(stats["gmem1_reads"], 100248)
 
     def test_resident_constants(self):
         plan = compile_graph(self.graph, 256, 64, order="chain", pin=16)

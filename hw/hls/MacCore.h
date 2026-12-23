@@ -11,7 +11,7 @@
 
 #ifdef FLINT_MAC_TEST_IO
 extern "C" uint64_t mac_iterations, mac_stripes, mac_bubbles;
-extern "C" uint64_t mac_stages[5], mac_batches;
+extern "C" uint64_t mac_stages[5], mac_batches, mac_point_reads;
 #define COUNT_STAGE(stage) (++mac_stages[stage])
 #define COUNT_WORD(port) (++mac_words[port])
 #else
@@ -43,6 +43,7 @@ static_assert((256 / WeightBanks) * 128 <= WeightDepth, "large output block");
 static_assert((128 / WeightBanks) * 256 <= WeightDepth, "medium output block");
 static_assert((64 / WeightBanks) * (128 * 9 / R) <= WeightDepth, "deepest reduction");
 static_assert(M * P * AccumDepth * sizeof(int32_t) == 16 * 1024, "accumulator capacity");
+static_assert(FLINT_LINE_DEPTH * R * 2 >= 512 * 16, "pointwise read capacity");
 
 #ifdef __SYNTHESIS__
 using Operand = ap_int<9>;
@@ -106,19 +107,19 @@ using Results = hls::stream<Result>;
 // The loader and window generator share exactly the same input row bounds.
 struct Batch {
   int c, h, w, k, left, stride;
-  int rowWords, stripe, depth, active, groups;
+  int rowWords, stripe, step, depth, active, groups;
   int x0, firstY, beginRow, endRow;
   int width(int x) const { return rowWords - x < stripe ? rowWords - x : stripe; }
 };
 
-// Read each new spatial row once per output block. Pointwise layers visit
-// the same CHW planes in flat stripes. Keep DDR bursts unconditional.
+// Visit each new spatial row once per output block. For pointwise layers
+// read consecutive stripes of a channel in one contiguous run.
 static void loadInputs(const uint32_t *arena, const uint32_t *sram,
     uint32_t src, bool local, Batch b, WordStream &inputs) {
 #pragma HLS INLINE off
   const bool point = b.k == 1;
   const int plane = b.h * b.w / 4;
-  const int step = point ? b.stripe : b.w / 4;
+  const int step = b.step;
   const int begin = point ? b.x0 : b.beginRow * step;
   const int end = point ? b.x0 + b.rowWords : b.endRow * step;
   for (int offset = begin; offset < end; offset += step) {
@@ -133,6 +134,9 @@ static void loadInputs(const uint32_t *arena, const uint32_t *sram,
           COUNT_STAGE(0);
         }
       } else {
+#ifdef FLINT_MAC_TEST_IO
+        if (point) ++mac_point_reads;
+#endif
       LoadWords:
         for (int i = 0; i < count; ++i) {
 #pragma HLS PIPELINE II=1
@@ -145,20 +149,27 @@ static void loadInputs(const uint32_t *arena, const uint32_t *sram,
   }
 }
 
-// As each fourth channel arrives, emit its windows directly. Only the
-// preceding three channels of this stripe need buffering for pointwise MACs.
-static void pointWindows(WordStream &inputs, Windows &windows, Batch b) {
+// Emit the first stripe as every fourth channel arrives. The spatial ring
+// is idle for 1x1, so use its four banks for the remaining stripes.
+static void pointWindows(WordStream &inputs, Windows &windows,
+    uint64_t lines[R][FLINT_LINE_DEPTH], Batch b) {
 #pragma HLS INLINE
   uint32_t held[R - 1][MaxWords];
 #pragma HLS ARRAY_PARTITION variable=held complete dim=1
-  for (int x = 0; x < b.rowWords; x += b.stripe) {
-    const int words = b.width(x);
-    int word = 0, lane = 0;
+  const int pitch = b.step / 2;
+  for (int x = 0; x < b.rowWords; x += b.step) {
+    const int span = b.rowWords - x < b.step ? b.rowWords - x : b.step;
+    int word = 0, lane = 0, base = 0;
+    uint32_t low = 0;
   PointLoop:
-    for (int i = 0; i < words * b.c; ++i) {
+    for (int i = 0; i < span * b.c; ++i) {
 #pragma HLS PIPELINE II=1
       const uint32_t value = inputs.read();
-      if (lane < R - 1) {
+      if (word >= b.stripe) {
+        if (!(word & 1)) low = value;
+        if ((word & 1) || word + 1 == span)
+          lines[lane][base + word / 2] = (word & 1) ? low | ((uint64_t)value << 32) : low;
+      } else if (lane < R - 1) {
         held[lane][word] = value;
       } else {
         Window window;
@@ -170,9 +181,33 @@ static void pointWindows(WordStream &inputs, Windows &windows, Batch b) {
         COUNT_STAGE(1);
         windows.write(window);
       }
-      if (++word == words) {
+      if (++word == span) {
         word = 0;
-        lane = (lane + 1) % R;
+        if (++lane == R) {
+          lane = 0;
+          base += pitch;
+        }
+      }
+    }
+    for (int start = b.stripe; start < span; start += b.stripe) {
+      const int words = span - start < b.stripe ? span - start : b.stripe;
+      base = start / 2;
+      word = 0;
+    PointReplay:
+      for (int i = 0; i < words * b.depth; ++i) {
+#pragma HLS PIPELINE II=1
+        Window window;
+        for (int r = 0; r < R; ++r) {
+#pragma HLS UNROLL
+          const uint64_t pair = lines[r][base + word / 2];
+          window.data[r] = (word & 1) ? pair >> 32 : (uint32_t)pair;
+        }
+        COUNT_STAGE(1);
+        windows.write(window);
+        if (++word == words) {
+          word = 0;
+          base += pitch;
+        }
       }
     }
   }
@@ -266,7 +301,7 @@ static void formWindows(WordStream &inputs, Windows &windows, Batch b, int x_zer
 #pragma HLS ARRAY_PARTITION variable=lines complete dim=1
 #pragma HLS BIND_STORAGE variable=lines type=ram_2p impl=bram
   if (b.k == 1) {
-    pointWindows(inputs, windows, b);
+    pointWindows(inputs, windows, lines, b);
     return;
   }
   const bool stem = b.k == 6;
@@ -602,6 +637,10 @@ OutputBlocks:
     // A full batch holds at most 4 * 1024 packed words at any width.
     // Subsequent batches on the same spatial row reuse the filled ring.
     const int batchWidth = BatchStripes * stripe;
+    // The four line banks hold 8192 words. Keep whole stripes together
+    // and preserve the direct streaming path for on-chip sources.
+    const int span = c <= 128 ? 64 : c <= 256 ? 32 : 16;
+    const int step = !point ? w / 4 : input.local() ? stripe : span;
     const uint32_t offset = output.word() + m0 * output_words;
     int loaded = 0;
     for (int y = 0; y < rows; ++y) {
@@ -612,7 +651,7 @@ OutputBlocks:
 #ifndef __SYNTHESIS__
         assert(words * active <= BatchWords);
 #endif
-        const Batch b{c, h, w, k, (int)cmd.left, stride, words, stripe, depth,
+        const Batch b{c, h, w, k, (int)cmd.left, stride, words, stripe, step, depth,
                       active, groups, x0, first, loaded, end};
 #ifdef FLINT_MAC_TEST_IO
         ++mac_batches;
