@@ -1,4 +1,4 @@
-"""Time the four baseline tile pairs on one KV260 CU with dense verification."""
+"""Time all baseline tile pairs on one KV260 CU with dense verification."""
 import csv
 import random
 from pathlib import Path
@@ -10,25 +10,9 @@ import numpy as np
 import onnx
 
 from .npu.compiler import compile_graph, import_model
-from .npu.isa import Op
 from .npu.machine import measure
 from .npu.reference import Reference
 from .profile_suite import record, run
-
-
-def dma_words(program):
-    # NpuVectors.h copies pitched tiles in chunks of at most 128 words.
-    # These are contiguous DMA loops. AXI can split them further.
-    total = chunks = 0
-    for cmd in program.commands:
-        if cmd.op not in (Op.LOAD, Op.STORE):
-            continue
-        plane = cmd.h * cmd.w
-        flat = cmd.pitch in (0, plane) and cmd.b in (0, plane)
-        words = plane * (cmd.c if flat else 1) // 4
-        total += cmd.c * plane // 4
-        chunks += (words + 127) // 128 * (1 if flat else cmd.c)
-    return round(total / chunks, 2) if chunks else 0
 
 
 def prepare(folder):
@@ -40,11 +24,11 @@ def prepare(folder):
     (folder / "expected.i8").write_bytes(b"".join(h.tobytes() for h in heads))
     (folder / "plans").mkdir()
     pairs = [name for name, _ in compile_graph(graph, 256, 64).tiled]
-    if len(pairs) != 4:
-        raise ValueError("expected four baseline tile pairs")
+    if len(pairs) != 5:
+        raise ValueError("expected five baseline tile pairs")
     plans = {}
     for rows in (64, 8):
-        for mask in range(16):
+        for mask in range(1 << len(pairs)):
             plan = compile_graph(graph, 256, rows, tile_mask=mask)
             if [name for name, _ in plan.tiled] != [p for i, p in enumerate(pairs) if mask & (1 << i)]:
                 raise ValueError("tile candidates changed between configurations")
@@ -54,7 +38,7 @@ def prepare(folder):
             plans[key] = dict(rows=rows, mask=mask, commands=stats["commands"],
                               halo_macs=stats["macs"] - plan.useful_macs, parameter_bytes=stats["constants"],
                               ddr_bytes=stats["ddr_total"], gmem1_reads=stats["gmem1_reads"],
-                              dma_words=dma_words(plan.program))
+                              sram_bytes=stats["sram_read"] + stats["sram_write"])
     # Reverse the second pass to balance linear drift across the experiment.
     order = list(plans)
     random.Random(260).shuffle(order)
@@ -85,7 +69,8 @@ def report(samples):
     # Leave every 8-row measurement out of the choice.
     train = [s for s in samples if s["rows"] == 64]
     selected = 0
-    for i in range(4):
+    masks = 1 + max(s["mask"] for s in train)
+    for i in range((masks - 1).bit_length()):
         on, off = (np.mean([s["p50_ms"] for s in train if ((s["mask"] >> i) & 1) == bit])
                    for bit in (1, 0))
         if on < off:
@@ -93,7 +78,7 @@ def report(samples):
         print(f"FLINT_TILE_EFFECT bit={i} delta_ms={on - off:.3f}")
     for rows in (64, 8):
         grid = [s for s in samples if s["rows"] == rows]
-        times = [[s["p50_ms"] for s in grid if s["mask"] == mask] for mask in range(16)]
+        times = [[s["p50_ms"] for s in grid if s["mask"] == mask] for mask in range(masks)]
         medians = np.mean(times, axis=1)
         best = int(np.argmin(medians))
         fewest = min(grid, key=lambda s: s["ddr_bytes"])["mask"]

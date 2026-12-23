@@ -23,7 +23,8 @@ void createInstruction(OpBuilder &b, const Command &c, StringRef origin) {
     b.create<CopyOp>(loc, c.a, c.dst, shape, origin, c.pitch, c.b);
     break;
   case Conv:
-    b.create<ConvolveOp>(loc, c.a, c.dst, shape, origin, output, c.k, c.stride, c.left, c.top, c.params);
+    b.create<ConvolveOp>(loc, c.a, c.dst, shape, origin, output, c.k, c.stride, c.left, c.top,
+                         c.params, c.pitch, c.b);
     break;
   case Map:
     b.create<LookupOp>(loc, c.a, c.dst, shape, origin, c.params);
@@ -79,6 +80,8 @@ Command decode(Operation &op) {
     c.stride = get("stride");
     c.left = get("left");
     c.top = get("top");
+    c.pitch = get("srcPitch");
+    c.b = get("dstPitch");
     c.params = get("params");
   } else if (isa<LookupOp, ResidualOp>(op)) {
     c.op = isa<LookupOp>(op) ? Map : Add;

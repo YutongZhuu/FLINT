@@ -18,19 +18,19 @@ class TestTileSuite(unittest.TestCase):
                 list(trials(run + bad, plans, order))
 
     def test_held_out_selection(self):
-        # The first and third pairs help in training. The second and
-        # fourth help on the unseen grid, which must not affect selection.
+        # Odd pairs help in training. Even pairs help on the unseen grid,
+        # which must not affect selection.
         samples = []
-        for rows, best in ((64, 5), (8, 10)):
-            for mask in range(16):
+        for rows, best in ((64, 21), (8, 10)):
+            for mask in range(32):
                 for repeat in (0, 0.25):
                     samples.append(dict(rows=rows, mask=mask, ddr_bytes=100 - mask,
                                         p50_ms=10 + bin(mask ^ best).count("1") + repeat))
         with patch("builtins.print") as log:
             report(samples)
         train, held = [call.args[0] for call in log.call_args_list[-2:]]
-        self.assertIn("rows=64 selected=5", train)
+        self.assertIn("rows=64 selected=21", train)
         self.assertIn("beats_controls=1", train)
-        self.assertIn("rows=8 selected=5", held)
-        self.assertIn("best=10 gap_ms=4.000", held)
+        self.assertIn("rows=8 selected=21", held)
+        self.assertIn("best=10 gap_ms=5.000", held)
         self.assertIn("beats_controls=0", held)

@@ -20,14 +20,10 @@ make hls-build build hls-logs hls-fetch CUS=1 MAC_CHANNELS=16 SRAM_KIB=256 KV260
 ```
 
 The sample and its inverse matched all three raw heads and decoded outputs.
-Host timings cover 50 frames after three warmups per schedule on the same
-bitstream, including input synchronization and dense output readback.
-
-| Schedule | Commands | FPS | Median ms | p95 ms |
-| --- | ---: | ---: | ---: | ---: |
-| 64 rows | 200 | 5.189 | 192.649 | 193.063 |
-| Untiled | 76 | 5.399 | 185.183 | 185.484 |
-| 64 rows, repeat | 200 | 5.165 | 192.696 | 195.418 |
+The untiled 76-command program reached 5.399 FPS, with 185.183 ms median
+and 185.484 ms p95 over 50 frames after three warmups, including input
+synchronization and dense output readback. That bitstream predates direct
+tile access. The new tiled schedules need a fresh hardware measurement.
 
 Use host elapsed times for latency. The 32-channel configuration is
 experimental. Its [earlier build missed setup timing](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387).
@@ -85,7 +81,8 @@ memory path without convolution. If the minimal case passes, run
 | 6 | `local` | Small 1×1 with SRAM load, commit and store |
 | 7 | `stem-ddr` | Cropped 6×6 stem with 640-pixel input rows in DDR, two commits |
 | 8 | `stem-sram` | Same stem in SRAM, second batch reuses the line buffer |
-| 9 | `original` | First transaction of the original test, three full DDR batches and a short tail |
+| 9 | `pitched` | Two 1×1 commands fill alternating channel rows, 2,178 output words |
+| 10 | `original` | First transaction of the original test, three full DDR batches and a short tail |
 
 Total traffic can exceed FIFO capacity as the consumer drains it. Check
 actual occupancy and blocked reads or writes. Use the simulator's completed

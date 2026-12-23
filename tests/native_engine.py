@@ -77,7 +77,7 @@ class Engine:
 
     def check_conv(self, cmd, image, params, expected):
         # Isolate a single descriptor in a DDR-only FLNT program.
-        op = replace(cmd, a=0, dst=image.nbytes, params=0)
+        op = replace(cmd, a=0, dst=image.nbytes, params=0, b=0, pitch=0)
         p = Program(0, image.nbytes + expected.nbytes, Buffer(0, *image.shape),
                     (op.output,), (op,), params)
         self.check(p, image, [expected])

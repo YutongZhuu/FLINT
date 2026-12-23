@@ -63,7 +63,7 @@ class Buffer:
             raise ValueError(f"invalid or out-of-range buffer {self}")
 
     def overlaps(self, other):
-        # Conservative for strided copies. The compiler never interleaves
+        # Conservative for pitched planes. The compiler never interleaves
         # the storage of a source and destination of the same instruction.
         return (not ((self.addr ^ other.addr) & SRAM) and
                 self.offset < other.end and other.offset < self.end)
@@ -82,7 +82,7 @@ class Command:
     c: int
     h: int
     w: int
-    b: int = 0  # ADD input B, or destination channel pitch for STORE/COPY
+    b: int = 0  # ADD input B, or destination channel pitch for CONV/STORE/COPY
     m: int = 0
     oh: int = 0
     ow: int = 0
@@ -91,7 +91,7 @@ class Command:
     left: int = 0
     top: int = 0
     params: int = 0
-    pitch: int = 0  # source channel pitch for LOAD/COPY
+    pitch: int = 0  # source channel pitch for CONV/LOAD/COPY
 
     @property
     def inputs(self):
@@ -103,7 +103,7 @@ class Command:
     @property
     def output(self):
         if self.op == Op.CONV:
-            return Buffer(self.dst, self.m, self.oh, self.ow)
+            return Buffer(self.dst, self.m, self.oh, self.ow, self.b)
         if self.op == Op.RESIZE:
             return Buffer(self.dst, self.c, 2 * self.h, 2 * self.w)
         return Buffer(self.dst, self.c, self.h, self.w, self.b if self.op in (Op.STORE, Op.COPY) else 0)
@@ -178,8 +178,8 @@ class Command:
                 raise ValueError("invalid convolution geometry")
         elif any((self.m, self.oh, self.ow, self.k, self.stride, self.left, self.top)):
             raise ValueError("unexpected convolution fields")
-        if ((self.op not in (Op.ADD, Op.STORE, Op.COPY) and self.b) or
-                (self.op not in (Op.LOAD, Op.COPY) and self.pitch) or
+        if ((self.op not in (Op.ADD, Op.STORE, Op.COPY, Op.CONV) and self.b) or
+                (self.op not in (Op.LOAD, Op.COPY, Op.CONV) and self.pitch) or
                 (self.op not in (Op.CONV, Op.MAP, Op.ADD) and self.params)):
             raise ValueError("unexpected operand")
         if self.op in (Op.LOAD, Op.STORE, Op.COPY):
