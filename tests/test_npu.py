@@ -16,7 +16,7 @@ import onnx
 from native_engine import Engine, pack_fixture
 from scripts.npu import machine
 from scripts.npu.isa import ADD_PARAMS, COMMAND, CONV_PARAMS, SRAM, Buffer, Command, Op, Program
-from scripts.npu.compiler import COMPILER, Graph, compile_graph, import_model
+from scripts.npu.compiler import COMPILER, compile_graph, import_model
 from scripts.npu.reference import Reference
 
 
@@ -127,15 +127,19 @@ class TestMachine(unittest.TestCase):
             ops.append(f'%{i} = "flint.map"(%{src}) <{{tensor = "v{i}", table = '
                        f'dense<"0x{table.tobytes().hex()}"> : tensor<256xi8>}}> : ({t}) -> {t}')
         ops.append(f'"flint.output"(%4, %5) : ({t}, {t}) -> ()')
-        graph = Graph("x", (1, 8, 32), ("v4", "v5"), ("module {\n" + "\n".join(ops) + "\n}").encode())
-        for alias in (True, False):
-            plan = compile_graph(graph, 0, alias=alias)
-            self.assertEqual(len(plan.program.commands), 3 if alias else 5)
-            self.assertEqual(plan.program.constants, mapped.tobytes())
-            image = values.reshape(graph.shape)
-            out = machine.run(plan.data, image)
-            np.testing.assert_array_equal(np.array(out).reshape(2, 256), [values, mapped])
-            Engine(256).check(plan.program, image, out)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "identity.mlir"
+            path.write_text("module {\n" + "\n".join(ops) + "\n}")
+            image = values.reshape(1, 8, 32)
+            for options, count in [([], 3), (["--copy"], 5)]:
+                subprocess.check_output([COMPILER, path, "--kib", "0", "--out", folder, *options])
+                data = (path.parent / "program.flint").read_bytes()
+                program = Program.decode(data)
+                self.assertEqual(len(program.commands), count)
+                self.assertEqual(program.constants, mapped.tobytes())
+                out = machine.run(data, image)
+                np.testing.assert_array_equal(np.array(out).reshape(2, 256), [values, mapped])
+                Engine(256).check(program, image, out)
 
     def test_add_codes(self):
         x, y = np.meshgrid(np.arange(-128, 128, dtype=np.int8),
