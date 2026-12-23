@@ -36,6 +36,21 @@ class TestReport(unittest.TestCase):
             self.assertEqual(pixels.tobytes(), self.image.tobytes())
         self.assertFalse((self.path / "comparison.html").exists())
 
+    def test_labels_at_image_edge(self):
+        self.run_log("FLINT_DETECTIONS count=2\n"
+                     "FLINT_DETECTION class_id=0 score=0.9 box_xyxy=270,0,300,40\n"
+                     "FLINT_DETECTION class_id=5 score=0.7 box_xyxy=271,1,300,150", "run")
+        svg = ElementTree.parse(self.path / "detections.svg")
+        labels = []
+        for group in svg.findall(".//{*}g[{*}text]"):
+            pos = group.get("transform").removeprefix("translate(").removesuffix(")")
+            x, y = map(float, pos.split())
+            rect = group.find("{*}rect")
+            labels.append((x, y, x + float(rect.get("width")), y + float(rect.get("height"))))
+        a, b = labels
+        self.assertTrue(all(0 <= x < r <= 900 and 0 <= y < d <= 480 for x, y, r, d in labels))
+        self.assertTrue(a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
     def test_comparison(self):
         log = ("FLINT_COMPARE engine=cpu runs=2 warmup=1 prepare_ms=1 inference_ms=98 post_ms=1 frame_ms=100 fps=10\n"
                "FLINT_COMPARE engine=simulation runs=2 warmup=1 prepare_ms=1 inference_ms=48 post_ms=1 frame_ms=50 fps=20\n"
