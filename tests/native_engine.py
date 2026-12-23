@@ -1,14 +1,24 @@
 """Native FLNT kernel harness with guard bytes and logical port counters."""
 import ctypes as ct
-from dataclasses import replace
+from dataclasses import astuple, replace
 from pathlib import Path
 
 import numpy as np
 
 from scripts.npu import machine
-from scripts.npu.isa import Buffer, Program
+from scripts.npu.isa import BUFFER, COMMAND, HEADER, MAGIC, VERSION, Buffer, Program
 
 BUILD = Path("build/npu").resolve()
+
+
+def pack_fixture(program):
+    """Build synthetic kernel inputs for isolated opcode and corruption tests."""
+    program.check()
+    header = HEADER.pack(MAGIC, VERSION, program.sram, program.ddr, len(program.outputs),
+                         len(program.commands), len(program.constants), program.resident)
+    io = b"".join(BUFFER.pack(b.addr, *b.shape) for b in (program.image, *program.outputs))
+    code = b"".join(COMMAND.pack(*astuple(cmd)) for cmd in program.commands)
+    return header + io + code + program.constants
 
 
 class Engine:
@@ -28,8 +38,8 @@ class Engine:
         self.kernel.argtypes = [ct.c_void_p] * 3 + [ct.c_uint32] * 2 + [ct.c_uint64]
         self.kernel.restype = None
 
-    def launch(self, program, image, tag=0, patch=None, truncate=0):
-        code = np.frombuffer(program.encode(), "<u4").copy()
+    def launch(self, program, image, tag=0, patch=None, truncate=0, binary=None):
+        code = np.frombuffer(binary if binary is not None else pack_fixture(program), "<u4").copy()
         for index, value in (patch or {}).items():
             code[index] = value
         size = code.nbytes - truncate
@@ -53,8 +63,8 @@ class Engine:
         np.testing.assert_array_equal(storage[-64:], -31)
         return tuple(map(int, status)), arena
 
-    def check(self, program, image, heads, tag=0, warm=False):
-        status, arena = self.launch(program, image, tag)
+    def check(self, program, image, heads, tag=0, warm=False, binary=None):
+        status, arena = self.launch(program, image, tag, binary=binary)
         filled = 0 if warm else program.resident
         np.testing.assert_equal(status, (0, len(program.commands), filled, self.capacity))
         counts = machine.measure(program)

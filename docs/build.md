@@ -8,9 +8,10 @@ ordinary inference.
 
 ## Artifacts
 
-The Mac stores a successful build in `build/kv260/`. The [compiler](../scripts/npu/__main__.py)
-also exports the boundary subgraphs from the original model so the input
-scale, zero point and detection decoder match its calibration.
+The Mac stores a successful build in `build/kv260/`. The [MLIR compiler](compiler.md)
+emits the accelerator program. The [host tools](../scripts/npu/host.py)
+export the boundary subgraphs from the original model so the input scale,
+zero point and detection decoder match its calibration.
 
 | File | Purpose |
 | --- | --- |

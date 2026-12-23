@@ -7,10 +7,9 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 
+from .compiler import compile_graph, import_model
 from .isa import Op, SRAM
-from .lower import lower
 from .reference import Reference
-from .schedule import schedule
 
 
 def batches(cmd, stripe):
@@ -88,17 +87,17 @@ def cpu(model, graph, image, heads):
 
 def main():
     model = onnx.load("models/yolov5n-int8.onnx")
-    graph = lower(model)
-    programs = {rows: schedule(graph, 256 * 1024, rows).program for rows in (0, 32, 64)}
-    for rows, program in programs.items():
+    graph = import_model(model)
+    plans = {rows: compile_graph(graph, 256, rows) for rows in (0, 32, 64)}
+    for rows, plan in plans.items():
         for width in (8, 16, 32):
-            c = work(program.commands, width)
+            c = work(plan.program.commands, width)
             fill = c["macs"] / (c["issues"] * width * 16)
             fields = " ".join(f"{k}={v}" for k, v in c.items())
             print(f"FLINT_PIPELINE rows={rows} channels={width} lane_fill_pct={100*fill:.3f} "
                   f"{fields} ideal_conv_ms_at_200mhz={c['floor']/200000:.3f}")
     source = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
-    image, heads, _ = Reference(model, graph).check(programs[0].encode(), source)
+    image, heads, _ = Reference(model, graph).check(plans[0].data, source)
     cpu(model, graph, image, heads)
 
 
