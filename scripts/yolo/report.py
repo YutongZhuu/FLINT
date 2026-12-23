@@ -13,20 +13,47 @@ from PIL import Image
 
 from .postprocess_yolo import NAMES
 
+LABEL_HEIGHT = 34
+
 
 def records(log, tag):
     return [dict(field.split("=", 1) for field in shlex.split(line)[1:])
             for line in log.splitlines() if line.startswith("FLINT_" + tag + " ")]
 
 
-def annotate(image, boxes):
+def label_position(box, canvas, width, placed):
+    """Prefer a free corner, then minimize overlap with higher-scoring labels."""
+    x, y, right, bottom = box
+    w, h = canvas
+    best = (float("inf"), 0, 0)
+    for top in (y - LABEL_HEIGHT, bottom, y, bottom - LABEL_HEIGHT):
+        ty = min(max(0, top), h - LABEL_HEIGHT)
+        # Inset outside labels by eight pixels to keep them attached to the box.
+        for left in (x, right - width, x - width + 8, right - 8):
+            tx = min(max(0, left), w - width)
+            worst = 0
+            for px, py, size in placed:
+                dx = min(tx + width, px + size) - max(tx, px)
+                dy = LABEL_HEIGHT - abs(ty - py)
+                if dx > 0 and dy > 0:
+                    worst = max(worst, dx * dy / min(width, size))
+            if not worst:
+                return tx, ty
+            best = min(best, (worst, tx, ty))
+    return best[1:]
+
+
+def annotate(image, boxes, encoding="png"):
     w, h = image.size
     data = BytesIO()
-    image.save(data, format="PNG")
+    image.save(data, format=encoding, quality=88)
     pixels = base64.b64encode(data.getvalue()).decode()
     scale = min(w / 810, h / 480)
+    if len(boxes) > 6:
+        scale *= .8
     marks = []
     tags = []
+    placed = []
     colors = ("#48f3ce", "#ffc85a", "#99bfff", "#ff9eb4")
     for box in boxes:
         cls, score = int(box["class_id"]), float(box["score"])
@@ -39,14 +66,15 @@ def annotate(image, boxes):
         marks.append(f'<rect x="{x}" y="{y}" width="{right-x}" height="{bottom-y}" '
                      f'fill="none" stroke="{color}" stroke-width="{4*scale}"/>')
         width = 14 * len(label) + 18
-        tx = min(x / scale, w / scale - width)
-        ty = max(0, y / scale - 34)
-        tags.append(f'<g transform="translate({tx} {ty})"><rect width="{width}" height="34" '
+        bounds = (x / scale, y / scale, right / scale, bottom / scale)
+        tx, ty = label_position(bounds, (w / scale, h / scale), width, placed)
+        placed.append((tx, ty, width))
+        tags.append(f'<g transform="translate({tx} {ty})"><rect width="{width}" height="{LABEL_HEIGHT}" '
                     f'rx="4" fill="{color}"/><text x="9" y="24">{escape(label)}</text></g>')
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
             f'viewBox="0 0 {w} {h}" role="img">'
             f'<title>{len(boxes)} detections on the original RGB image</title>'
-            f'<image width="{w}" height="{h}" href="data:image/png;base64,{pixels}"/>'
+            f'<image width="{w}" height="{h}" href="data:image/{encoding};base64,{pixels}"/>'
             f'<g>{"".join(marks)}<g transform="scale({scale})" font-family="monospace" '
             f'font-size="22" font-weight="bold" fill="#071e25">{"".join(tags)}</g></g></svg>')
 

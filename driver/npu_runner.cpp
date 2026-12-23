@@ -19,6 +19,12 @@ using namespace flint;
 using Words = std::vector<uint32_t>;
 using Clock = std::chrono::steady_clock;
 constexpr uint32_t MaxBytes = 256U << 20;
+#ifdef FLINT_MOCK_XRT
+constexpr bool Simulation = true;
+#else
+constexpr bool Simulation = false;
+#endif
+constexpr const char *Engine = Simulation ? "simulation" : "fpga";
 
 void require(bool ok, const std::string &message) {
   if (!ok)
@@ -167,6 +173,7 @@ struct Options {
   unsigned warmup, runs, workers;
   unsigned sources = 0, period = 0;
   bool compact = false, compare = false;
+  bool video = false;
 };
 
 template<class Infer>
@@ -209,14 +216,10 @@ void compare(const Options &options, const Detector &detector, const char *input
         t.prepare / n, t.inference / n, t.post / n, total / n, 1000 * n / total);
     return total;
   };
-#ifdef FLINT_MOCK_XRT
-  report("cpu", times[0]);
-  report("simulation", times[1]);
-#else
   const auto baseline = report("cpu", times[0]);
-  const auto accelerated = report("fpga", times[1]);
-  std::fprintf(stderr, "FLINT_SPEEDUP scope=rgb_to_boxes ratio=%.4f\n", baseline / accelerated);
-#endif
+  const auto accelerated = report(Engine, times[1]);
+  if (!Simulation)
+    std::fprintf(stderr, "FLINT_SPEEDUP scope=rgb_to_boxes ratio=%.4f\n", baseline / accelerated);
   std::fprintf(stderr, "FLINT_VERIFY stage=compare status=pass pairs=%u\n", options.runs + options.warmup);
   detector.report(boxes[1]);
 }
@@ -333,14 +336,20 @@ void execute(const char *xclbin, Words program, const char *input,
     auto &unit = units.front();
     xrt::bo spare(device, plan.header.ddr, unit.kernel.group_id(1));
     auto *current = unit.arena.map<int8_t *>();
+    std::vector<int8_t> cpu;
+    if (options.video) {
+      cpu.resize(plan.header.ddr + plan.header.available());
+      std::fprintf(stderr, "FLINT_VIDEO engine=%s\n", Engine);
+    }
     replay(*detector, input, options.sources, options.runs, options.period,
         current, spare.map<int8_t *>(), [&](int8_t *arena) {
+          if (options.video && arena == cpu.data()) return runCpu(program.data(), arena);
           if (current != arena) {
             std::swap(unit.arena, spare);
             current = arena;
           }
           batch(1, 0, unit.launches ? nullptr : "cold");
-        });
+        }, options.video ? cpu.data() : nullptr);
     return;
   }
   if (detector) {
@@ -394,19 +403,21 @@ void execute(const char *xclbin, Words program, const char *input,
 int main(int argc, char **argv) try {
   require(argc >= 7,
       "usage: npu_runner xclbin program input 256|512 1|2 run tables [--compact]|probe|"
-      "compare tables warmup runs|benchmark warmup runs workers|stream tables sources runs period_ms [--compact]");
+      "compare tables warmup runs|benchmark warmup runs workers|stream tables sources runs period_ms [--compact]|"
+      "video tables frames period_ms");
   const std::string kib = argv[4], mode = argv[6];
   require(kib == "256" || kib == "512", "bad firmware SRAM capacity");
   const unsigned available = number(argv[5], 1, 2);
   Options options{mode == "probe", mode == "benchmark", 0, 1, mode == "probe" ? available : 1};
   options.compare = mode == "compare";
+  options.video = mode == "video";
   if (((mode == "run" && argc == 9) || (mode == "stream" && argc == 12)) &&
       std::string(argv[argc - 1]) == "--compact") {
     options.compact = true;
     --argc;
   }
   require((options.benchmark && argc == 10) || (options.probe && argc == 7) ||
-          (options.compare && argc == 10) ||
+          ((options.compare || options.video) && argc == 10) ||
           (mode == "run" && argc == 8) || (mode == "stream" && argc == 11),
           "bad runner mode or argument count");
   if (options.compare) {
@@ -417,6 +428,9 @@ int main(int argc, char **argv) try {
     options.runs = number(argv[8], 1, 999999);
     options.workers = number(argv[9], 1, available);
     require(options.workers <= options.runs, "too few frames for requested concurrency");
+  } else if (options.video) {
+    options.sources = options.runs = number(argv[8], 2, 999999);
+    options.period = number(argv[9], 1, 9999);
   } else if (mode == "stream") {
     options.sources = number(argv[8], 1, 999999);
     options.runs = number(argv[9], 1, 999999);

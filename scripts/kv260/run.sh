@@ -10,7 +10,7 @@ unset XCL_EMULATION_MODE XRT_INI_PATH
 read -r action warmup runs workers sources period compact < request
 input=images.i8
 if [[ $action == run || $action == compare ]]; then input=input.ppm; fi
-if [[ $action == stream ]]; then input=frames; fi
+if [[ $action == stream || $action == video ]]; then input=frames; fi
 # A deployment can replace the active path between suite calls. Hash and
 # load the same private copy, outside the measured interval.
 cp "$fw/flint.xclbin" "$runtime/flint.xclbin"
@@ -19,6 +19,7 @@ command=("$runtime/npu_runner" "$runtime/flint.xclbin" "$runtime/program.flint" 
 case "$action" in
   run) command+=(run "$runtime/detector.bin") ;;
   compare) command+=(compare "$runtime/detector.bin" "$warmup" "$runs") ;;
+  video) command+=(video "$runtime/detector.bin" "$sources" "$period") ;;
   stream) command+=(stream "$runtime/detector.bin" "$sources" "$runs" "$period") ;;
   probe) command+=(probe) ;;
   benchmark|profile|tile-suite)
