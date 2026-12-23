@@ -17,7 +17,7 @@ cl::opt<std::string> input(cl::Positional, cl::Required, cl::desc("model.onnx | 
 cl::opt<std::string> out("out", cl::init("build/npu"), cl::desc("Output directory"));
 cl::opt<unsigned> kib("kib", cl::init(256), cl::desc("Total SRAM in KiB"));
 cl::opt<unsigned> pin("pin", cl::init(0), cl::desc("Weight reservation in KiB"));
-cl::opt<unsigned> rows("rows", cl::init(64), cl::desc("Tile height limit, zero disables tiling"));
+cl::opt<unsigned> rows("rows", cl::init(0), cl::desc("Tile height limit, default untiled"));
 cl::opt<uint64_t> tileMask("tile-mask", cl::desc("Select baseline tile pairs, low bit first"));
 cl::opt<std::string> order("order", cl::init("graph"), cl::desc("graph or chain"));
 cl::opt<std::string> policy("policy", cl::init("first"), cl::desc("first or reuse"));
