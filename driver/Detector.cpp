@@ -167,6 +167,10 @@ Detector::Detector(const char *path, Region input, const std::vector<Region> &ou
 
 Image Detector::prepare(const char *path, int8_t *arena) const {
   std::ifstream file(path, std::ios::binary);
+  return prepare(file, arena);
+}
+
+Image Detector::prepare(std::istream &file, int8_t *arena) const {
   std::string magic;
   int w, h, maximum;
   if (!(file >> magic >> w >> h >> maximum) || magic != "P6" || maximum != 255 ||
@@ -426,10 +430,10 @@ std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena,
   return boxes;
 }
 
-void Detector::report(const std::vector<Detection> &boxes) const {
-  std::fprintf(stderr, "FLINT_DETECTIONS count=%zu\n", boxes.size());
+void Detector::report(const std::vector<Detection> &boxes, std::FILE *out) const {
+  std::fprintf(out, "FLINT_DETECTIONS count=%zu\n", boxes.size());
   for (auto &b : boxes)
-    std::fprintf(stderr, "FLINT_DETECTION class_id=%u label=%s score=%.4f box_xyxy=%.1f,%.1f,%.1f,%.1f\n",
+    std::fprintf(out, "FLINT_DETECTION class_id=%u label=%s score=%.4f box_xyxy=%.1f,%.1f,%.1f,%.1f\n",
         b.label, labels[b.label].c_str(), b.score, b.x0, b.y0, b.x1, b.y1);
 }
 } // namespace flint

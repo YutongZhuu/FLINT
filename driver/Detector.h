@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Npu.h"
+#include <cstdio>
 #include <istream>
 #include <string>
 #include <vector>
@@ -52,7 +53,8 @@ public:
   unsigned cutoff(unsigned level, float threshold = Confidence) const;
   static unsigned candidateCount(const int8_t *src, unsigned plane);
   Image prepare(const char *path, int8_t *arena) const;
+  Image prepare(std::istream &file, int8_t *arena) const;
   std::vector<Detection> decode(const Image &image, const int8_t *arena, float threshold = Confidence) const;
-  void report(const std::vector<Detection> &boxes) const;
+  void report(const std::vector<Detection> &boxes, std::FILE *out = stderr) const;
 };
 } // namespace flint

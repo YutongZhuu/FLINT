@@ -589,6 +589,38 @@ class TestHardware(unittest.TestCase):
                 self.assertNotEqual(failed.returncode, 0)
                 self.assertNotIn("FLINT_VERIFY", failed.stderr)
 
+    def test_camera(self):
+        import select
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            host.export(self.model, self.graph, folder)
+            (folder / "program.flint").write_bytes(self.pinned_bytes)
+            with Image.open("samples/bus.jpg") as image:
+                image.save(folder / "frame.ppm")
+            args = [BUILD / "runner", "mock.xclbin", "program.flint", "-", "512", "1",
+                    "camera", "detector.bin"]
+            blank = b"P6\n1 1\n255\n\n\x00 "
+            with subprocess.Popen(args, cwd=d, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as runner:
+                runner.stdin.write(blank)
+                runner.stdin.flush()
+                # A camera client waits for the response before sending another frame.
+                self.assertTrue(select.select([runner.stdout], [], [], 30)[0])
+                self.assertEqual(runner.stdout.readline(), b"FLINT_DETECTIONS count=0\n")
+                output, log = runner.communicate((folder / "frame.ppm").read_bytes(), timeout=30)
+                self.assertEqual(runner.returncode, 0, log)
+            header, *boxes = output.splitlines()
+            self.assertEqual(header, f"FLINT_DETECTIONS count={len(boxes)}".encode())
+            self.assertIn(b" label=bus ", output)
+            self.assertEqual(log.count(b"FLINT_PROGRAM "), 1)
+            self.assertNotIn(b"FLINT_DETECTION", log)
+            self.assertFalse((folder / "heads.i8").exists())
+            for partial in [blank[:3], blank[:-1]]:
+                failed = subprocess.run(args, cwd=d, input=partial, capture_output=True, timeout=30)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(b"FLINT_ERROR stage=runner", failed.stderr)
+                self.assertEqual(failed.stdout, b"")
+
     def test_compare(self):
         with TemporaryDirectory() as d:
             folder = Path(d)
