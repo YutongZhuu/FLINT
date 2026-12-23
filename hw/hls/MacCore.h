@@ -535,6 +535,62 @@ CommitWords:
   }
 }
 
+// Compact 255 channels staged for up to 64 pixels. Read each objectness
+// word once. Only survivors need class and coordinate reads.
+static int emitCandidates(const uint32_t staged[BatchWords], uint32_t *arena,
+    uint32_t dst, int plane, int first, int words, int cutoff) {
+#pragma HLS INLINE off
+  // One 255-channel batch holds at most 16 words (64 pixels) per
+  // channel. Reserve three words per anchor even if every lane passes.
+  uint32_t rows[3 * 3 * P * (BatchWords / 255)];
+#pragma HLS BIND_STORAGE variable=rows type=ram_1p impl=bram
+  int count = 0;
+  for (int a = 0; a < 3; ++a) {
+    const int base = a * 85 * words;
+    for (int i = 0; i < words; ++i) {
+#pragma HLS LOOP_TRIPCOUNT min=1 max=16
+      const uint32_t obj = staged[base + 4 * words + i];
+      for (int p = 0; p < 4; ++p) {
+        const int shift = 8 * p;
+        const int8_t q = (int8_t)(obj >> shift);
+        if (q + 128 < cutoff)
+          continue;
+        int8_t best = -128;
+        int label = 0;
+      FindClass:
+        for (int c = 0; c < 80; ++c) {
+#pragma HLS PIPELINE II=1
+          const int8_t score = (int8_t)(staged[base + (5 + c) * words + i] >> shift);
+          if (score > best) {
+            best = score;
+            label = c;
+          }
+        }
+        uint32_t coords = 0;
+        for (int j = 0; j < 4; ++j) {
+#pragma HLS PIPELINE II=1
+          uint32_t code = (staged[base + j * words + i] >> shift) & 255;
+          coords |= code << (8 * j);
+        }
+        const unsigned rank = a * plane + 4 * (first + i) + p;
+        rows[3 * count] = rank | (label << 16) | ((uint32_t)(uint8_t)q << 24);
+        rows[3 * count + 1] = coords;
+        rows[3 * count + 2] = (uint8_t)best;
+        ++count;
+      }
+    }
+  }
+WriteCandidates:
+  for (int j = 0; j < 3 * count; ++j) {
+#pragma HLS PIPELINE II=1
+#pragma HLS LOOP_TRIPCOUNT min=0 max=576
+    arena[dst + j] = rows[j];
+    COUNT_WORD(3);
+    COUNT_STAGE(3);
+  }
+  return count;
+}
+
 static void runMac(uint32_t *arena, const flint::ProgramBeat *program,
     uint32_t weight, uint32_t bias, const flint::Command &cmd, int x_zero,
     int w_zero, uint32_t multiplier, int y_zero, int silu, uint32_t *sram,
@@ -584,6 +640,7 @@ static void runMac(uint32_t *arena, const flint::ProgramBeat *program,
 #pragma HLS BIND_STORAGE variable=weights type=ram_1p impl=uram
 #endif
 
+  int emitted = 0;
 OutputBlocks:
   for (int m0 = 0; m0 < m; m0 += block) {
     const int active = m - m0 < block ? m - m0 : block;
@@ -660,12 +717,20 @@ OutputBlocks:
             weights, biases, lut, x_zero, w_zero, y_zero, silu, multiplier);
         loaded = end;
         const uint32_t start = offset + y * row_words + x0;
-        if (output.local())
+        if (cmd.op == flint::Detect)
+          emitted += emitCandidates(staged, arena, offset + 1 + 3 * emitted, oh * ow,
+              x0, words, cmd.b);
+        else if (output.local())
           commitLocal(staged, sram, start, output_words, active, words);
         else
           commitDDR(staged, arena, start, output_words, active, words);
       }
     }
+  }
+  if (cmd.op == flint::Detect) {
+    arena[output.word()] = emitted;
+    COUNT_WORD(3);
+    COUNT_STAGE(3);
   }
 }
 } // namespace

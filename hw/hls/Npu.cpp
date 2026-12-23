@@ -60,6 +60,7 @@ static Error execute(const Command &cmd, const Header &header,
   case Copy:
     transfer(cmd, arena, sram);
     break;
+  case Detect:
   case Conv:
     return convolution(cmd, header, program, params, local, arena, sram);
   case Map:

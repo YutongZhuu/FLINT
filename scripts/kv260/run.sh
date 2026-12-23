@@ -7,7 +7,7 @@ read -r mode abi kib cus < "$fw/build-info"
 [[ $abi == npu-v1 && $kib =~ ^(256|512)$ && $cus =~ ^[12]$ ]] ||
   { echo "FLINT_ERROR stage=runner Expected FLNT v1 firmware. Build and deploy it first." >&2; exit 2; }
 unset XCL_EMULATION_MODE XRT_INI_PATH
-read -r action warmup runs workers sources period < request
+read -r action warmup runs workers sources period compact < request
 input=images.i8
 if [[ $action == run ]]; then input=input.ppm; fi
 if [[ $action == stream ]]; then input=frames; fi
@@ -26,6 +26,7 @@ case "$action" in
     ;;
   *) echo "FLINT_ERROR stage=runner Unknown action $action" >&2; exit 2 ;;
 esac
+if [[ $compact == 1 ]]; then command+=(--compact); fi
 if [[ $action == profile ]]; then
   case "$mode" in
     0) export XRT_INI_PATH="$runtime/xrt-host-profile.ini" ;;

@@ -75,7 +75,7 @@ Plan preflight(const Words &program, uint32_t capacity) {
   access(input, 0, true, 0);
   for (unsigned pc = 0; pc < h.commands; ++pc) {
     const Command cmd = decodeCommand(words + h.code() + 16 * pc);
-    const Error error = cmd.validate(h);
+    const Error error = cmd.op == Detect ? BadOpcode : cmd.validate(h);
     require(error == Success, "invalid command at PC " + std::to_string(pc) +
         " error " + std::to_string(error));
     access(cmd.input(), cmd.pitch, false, pc);
@@ -86,6 +86,33 @@ Plan preflight(const Words &program, uint32_t capacity) {
   for (const auto &r : outputs)
     access(r, 0, false, h.commands);
   return {h, input, outputs};
+}
+
+// A compact result can replace only the final write to a head. Scan
+// backwards because earlier layers can reuse these DDR addresses.
+void compactHeads(Words &program, const Plan &plan, const Detector &detector) {
+  for (unsigned j = 0; j < plan.outputs.size(); ++j) {
+    const Region out = plan.outputs[j];
+    bool found = false;
+    for (unsigned pc = plan.header.commands; pc-- > 0;) {
+      auto *raw = program.data() + plan.header.code() + 16 * pc;
+      const auto cmd = decodeCommand(raw);
+      require(!cmd.input().overlaps(out, cmd.pitch) &&
+          (cmd.op != Add || !cmd.second().overlaps(out)), "detection head has another reader");
+      const auto dst = cmd.output();
+      if (!dst.overlaps(out, cmd.dstPitch()))
+        continue;
+      require(cmd.op == Conv && cmd.k == 1 && dst.address == out.address &&
+          dst.c == out.c && dst.h == out.h && dst.w == out.w,
+          "expected a terminal detection convolution");
+      raw[0] = Detect;
+      raw[6] = detector.cutoff(j);
+      require(decodeCommand(raw).validate(plan.header) == Success, "invalid compact head");
+      found = true;
+      break;
+    }
+    require(found, "missing detection head");
+  }
 }
 
 struct Worker {
@@ -104,7 +131,7 @@ struct Worker {
         "capacity_bytes=%u\n", id, phase, info[0], info[1], info[2], info[3]);
   }
 
-  void collect(const Plan &plan, unsigned id, uint32_t capacity) {
+  size_t collect(const Plan &plan, unsigned id, uint32_t capacity, bool compact) {
     status.sync(XCL_BO_SYNC_BO_FROM_DEVICE, sizeof(info), 0);
     status.read(info, sizeof(info), 0);
     const bool cold = launches == 0;
@@ -115,12 +142,22 @@ struct Worker {
     require(valid, "unexpected NPU status");
     ++launches;
     size_t start = 0;
+    const auto *mapped = compact ? arena.map<int8_t *>() : nullptr;
     for (const Region &out : plan.outputs) {
+      if (compact) {
+        arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE, 4, out.offset());
+        const auto bytes = CandidateBytes * Detector::candidateCount(mapped + out.offset(), out.plane());
+        if (bytes)
+          arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE, bytes, out.offset() + 4);
+        start += 4 + bytes;
+        continue;
+      }
       arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE, out.size(), out.offset());
       if (!heads.empty())
-        arena.read(heads.data() + start, out.size(), out.offset());
-      start += out.size() / 4;
+        arena.read(heads.data() + start / 4, out.size(), out.offset());
+      start += out.size();
     }
+    return start;
   }
 };
 
@@ -128,6 +165,7 @@ struct Options {
   bool probe, benchmark;
   unsigned warmup, runs, workers;
   unsigned sources = 0, period = 0;
+  bool compact = false;
 };
 
 unsigned number(const char *value, unsigned min, unsigned max) {
@@ -147,7 +185,9 @@ void execute(const char *xclbin, Words program, const char *input,
   Words images;
   std::optional<Detector> detector;
   if (tables) {
-    detector.emplace(tables, plan.input, plan.outputs);
+    detector.emplace(tables, plan.input, plan.outputs, options.compact);
+    if (options.compact)
+      compactHeads(program, plan, *detector);
   } else {
     images = load(input);
     require(images.size() * 4 == (options.probe ? 2ULL : 1ULL) * size, "incorrect input length");
@@ -173,8 +213,8 @@ void execute(const char *xclbin, Words program, const char *input,
   code.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   std::fprintf(stderr, "FLINT_PROGRAM program_bytes=%u commands=%u cus=%u upload_bytes=%zu\n",
       bytes, plan.header.commands, count, uploadBytes);
-  std::fprintf(stderr, "FLINT_IO input_bytes=%u head_bytes=%zu status_bytes=%zu\n",
-      size, headBytes, sizeof(units.front().info));
+  std::fprintf(stderr, "FLINT_IO input_bytes=%u %s=%zu status_bytes=%zu\n",
+      size, options.compact ? "head_capacity" : "head_bytes", headBytes, sizeof(units.front().info));
 
   Words results[2];
   const uint64_t tag = (uint64_t(Clock::now().time_since_epoch().count()) & ~Reload) | 1;
@@ -209,9 +249,13 @@ void execute(const char *xclbin, Words program, const char *input,
         runs[i].abort();
       throw;
     }
+    size_t received = 0;
     for (unsigned i = 0; i < active; ++i)
-      units[i].collect(plan, i + 1, capacity);
+      received += units[i].collect(plan, i + 1, capacity, options.compact);
     const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    if (options.compact)
+      std::fprintf(stderr, "FLINT_COMPACT candidates=%zu head_bytes=%zu\n",
+          (received - plan.outputs.size() * 4) / CandidateBytes, received);
     for (unsigned i = 0; !detector && i < active; ++i) {
       auto &saved = results[options.probe ? i ^ round : 0];
       if (saved.empty())
@@ -291,12 +335,17 @@ void execute(const char *xclbin, Words program, const char *input,
 
 int main(int argc, char **argv) try {
   require(argc >= 7,
-      "usage: npu_runner xclbin program input 256|512 1|2 run tables|probe|"
-      "benchmark warmup runs workers|stream tables sources runs period_ms");
+      "usage: npu_runner xclbin program input 256|512 1|2 run tables [--compact]|probe|"
+      "benchmark warmup runs workers|stream tables sources runs period_ms [--compact]");
   const std::string kib = argv[4], mode = argv[6];
   require(kib == "256" || kib == "512", "bad firmware SRAM capacity");
   const unsigned available = number(argv[5], 1, 2);
   Options options{mode == "probe", mode == "benchmark", 0, 1, mode == "probe" ? available : 1};
+  if (((mode == "run" && argc == 9) || (mode == "stream" && argc == 12)) &&
+      std::string(argv[argc - 1]) == "--compact") {
+    options.compact = true;
+    --argc;
+  }
   require((options.benchmark && argc == 10) || (options.probe && argc == 7) ||
           (mode == "run" && argc == 8) || (mode == "stream" && argc == 11),
           "bad runner mode or argument count");

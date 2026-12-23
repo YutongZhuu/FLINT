@@ -1,6 +1,7 @@
 // Self-checking launches for native C++ and Vitis C/RTL simulation.
 // The C driver can run ahead. Use the RTL transaction count for progress.
 #include "Npu.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -31,6 +32,7 @@ static const Case diagnose[] = {
     {"local", 8, 16, 1, 16, 1, 1, 0, 1, 16, true},
     {"stem-ddr", 3, 16, 4, 640, 6, 2, 2, 1, 320, false},
     {"stem-sram", 3, 16, 4, 640, 6, 2, 2, 1, 320, true},
+    {"compact", 8, 255, 1, 72, 1, 1, 0, 1, 72, false},
     full[0],
 };
 
@@ -68,6 +70,11 @@ static int run(const Case &t) {
     }
     raw[(t.local ? 32 : 16) + i] = t.k ? conv[i] : copy[i];
   }
+  const bool compact = !std::strcmp(t.name, "compact");
+  if (compact) {
+    raw[16] = Detect;
+    raw[22] = 128 + 10;
+  }
   // Unit weights. Eight identical input planes scale exactly by 1/8.
   // The cropped stem has three planes of ones and uses unit scale.
   if (t.k) {
@@ -90,12 +97,31 @@ static int run(const Case &t) {
   for (unsigned i = 0; i < dst; ++i)
     pixels[i] = pixel(t, i % (t.h * t.w));
 
-  std::printf("FLINT_CSIM case=%s commands=%u output_words=%u\n", t.name, n, outputs / 4);
+  std::printf("FLINT_CSIM case=%s commands=%u output_words=%u\n", t.name, n, compact ? 493 : outputs / 4);
   std::fflush(stdout);
   flint_npu(program, arena, status, 4 * (data + constants), sizeof(arena), 0);
   if (status[0] || status[1] != n || status[2] || status[3] != FLINT_NPU_KIB * 1024) {
     std::printf("Bad status %u at command %u\n", status[0], status[1]);
     return 1;
+  }
+  if (compact) {
+    // Two batches, including a short tail. Saturated classes tie at
+    // 127, so the earliest saturated class wins.
+    auto *out = arena + dst / 4;
+    if (out[0] != 164) return 1;
+    unsigned j = 1;
+    for (unsigned start : {0U, 64U})
+      for (unsigned a = 0; a < 3; ++a)
+        for (unsigned i = start; i < std::min(start + 64, t.ow); ++i) {
+          auto value = [&](unsigned c) { return std::min(127U, a * 85 + c + pixel(t, i)); };
+          if (value(4) < 10) continue;
+          unsigned label = 0;
+          while (value(5 + label) < value(84)) ++label;
+          unsigned first = a * t.ow + i + (label << 16) + (value(4) << 24);
+          unsigned coords = value(0) + (value(1) << 8) + (value(2) << 16) + (value(3) << 24);
+          if (out[j++] != first || out[j++] != coords || out[j++] != value(84)) return 1;
+        }
+    return j != 493 || out[j] != 0;
   }
   for (unsigned i = 0; i < outputs; ++i) {
     const unsigned pos = i % (t.oh * t.ow);
