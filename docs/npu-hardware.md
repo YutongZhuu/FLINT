@@ -45,7 +45,9 @@ The [Tcl script](../scripts/vitis/cosim.tcl) recreates `build/cosim-<width>`
 for the [KV260 part](https://xilinx.github.io/xup_high_level_synthesis_design_flow/index.html)
 at a 5 ns target period. The [test bench](../tests/npu/cosim.cpp) checks
 four launches covering pointwise and spatial convolution in DDR and SRAM.
-It includes multiple stripes and partial groups. The co-simulation uses
+A 260-pixel spatial row forces a second SRAM batch containing one word
+per channel. Check the `CommitWords` interval outside the dataflow region
+alongside the five processes inside it. The co-simulation uses
 the kernel's bounded FIFOs and enables
 [dataflow profiling](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/cosim_design).
 Open `pipelineBlock` in the project's
@@ -148,7 +150,9 @@ Physical AXI traffic depends on burst packing and the memory controller.
   Pinned records use SRAM after their initial fill.
 - [MacCore.h](../hw/hls/MacCore.h) overlaps input loads, window
   generation, MACs, requantization with optional SiLU and writeback.
-  It can read inputs and parameters from SRAM and drain to SRAM or DDR.
+  SRAM inputs and parameters share a single port. DDR outputs stream
+  directly. Local outputs use a bounded BRAM buffer and a separate
+  [SRAM write phase](mac.md#what-overlaps).
 - [NpuVectors.h](../hw/hls/NpuVectors.h) handles pitched transfers, channel
   copies, four-lane table lookups and residuals, separable 5×5 max pooling
   and nearest-neighbor 2× resize. Separate read and write phases use

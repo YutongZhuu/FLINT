@@ -1,13 +1,13 @@
 // Small, deterministic FLNT launches for native and Vitis C/RTL simulation.
-// A 68-pixel spatial row ends in a one-word stripe, and 33 filters leave a
-// partial group at every supported width.
+// Each 260-pixel spatial row requires a second local batch with one word.
+// 33 filters leave a partial group at every supported width.
 #include "Npu.h"
 #include <cstdio>
 
 using namespace flint;
 
 static int run(unsigned k, bool local) {
-  constexpr unsigned c = 16, m = 33, h = 5, w = 68, plane = h * w;
+  constexpr unsigned c = 8, m = 33, h = 3, w = 260, plane = h * w;
   constexpr unsigned dst = c * plane;
   const unsigned n = local ? 3 : 1;
   const unsigned weights = c * m * k * k / 4;
@@ -38,8 +38,8 @@ static int run(unsigned k, bool local) {
     raw[pos + 4] = h;
     raw[pos + 5] = w;
   }
-  // The sum over 16 identical planes is exact after scaling by 1/16.
-  raw[data + 4] = 0x3d800000;
+  // The sum over eight identical planes is exact after scaling by 1/8.
+  raw[data + 4] = 0x3e000000;
   for (unsigned i = 0; i < weights; ++i)
     raw[data + 5 + i] = 0x01010101;
   for (unsigned i = 0; i < m; ++i)

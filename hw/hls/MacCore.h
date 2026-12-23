@@ -8,7 +8,7 @@
 
 #ifdef FLINT_MAC_TEST_IO
 extern "C" uint64_t mac_iterations, mac_stripes, mac_bubbles;
-extern "C" uint64_t mac_stages[4];
+extern "C" uint64_t mac_stages[5], mac_batches;
 #define COUNT_STAGE(stage) (++mac_stages[stage])
 #define COUNT_WORD(port) (++mac_words[port])
 #else
@@ -25,6 +25,9 @@ constexpr int M = FLINT_MAC_CHANNELS; // parallel output channels
 constexpr int P = 4; // adjacent pixels
 constexpr int R = 4; // reduction lanes
 constexpr int MaxWords = 16; // 64 pixels per stripe
+// A full stripe spans at most 64*16, 128*8 or 256*4 packed output words.
+constexpr int BatchStripes = 4;
+constexpr int BatchWords = BatchStripes * 64 * MaxWords;
 constexpr int Filters = 8; // filters per program transfer and result link
 constexpr int Links = M / Filters;
 constexpr int WeightBanks = M == 32 ? 16 : 8;
@@ -99,7 +102,18 @@ using Results = hls::stream<Result>;
 struct Block {
   int c, h, w, k, left, top, stride;
   int rows, rowWords, stripe, depth, active, groups;
+  int y0, x0; // origin of this batch in output rows and packed words
   int width(int x) const { return rowWords - x < stripe ? rowWords - x : stripe; }
+
+  // Exclusive input row limit after producing n spatial rows. Later batches
+  // of the same row reuse the entire ring loaded by the first batch.
+  int rowsLoaded(int n) const {
+    if (!n)
+      return 0;
+    const int end = (n - 1) * stride - top + k;
+    return end < h ? end : h;
+  }
+  int firstInputRow() const { return rowsLoaded(y0 + (x0 != 0)); }
 };
 
 // Spatial layers traverse new rows in channel order once per output block.
@@ -110,8 +124,10 @@ static void loadInputs(const uint32_t *x, const uint32_t *sram, int src,
   const bool point = b.k == 1;
   const int plane = b.h * b.w / 4;
   const int step = point ? b.stripe : b.w / 4;
-  for (int offset = 0; offset < plane; offset += step) {
-    const int count = plane - offset < step ? plane - offset : step;
+  const int begin = point ? b.x0 : b.firstInputRow() * step;
+  const int end = point ? b.x0 + b.rowWords : b.rowsLoaded(b.y0 + b.rows) * step;
+  for (int offset = begin; offset < end; offset += step) {
+    const int count = end - offset < step ? end - offset : step;
     for (int ic = 0; ic < b.c; ++ic) {
       const int start = ic * plane + offset;
     LoadWords:
@@ -243,7 +259,10 @@ static void gatherWord(const uint64_t lines[R][FLINT_LINE_DEPTH],
 
 static void formWindows(WordStream &inputs, Windows &windows, Block b, int x_zero) {
 #pragma HLS INLINE off
-  uint64_t lines[R][FLINT_LINE_DEPTH];
+  // Only this process accesses the ring. The first batch of every output
+  // block starts at row zero and fills all required rows before gathering.
+  static uint64_t lines[R][FLINT_LINE_DEPTH];
+#pragma HLS RESET variable=lines off
 #pragma HLS ARRAY_PARTITION variable=lines complete dim=1
 #pragma HLS BIND_STORAGE variable=lines type=ram_2p impl=bram
   if (b.k == 1) {
@@ -254,10 +273,10 @@ static void formWindows(WordStream &inputs, Windows &windows, Block b, int x_zer
   const int pitch = (b.w + 7) / 8;
   const int channels = stem ? b.c : b.c / R;
   const int step = stem ? 2 : 1;
-  int loaded = 0;
-  for (int y = 0; y < b.rows; ++y) {
+  int loaded = b.firstInputRow();
+  for (int y = b.y0; y < b.y0 + b.rows; ++y) {
     const int first = y * b.stride - b.top;
-    const int end = first + b.k < b.h ? first + b.k : b.h;
+    const int end = b.rowsLoaded(y + 1);
     for (int iy = loaded; iy < end; ++iy)
       fillLine(inputs, lines, iy, b.c, b.w / 4, pitch, stem);
     loaded = end;
@@ -270,7 +289,7 @@ static void formWindows(WordStream &inputs, Windows &windows, Block b, int x_zer
 #pragma HLS LOOP_TRIPCOUNT min=1 max=4608
         Window window;
         gatherWord(lines, window, pitch, channels, group, first + step * (tap / 3),
-            (x + word) * P * b.stride - b.left + step * (tap % 3),
+            (b.x0 + x + word) * P * b.stride - b.left + step * (tap % 3),
             b.h, b.w, b.stride, stem, x_zero);
         COUNT_STAGE(1);
         windows.write(window);
@@ -430,24 +449,24 @@ static void requantize(Results results[Links], WordStream &codes, Block b,
 }
 
 static void storeOutputs(WordStream &codes, Block b, uint32_t *output,
-    uint32_t *sram, int dst, uint32_t offset) {
+    uint32_t staged[BatchWords], bool local, uint32_t offset) {
 #pragma HLS INLINE off
   const int plane = b.rowWords * b.rows;
   for (int y = 0; y < b.rows; ++y) {
     for (int x = 0; x < b.rowWords; x += b.stripe) {
       const int words = b.width(x);
       for (int c = 0; c < b.active; ++c) {
-        const uint32_t start = offset + c * plane + y * b.rowWords + x;
+        const uint32_t start = (local ? 0 : offset) + c * plane + y * b.rowWords + x;
       StoreWords:
         for (int i = 0; i < words; ++i) {
 #pragma HLS PIPELINE II=1
           COUNT_STAGE(3);
           const uint32_t value = codes.read();
-          if (dst < 0) {
+          if (local) {
+            staged[start + i] = value;
+          } else {
             output[start + i] = value;
             COUNT_WORD(3);
-          } else {
-            sram[dst + start + i] = value;
           }
         }
       }
@@ -455,15 +474,15 @@ static void storeOutputs(WordStream &codes, Block b, uint32_t *output,
   }
 }
 
-// Command validation makes input and output disjoint, including SRAM to
-// SRAM convolutions. One reader and one writer use independent memory ports.
-static void pipelineBlock(const uint32_t *x, uint32_t *output, uint32_t *sram,
-    int src, int dst, uint32_t offset, Block b, const uint32_t weights[WeightBanks][WeightDepth],
+// SRAM is strictly read-only in DATAFLOW. Even disjoint ranges of the
+// same on-chip array trigger a read-before-write violation in Vitis 2024.2.
+static void pipelineBlock(const uint32_t *x, uint32_t *output, const uint32_t *sram,
+    uint32_t staged[BatchWords], int src, bool local, uint32_t offset, Block b,
+    const uint32_t weights[WeightBanks][WeightDepth],
     const int32_t biases[256], const uint32_t lut[P][64],
     int x_zero, int w_zero, int y_zero, int silu, uint32_t multiplier) {
 #pragma HLS INLINE off
 #pragma HLS DATAFLOW
-#pragma HLS STREAM variable=sram type=unsync
   WordStream inputs, codes;
   Windows windows;
   Results results[Links];
@@ -477,7 +496,26 @@ static void pipelineBlock(const uint32_t *x, uint32_t *output, uint32_t *sram,
   formWindows(inputs, windows, b, x_zero);
   macStripes(windows, results, weights, b, x_zero, w_zero);
   requantize(results, codes, b, biases, lut, silu, multiplier, y_zero);
-  storeOutputs(codes, b, output, sram, dst, offset);
+  storeOutputs(codes, b, output, staged, local, offset);
+}
+
+// Commit a packed, single-row batch after the last input read. The full
+// CHW plane pitch can be much larger than the local staging pitch.
+static void commitLocal(const uint32_t staged[BatchWords], uint32_t *sram,
+    uint32_t start, int plane, int active, int words) {
+#pragma HLS INLINE off
+  int word = 0;
+CommitWords:
+  for (int i = 0; i < active * words; ++i) {
+#pragma HLS PIPELINE II=1
+#pragma HLS LOOP_TRIPCOUNT min=1 max=4096
+    sram[start + word] = staged[i];
+    COUNT_STAGE(4);
+    if (++word == words) {
+      start += plane;
+      word = 0;
+    }
+  }
 }
 
 // Negative offsets read from DDR. Other offsets select the shared SRAM.
@@ -520,6 +558,8 @@ static void runMac(const uint32_t *x, const flint::ProgramBeat *program,
 
   uint32_t weights[WeightBanks][WeightDepth];
   int32_t biases[256];
+  uint32_t staged[BatchWords];
+#pragma HLS BIND_STORAGE variable=staged type=ram_1p impl=bram
 #pragma HLS ARRAY_PARTITION variable=weights complete dim=1
 #if FLINT_MAC_CHANNELS > 8
 #pragma HLS BIND_STORAGE variable=weights type=ram_2p impl=uram
@@ -577,9 +617,27 @@ OutputBlocks:
       }
     }
 
-    const Block b{c, h, w, k, left, top, stride, rows, row_words, stripe, depth, active, groups};
-    pipelineBlock(x, output, sram, src_offset, dst_offset, output_base + (uint32_t)m0 * output_words,
-        b, weights, biases, lut, x_zero, w_zero, y_zero, silu, multiplier);
+    // DDR keeps a single invocation for the whole output block. SRAM
+    // batches split only at stripe boundaries, preserving reduction order.
+    const bool local = dst_offset >= 0;
+    const int batchRows = local ? 1 : rows;
+    const int batchWidth = local ? BatchStripes * stripe : row_words;
+    const uint32_t offset = output_base + (uint32_t)m0 * output_words;
+    for (int y = 0; y < rows; y += batchRows) {
+      for (int x0 = 0; x0 < row_words; x0 += batchWidth) {
+        const int words = row_words - x0 < batchWidth ? row_words - x0 : batchWidth;
+        const Block b{c, h, w, k, left, top, stride, batchRows, words, stripe, depth,
+                      active, groups, y, x0};
+#ifdef FLINT_MAC_TEST_IO
+        ++mac_batches;
+#endif
+        pipelineBlock(x, output, sram, staged, src_offset, local, offset, b,
+            weights, biases, lut, x_zero, w_zero, y_zero, silu, multiplier);
+        if (local)
+          commitLocal(staged, sram, dst_offset + offset + y * row_words + x0,
+              output_words, active, words);
+      }
+    }
   }
 }
 } // namespace

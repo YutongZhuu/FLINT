@@ -41,7 +41,7 @@ def lines(path):
 
 
 PIPELINE_LOOPS = ("MacLoop", "LoadWords", "FillLine", "PointLoop", "WindowLoop",
-                  "Receive", "RequantLoop", "StoreWords")
+                  "Receive", "RequantLoop", "StoreWords", "CommitWords")
 
 
 def report_order(row):

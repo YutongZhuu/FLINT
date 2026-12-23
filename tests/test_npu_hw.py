@@ -71,7 +71,11 @@ class TestHardware(unittest.TestCase):
                     self.assertEqual(engine.stripes.value, stripes)
                     self.assertEqual(engine.bubbles.value, 0)
                     outputs = sum(cmd.m * cmd.oh * cmd.ow // 4 for cmd in convs)
-                    self.assertEqual(engine.stages[2:], [outputs, outputs])
+                    self.assertEqual(engine.stages[2:4], [outputs, outputs])
+                    self.assertEqual(engine.batches.value, model["batches"])
+                    self.assertEqual(engine.stages[4], model["commits"])
+                    self.assertEqual(model["commits"], sum(cmd.output.size // 4 for cmd in convs
+                                                           if cmd.dst & SRAM))
                     self.assertEqual(engine.stages[:], narrow.stages[:])
                     self.assertEqual(engine.words[:], narrow.words[:])
                     self.assertEqual(engine.beats[:], narrow.beats[:])
@@ -92,6 +96,37 @@ class TestHardware(unittest.TestCase):
         counts = work([spatial], 16)
         self.assertEqual(counts["floor"], 16 * 4 + 4 * 9 * 4)
         self.assertEqual(counts["issues"], 4 * 9 * 4)
+
+        local = work([replace(point, dst=SRAM)], 16)
+        self.assertEqual(local["floor"], 64 * 4 + 16 * 4)
+
+    def test_local_output_batches(self):
+        # Fill every staging pitch, then force a one-word tail. Check the
+        # rolling rows across batches, a second filter block, and pinned data.
+        rng = np.random.default_rng(207)
+        for k, stride, c, h, w, m, pad in ((1, 1, 8, 1, 68, 257, 0),
+                                           (3, 1, 4, 3, 132, 128, 1),
+                                           (3, 1, 4, 3, 260, 64, 1),
+                                           (6, 2, 3, 8, 520, 16, 2)):
+            oh = (h + 2 * pad - k) // stride + 1
+            ow = (w + 2 * pad - k) // stride + 1
+            image = rng.integers(-128, 128, (c, h, w), dtype=np.int8)
+            src = SRAM + 12
+            conv = Command(Op.CONV, src, src + image.nbytes + 8, c, h, w, m=m, oh=oh, ow=ow,
+                           k=k, left=pad, top=pad, stride=stride)
+            params = CONV_PARAMS.pack(3, -7, 2, 0, 2 ** -12) + rng.bytes(conv.weights) + bytes(4 * m)
+            load = Command(Op.LOAD, 0, src, c, h, w)
+            store = Command(Op.STORE, conv.dst, image.nbytes, m, oh, ow)
+            p = Program(256 * 1024, store.output.end, Buffer(0, c, h, w), (store.output,),
+                        (load, conv, store), params, resident=len(params))
+            expected = machine.conv(conv, image, params)
+            for channels, engine in self.widths.items():
+                with self.subTest(k=k, m=m, channels=channels):
+                    engine.check(p, image, [expected])
+                    self.assertEqual(engine.batches.value, 3 if m == 257 else 2 * oh)
+                    self.assertEqual(engine.stages[0], image.nbytes * conv.passes // 4)
+                    self.assertEqual(engine.stages[4], expected.nbytes // 4)
+                    self.assertEqual(engine.batches.value, work([conv], channels)["batches"])
 
     def test_pin_lifetime(self):
         e, p = self.engines[256], self.pinned

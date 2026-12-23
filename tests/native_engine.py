@@ -21,7 +21,8 @@ class Engine:
         self.iterations = ct.c_uint64.in_dll(lib, "mac_iterations")
         self.stripes = ct.c_uint64.in_dll(lib, "mac_stripes")
         self.bubbles = ct.c_uint64.in_dll(lib, "mac_bubbles")
-        self.stages = (ct.c_uint64 * 4).in_dll(lib, "mac_stages")
+        self.batches = ct.c_uint64.in_dll(lib, "mac_batches")
+        self.stages = (ct.c_uint64 * 5).in_dll(lib, "mac_stages")
         self.kernel = lib.flint_npu
         self.kernel.argtypes = [ct.c_void_p] * 3 + [ct.c_uint32] * 2 + [ct.c_uint64]
         self.kernel.restype = None
@@ -42,7 +43,8 @@ class Engine:
         self.words[:] = [0] * 4
         self.beats[:] = [0, 0]
         self.iterations.value = self.stripes.value = self.bubbles.value = 0
-        self.stages[:] = [0] * 4
+        self.batches.value = 0
+        self.stages[:] = [0] * 5
         self.kernel(code.ctypes.data, arena.ctypes.data, status.ctypes.data,
                     size, arena.nbytes, tag)
         assert self.beats[1] <= code.nbytes // 32, "read beyond the final program beat"

@@ -22,8 +22,9 @@ the first CU on that build.
 | `MAC_CHANNELS=32` | 512 | 256 KiB | 176 KiB | 40 KiB |
 | `CUS=2`, two 8-channel CUs | 128 | 512 KiB | 352 KiB | 56 KiB |
 
-These are logical capacities at 256 KiB of scratchpad per CU. The table
-excludes staging memories, tables and physical packing. The 32-channel
+These are logical capacities at 256 KiB of scratchpad per CU. Each CU also
+uses 16 KiB of output staging RAM. The table excludes staging memories,
+tables and physical packing. The 32-channel
 experiment needs twice as many weight banks and drives more multipliers
 from the same window. Check timing and fit before comparing throughput.
 
@@ -38,7 +39,7 @@ After loading each block of weights and biases, `pipelineBlock` starts five
 | `formWindows` | Transpose pointwise inputs as they arrive or gather spatial windows from rolling rows | 512 windows of 16 bytes |
 | `macStripes` | Reuse each window across output groups and accumulate all taps and input channels | 32 packets per eight lanes, enough for two full 16-word groups |
 | `requantize` | Reorder final sums into channel order and apply bias, scaling and optional SiLU | 2,048 packed words, enough for two full output stripes |
-| `storeOutputs` | Write the packed CHW result to DDR or SRAM | Destination tensor |
+| `storeOutputs` | Write packed CHW words to DDR or stage local results | DDR tensor or 4,096 words of BRAM |
 
 Bounded FIFOs let the producer work ahead while the consumer drains the
 previous group. The MAC loop runs once per stripe across all reductions.
@@ -47,10 +48,19 @@ idle slots to keep the [accumulator feedback distance](https://docs.amd.com/r/20
 at least four. These slots consume no stream data. None occur on the three
 YOLOv5n schedules below.
 
-The [command checks](../hw/hls/Npu.h) reject overlapping inputs and outputs.
-That permits concurrent access to separate regions of dual-port SRAM
-with an [unsynchronized shared channel](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/pragma-HLS-stream).
-The DDR arena retains one [AXI interface with separate read and write channels](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/M_AXI-Bundles).
+The [original build failed Vitis dataflow checks](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7975264487)
+when two processes shared the same SRAM, even with disjoint addresses.
+Only `loadInputs` now accesses SRAM inside `pipelineBlock`. For local
+outputs the five stages process up to four stripes of one row at a time.
+Each stripe has at most 1,024 words across all active channels. After
+the batch finishes, `commitLocal` copies the packed words from a separate
+16 KiB BRAM buffer to the correct SRAM channel planes. The spatial
+[ring buffer persists between batches](https://docs.amd.com/r/2024.2-English/ug1399-vitis-hls/Statics)
+so a second batch on the same row consumes no new input words.
+
+DDR destinations still use one invocation per output block and one
+[AXI interface with separate read and write channels](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/M_AXI-Bundles).
+The [command checks](../hw/hls/Npu.h) reject overlapping tensors.
 Commands and output blocks still execute sequentially.
 
 ## Comparison with the aligned loader
@@ -71,17 +81,19 @@ loop starts count invocations before and after merging reductions.
 | 32 rows | 70,689 | 293,376 | 7,496 | 17,531,520 | 8,765,760 | 4,921,280 |
 
 Run `make mac-profile` to reproduce the [stage work model](../scripts/npu/pipeline.py).
-For each block it takes the maximum of the five stages' issue counts,
-then sums those maxima. Spatial preparation includes filling the line
+For each batch it takes the maximum of the five stages' issue counts
+and adds one cycle per word committed to SRAM. Spatial preparation includes filling the line
 store and gathering windows. The drain includes receiving and converting
 sums. For the untiled frame the kernel reads 4,761,600 activation words,
-produces 3,027,200 windows and writes 3,492,300 words, including SRAM.
+produces 3,027,200 windows and writes 3,492,300 output words. Of those,
+665,600 pass through the staging buffer before reaching SRAM. That adds
+3.33 ms of modeled copy time at 200 MHz across 353 total pipeline calls.
 
 | Channels | Useful lanes during issue | MAC alone at 200 MHz | Ideal convolution pipeline at 200 MHz |
 | ---: | ---: | ---: | ---: |
-| 8 | 99.968% | 87.30 ms | 88.86 ms |
-| 16 | 99.968% | 43.65 ms | 51.31 ms |
-| 32 | 89.238% | 24.45 ms | 39.47 ms |
+| 8 | 99.968% | 87.30 ms | 92.19 ms |
+| 16 | 99.968% | 43.65 ms | 54.64 ms |
+| 32 | 89.238% | 24.45 ms | 42.80 ms |
 
 These optimistic cycle counts assume II=1 and perfect overlap. They omit
 weight setup, pipeline fill, burst gaps, stalls, vector commands and host
