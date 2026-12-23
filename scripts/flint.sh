@@ -89,7 +89,7 @@ FLINT_SETUP"
     exec ssh -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
       -- "$KV260_HOST" 'timeout -k 3s 30s python3 -u -' < scripts/kv260/health.py
     ;;
-  run-local|stream-local|build) ;;
+  run-local|stream-local|compare-local|build) ;;
   hls-build|hls-relink)
     [[ ${SRAM_KIB:-256} =~ ^(256|512)$ && ${CUS:-1} =~ ^[12]$ ]] ||
       fail 2 "Use SRAM_KIB=256 or 512 and CUS=1 or 2."
@@ -106,7 +106,7 @@ FLINT_SETUP"
     [[ $strategy =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || fail 2 "Invalid Vivado implementation strategy."
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
-  hls-deploy|probe|run|stream|benchmark|profile|tile-suite) require KV260_HOST ;;
+  hls-deploy|probe|run|stream|compare|benchmark|profile|tile-suite) require KV260_HOST ;;
   *) fail 2 "Unknown action. See make help." ;;
 esac
 
@@ -228,7 +228,7 @@ case "$action" in
     ) 9<build
     echo "FLINT_OUTPUT stage=build path=build/kv260"
     ;;
-  run-local|stream-local|probe|run|stream|benchmark|profile|tile-suite)
+  run-local|stream-local|compare-local|probe|run|stream|compare|benchmark|profile|tile-suite)
     [[ ${CPU:-0} == 0 ]] || fail 2 "Use make run-local for native inference."
     warmup=${WARMUP:-1}
     runs=${RUNS:-10}
@@ -236,6 +236,11 @@ case "$action" in
     source_count=0
     period=0
     mode=${action%-local}
+    if [[ $mode == compare ]]; then
+      runs=${RUNS:-3}
+      [[ $warmup =~ ^[0-9]{1,6}$ && $runs =~ ^[1-9][0-9]{0,5}$ && ${ASYNC:-0} == 0 ]] ||
+        fail 2 "Use WARMUP=0..999999, RUNS=1..999999 and ASYNC=0 for serial comparisons."
+    fi
     compact=${COMPACT:-0}
     [[ $compact == 0 || ( $compact == 1 && ( $mode == run || $mode == stream ) ) ]] ||
       fail 2 "Use COMPACT=1 only for run or stream with compatible firmware."
@@ -258,7 +263,7 @@ case "$action" in
       files=(npu_runner)
       if [[ $# -eq 0 && $action != tile-suite ]]; then
         files+=(program.flint commands.txt plan.json traffic.csv)
-        if [[ $mode == run || $mode == stream ]]; then
+        if [[ $mode == run || $mode == stream || $mode == compare ]]; then
           files+=(detector.bin)
         else
           files+=(quantize.onnx decode.onnx reference.onnx)
@@ -282,7 +287,7 @@ case "$action" in
     cp "$bundle"/{program.flint,commands.txt,plan.json,traffic.csv} "$result/"
     image=${IMAGE:-samples/bus.jpg}
     options=()
-    if [[ $mode == run || $mode == stream ]]; then
+    if [[ $mode == run || $mode == stream || $mode == compare ]]; then
       [[ -s $bundle/detector.bin ]] || fail 2 "Run make build to refresh the Arm detector."
       if [[ $mode == stream ]]; then
         input=frames
@@ -292,6 +297,7 @@ case "$action" in
       else
         input=input.ppm
         .venv/bin/python scripts/yolo/preprocess_yolo.py --ppm "$image" "$tmp/$input"
+        if [[ $mode == compare ]]; then options=("$warmup" "$runs"); fi
       fi
       inputs=(-C "$tmp" "$input" -C "$bundle" detector.bin)
     else
@@ -313,9 +319,17 @@ case "$action" in
         fail 1 "Missing verified stream results."
       exit 0
     fi
-    if [[ $mode == run ]]; then
-      grep -q '^FLINT_DETECTIONS count=' "$result/run.log" || fail 1 "Missing detector results."
+    if [[ $mode == compare ]]; then
+      grep -qx "FLINT_VERIFY stage=compare status=pass pairs=$((10#$warmup + runs))" "$result/run.log" ||
+        fail 1 "Missing verified comparison. Run make build to refresh the runner."
+    fi
+    if [[ $mode == run || $mode == compare ]]; then
+      .venv/bin/python -m scripts.yolo.report "$tmp/$input" "$result" "$mode"
       grep '^FLINT_DETECTION' "$result/run.log"
+      printf 'FLINT_OUTPUT stage=detections path=%q\n' "$result/detections.svg"
+      if [[ $mode == compare ]]; then
+        printf 'FLINT_OUTPUT stage=comparison path=%q\n' "$result/comparison.html"
+      fi
       exit 0
     fi
     if [[ $action == benchmark || $action == profile ]]; then
