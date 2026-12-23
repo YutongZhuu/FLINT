@@ -376,6 +376,15 @@ class TestHardware(unittest.TestCase):
                                                     path, str(threshold)],
                                                    input=b"".join(x.tobytes() for x in heads))
                     np.testing.assert_array_equal(np.frombuffer(data, np.int8, codes.size), codes.ravel())
+                    if (w, h) in ((810, 1080), (640, 640)):
+                        # A different input calibration must also remap the padding.
+                        tables = bytearray((folder / "detector.bin").read_bytes())
+                        tables[4:260] = bytes(v ^ 255 for v in tables[4:260])
+                        mapped = folder / "mapped.bin"
+                        mapped.write_bytes(tables)
+                        other = subprocess.check_output([BUILD / "detector", mapped, path, str(threshold)],
+                                                        input=b"".join(x.tobytes() for x in heads))
+                        np.testing.assert_array_equal(np.frombuffer(other, np.int8, codes.size), ~codes.ravel())
                     feeds = {i.name: x[None] for i, x in zip(decoder.get_inputs(), heads)}
                     prediction, = decoder.run(None, feeds)
                     labels, scores, boxes = detections(prediction, threshold)

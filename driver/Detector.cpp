@@ -125,8 +125,22 @@ Image Detector::prepare(const char *path) const {
   const int nh = std::max(1, int(std::nearbyint(h * scale)));
   Image image{w, h, (Side - nw) / 2, (Side - nh) / 2, float(scale), {}};
   image.pixels.assign(3 * Side * Side, quantize[114]);
-  auto output = [&](int c, int y) {
-    return image.pixels.data() + (c * Side + y + image.top) * Side + image.left;
+  // The bundled table subtracts 128. Selecting that path outside the
+  // pixel loop lets the Arm compiler vectorize all three channels.
+  bool centered = true;
+  for (int i = 0; i < 256; ++i)
+    centered &= quantize[i] == i - 128;
+  auto output = [&](int y, auto sample) {
+    auto *dst = image.pixels.data() + (y + image.top) * Side + image.left;
+    auto store = [&](auto encode) {
+      for (int x = 0; x < nw; ++x)
+        for (int c = 0; c < 3; ++c)
+          dst[c * Side * Side + x] = encode(sample(c, x));
+    };
+    if (centered)
+      store([](int v) { return v - 128; });
+    else
+      store([&](int v) { return quantize[v]; });
   };
   std::vector<uint8_t> row(w * 3);
   auto readRow = [&] {
@@ -136,31 +150,27 @@ Image Detector::prepare(const char *path) const {
   if (w == nw && h == nh) {
     for (int y = 0; y < h; ++y) {
       readRow();
-      for (int c = 0; c < 3; ++c) {
-        auto *dst = output(c, y);
-        for (int x = 0; x < w; ++x)
-          dst[x] = quantize[row[3 * x + c]];
-      }
+      output(y, [&](int c, int x) { return row[3 * x + c]; });
     }
     return image;
   }
   const auto horizontal = filters(w, nw), vertical = filters(h, nh);
-  // Share each horizontal weight across RGB and store the channels side by side.
-  auto resizeRow = [&](uint8_t *dst) {
-    readRow();
+  // Rounding each normalized tap adds at most 0.5. At the 16,384-pixel
+  // limit, 255 * (Unit + 8192) + Unit/2 < 256 * Unit in either pass.
+  auto resizeRow = [&](uint8_t *dst, int taps) {
     for (int x = 0; x < nw; ++x) {
       const auto *src = row.data() + horizontal.first[x] * 3;
-      int r = Unit / 2, g = Unit / 2, b = Unit / 2;
-      for (int j = 0; j < horizontal.width; ++j) {
-        const int tap = horizontal.taps[x * horizontal.width + j];
+      unsigned r = Unit / 2, g = Unit / 2, b = Unit / 2;
+      for (int j = 0; j < taps; ++j) {
+        const unsigned tap = horizontal.taps[x * taps + j];
         r += src[0] * tap;
         g += src[1] * tap;
         b += src[2] * tap;
         src += 3;
       }
-      dst[x] = std::min(255, r / Unit);
-      dst[nw + x] = std::min(255, g / Unit);
-      dst[nw * 2 + x] = std::min(255, b / Unit);
+      dst[x] = r / Unit;
+      dst[nw + x] = g / Unit;
+      dst[nw * 2 + x] = b / Unit;
     }
   };
   // Each source row is read once. Keep just the rows covered by a vertical filter.
@@ -169,24 +179,29 @@ Image Detector::prepare(const char *path) const {
   int next = 0;
   for (int y = 0; y < nh; ++y) {
     // Keep the inner loop contiguous so the Arm compiler can vectorize it.
-    int sums[3 * Side];
+    unsigned sums[3 * Side];
     std::fill_n(sums, 3 * nw, Unit / 2);
     for (int j = 0; j < window; ++j) {
       const int source = vertical.first[y] + j;
-      const int tap = vertical.taps[y * window + j];
+      const unsigned tap = vertical.taps[y * window + j];
       auto *src = resized.data() + (source % window) * nw * 3;
       if (source == next) {
-        resizeRow(src);
+        readRow();
+        // Let the compiler unroll upsampling and common 720p/1080p filters.
+        if (horizontal.width == 2)
+          resizeRow(src, 2);
+        else if (horizontal.width == 4)
+          resizeRow(src, 4);
+        else if (horizontal.width == 6)
+          resizeRow(src, 6);
+        else
+          resizeRow(src, horizontal.width);
         ++next;
       }
       for (int i = 0; i < 3 * nw; ++i)
         sums[i] += src[i] * tap;
     }
-    for (int c = 0; c < 3; ++c) {
-      auto *dst = output(c, y);
-      for (int x = 0; x < nw; ++x)
-        dst[x] = quantize[std::min(255, sums[c * nw + x] / Unit)];
-    }
+    output(y, [&](int c, int x) { return int(sums[c * nw + x] / Unit); });
   }
   return image;
 }
