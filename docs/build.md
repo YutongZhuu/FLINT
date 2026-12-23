@@ -32,6 +32,32 @@ and CU count from `build-info`. For a 256 KiB, single-CU image, run
 Both Make targets save the program, reports and `run.log` in the printed
 `build/run.*/` directory. The log includes stage timings and detections.
 
+## Replay RGB frames
+
+```sh
+make stream-local RUNS=4
+make stream FRAMES=photos PERIOD_MS=250
+make stream RUNS=30 PERIOD_MS=0
+```
+
+The runner uploads the program once and warms CU 1. It replays the same
+inputs serially and then overlaps preparation and decoding with inference
+using two alternating XRT arenas. Both paths synchronize all three dense
+heads. Each delivered result must match the serial labels, scores and boxes
+exactly. The stream log includes source indices, frame IDs and all drops.
+
+`FRAMES` selects a directory in filename order. By default each image runs
+once. Set `RUNS` to limit or cycle the sequence. Without a directory the
+demo cycles the sample, its mirror and a 90° rotation for ten frames.
+
+`PERIOD_MS` defaults to 200. A positive period adds a third pass that takes
+the newest available frame and refreshes stale input once before launch.
+Zero requests frames on demand. `FLINT_STREAM` reports delivered FPS,
+arrival-to-box p50/p95, mean stage times, maximum waiting backlog and
+process CPU use (100% per core). Timing starts with staged RGB files on
+the runner and excludes SSH, setup and warmup. `FLINT_IO` lists logical
+sync sizes. Physical DDR traffic and energy require separate measurements.
+
 ## Verify dense results
 
 `make probe` checks the image and its inverse against the simulator and

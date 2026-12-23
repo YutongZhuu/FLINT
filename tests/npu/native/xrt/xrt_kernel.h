@@ -42,8 +42,9 @@ struct kernel {
     for (unsigned i = 0; i < header.outputs; ++i)
       outputBytes += flint::decodeRegion(p + 12 + i * 4).size();
     assert(program.to_device == 4 * program.fpga.size() && !program.from_device);
-    assert(arena.to_device == (launches + 1) * image.size());
-    assert(arena.from_device == launches * outputBytes);
+    assert(arena.to_device == (arena.launches + 1) * image.size());
+    assert(arena.from_device == arena.launches * outputBytes);
+    ++arena.launches;
     assert(!status.to_device && status.from_device == launches * 16);
     assert(bool(tag & flint::Reload) == (launches == 0));
     ++launches;

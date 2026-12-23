@@ -1,5 +1,5 @@
 // One program upload per process, one invocation per frame on each active CU.
-#include "Detector.h"
+#include "Replay.h"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_kernel.h"
@@ -127,6 +127,7 @@ struct Worker {
 struct Options {
   bool probe, benchmark;
   unsigned warmup, runs, workers;
+  unsigned sources = 0, period = 0;
 };
 
 unsigned number(const char *value, unsigned min, unsigned max) {
@@ -226,6 +227,17 @@ void execute(const char *xclbin, Words program, const char *input,
     return ms;
   };
 
+  if (options.sources) {
+    auto &unit = units.front();
+    xrt::bo spare(device, plan.header.ddr, unit.kernel.group_id(1));
+    replay(*detector, input, options.sources, options.runs, options.period,
+        [&](const Image &image, bool overlap) {
+          if (overlap) std::swap(unit.arena, spare);
+          batch(1, 0, unit.launches ? nullptr : "cold", image.pixels.data());
+          return unit.arena.map<int8_t *>();
+        });
+    return;
+  }
   if (detector) {
     const auto start = Clock::now();
     auto image = detector->prepare(input);
@@ -274,22 +286,28 @@ void execute(const char *xclbin, Words program, const char *input,
 } // namespace
 
 int main(int argc, char **argv) try {
-  require(argc == 7 || argc == 8 || argc == 10,
-      "usage: npu_runner xclbin program input 256|512 1|2 run tables|probe|benchmark warmup runs workers");
+  require(argc >= 7,
+      "usage: npu_runner xclbin program input 256|512 1|2 run tables|probe|"
+      "benchmark warmup runs workers|stream tables sources runs period_ms");
   const std::string kib = argv[4], mode = argv[6];
   require(kib == "256" || kib == "512", "bad firmware SRAM capacity");
   const unsigned available = number(argv[5], 1, 2);
   Options options{mode == "probe", mode == "benchmark", 0, 1, mode == "probe" ? available : 1};
   require((options.benchmark && argc == 10) || (options.probe && argc == 7) ||
-          (mode == "run" && argc == 8), "bad runner mode or argument count");
+          (mode == "run" && argc == 8) || (mode == "stream" && argc == 11),
+          "bad runner mode or argument count");
   if (options.benchmark) {
     options.warmup = number(argv[7], 0, 999999);
     options.runs = number(argv[8], 1, 999999);
     options.workers = number(argv[9], 1, available);
     require(options.workers <= options.runs, "too few frames for requested concurrency");
+  } else if (mode == "stream") {
+    options.sources = number(argv[8], 1, 999999);
+    options.runs = number(argv[9], 1, 999999);
+    options.period = number(argv[10], 0, 9999);
   }
   execute(argv[1], load(argv[2]), argv[3], kib == "256" ? 262144 : 524288,
-          options, mode == "run" ? argv[7] : nullptr);
+          options, mode == "run" || options.sources ? argv[7] : nullptr);
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "FLINT_ERROR stage=runner %s\n", e.what());

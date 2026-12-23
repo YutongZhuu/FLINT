@@ -341,6 +341,38 @@ class TestHardware(unittest.TestCase):
                     actual = np.frombuffer(data[self.image.size:], np.float32).reshape(-1, 6)
                     np.testing.assert_array_equal(actual, np.column_stack((labels, scores, boxes)))
 
+    def test_stream(self):
+        from scripts.yolo.preprocess_yolo import frames
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            host.export(self.model, self.graph, folder)
+            (folder / "program.flint").write_bytes(self.pinned.encode())
+            count = frames(Path("samples/bus.jpg"), folder / "frames", 4)
+            command = [BUILD / "runner", "mock.xclbin", "program.flint", "frames", "512", "1",
+                       "stream", "detector.bin", str(count), "4", "1"]
+            result = subprocess.run(command, cwd=d, check=True, capture_output=True, text=True)
+            self.assertIn("FLINT_VERIFY stage=stream status=pass frames=4 sources=3", result.stderr)
+            self.assertEqual(result.stderr.count("FLINT_PROGRAM "), 1)
+            self.assertFalse((folder / "heads.i8").exists())
+            rows = [dict(field.split("=") for field in line.split()[1:])
+                    for line in result.stderr.splitlines() if line.startswith("FLINT_FRAME ")]
+            for mode in ("serial", "ordered", "latest"):
+                delivered = [r for r in rows if r["mode"] == mode]
+                ids = [int(r["id"]) for r in delivered]
+                self.assertEqual(ids, sorted(set(ids)))
+                self.assertEqual([int(r["source"]) for r in delivered], [i % count for i in ids])
+                self.assertEqual([float(r["arrival_ms"]) for r in delivered], ids)
+                dropped = [int(line.split()[2].split("=")[1]) for line in result.stderr.splitlines()
+                           if line.startswith(f"FLINT_DROP mode={mode} ")]
+                self.assertEqual(sorted(ids + dropped), list(range(4)))
+                self.assertEqual(bool(dropped), mode == "latest")
+                self.assertIn(f"FLINT_STREAM mode={mode} period_ms=1 delivered={len(ids)} "
+                              f"dropped={len(dropped)} ", result.stderr)
+            (folder / "frames/1.ppm").unlink()
+            failed = subprocess.run(command, cwd=d, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertNotIn("FLINT_VERIFY", failed.stderr)
+
     def test_runner(self):
         with TemporaryDirectory() as d:
             folder = Path(d)

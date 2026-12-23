@@ -10,6 +10,7 @@ namespace xrt {
 struct bo {
   std::vector<uint32_t> host, fpga;
   size_t to_device = 0, from_device = 0;
+  unsigned launches = 0;
   bo(device &, size_t bytes, int) : host(bytes / 4), fpga(bytes / 4) {
     assert(bytes % 4 == 0);
   }
