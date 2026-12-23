@@ -90,7 +90,7 @@ class TestProfileSuite(unittest.TestCase):
         run.assert_any_call("profile", ASYNC=1, RUNS=12, WARMUP=1)
         self.assertIn("| Dual | 2 | 100 | 3.25 |", comment)
         self.assertIn("27.588 | 80.980", comment)
-        self.assertIn("8 expected launches", comment)
+        self.assertIn("8 expected launches and 8 estimated gmem1 reads per active CU", comment)
         self.assertIn("flint_npu_2,8.4", comment)
         for excluded in ("private", "missing markers", str(self.root)):
             self.assertNotIn(excluded, comment)

@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 
+from .npu import machine
 from .npu.isa import Program
 from .vitis import reports as vitis_reports
 
@@ -64,8 +65,10 @@ def xrt_summary(folder, workers, launches, metrics, schedule):
     expected = [f"flint_npu_{i+1}" for i in range(workers)] + ["stall", "gmem0", "gmem1", "gmem2"]
     missing = [key for key in expected if key not in data]
     warning = f" — missing markers: {', '.join(missing)}" if missing else ""
+    plan = Program.decode((folder / "program.flint").read_bytes())
+    reads = machine.measure(plan)["gmem1_reads"] * launches
     label = (f"XRT · {workers} CU · {schedule} · {metrics['fps']} FPS with profiling · "
-             f"{launches} expected launches per active CU")
+             f"{launches} expected launches and {reads:,} estimated gmem1 reads per active CU")
     return details(label + warning, lines or ["No matching XRT summary rows."])
 
 

@@ -33,10 +33,8 @@ def work(commands, channels):
         if cmd.op != Op.CONV:
             continue
         depth = cmd.c * cmd.k * cmd.k // 4
-        for start in range(0, cmd.m, cmd.block_channels):
-            active = min(cmd.block_channels, cmd.m - start)
+        for active, stripe, step in cmd.mac_blocks():
             groups = (active + channels - 1) // channels
-            stripe = 16 if active <= 64 else 8 if active <= 128 else 4
             for words, loads in batches(cmd, stripe):
                 full, tail = divmod(words, stripe)
                 stripes = full + bool(tail)
@@ -48,7 +46,6 @@ def work(commands, channels):
                 # in the same DDR run need a separate pass over the line store.
                 prepare = loads + (windows if cmd.k != 1 else 0)
                 if cmd.k == 1 and not cmd.a & SRAM:
-                    step = 64 if cmd.c <= 128 else 32 if cmd.c <= 256 else 16
                     runs = range(0, words, step)
                     direct = sum(min(stripe, words - x) for x in runs)
                     prepare += (words - direct) * depth
