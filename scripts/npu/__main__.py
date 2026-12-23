@@ -38,13 +38,15 @@ def summary(plan):
                 sram_write=counts["sram_write"])
 
 
-def save(plan, directory):
+def save(plan, args):
+    directory = args.out
     directory.mkdir(parents=True, exist_ok=True)
     p = plan.program
     data = plan.data
     (directory / "program.flint").write_bytes(data)
     (directory / "commands.txt").write_text("\n".join(listing(p, plan.origins)) + "\n")
-    report = dict(summary=summary(plan), opcodes=Counter(cmd.op.name for cmd in p.commands),
+    schedule = {k: getattr(args, k) for k in ("order", "policy", "pin", "copy", "rows", "tile_mask")}
+    report = dict(summary=summary(plan), schedule=schedule, opcodes=Counter(cmd.op.name for cmd in p.commands),
                   tiled=plan.tiled, aliases=plan.aliases,
                   allocations=plan.allocations)
     (directory / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -95,7 +97,7 @@ def compile_program(args):
     model, graph = load_model(args.model)
     plan = compile_graph(graph, args.kib, args.rows, args.order, not args.copy, args.policy,
                          pin=args.pin, emit_dir=args.out if args.emit_mlir else None, tile_mask=args.tile_mask)
-    data, stats = save(plan, args.out)
+    data, stats = save(plan, args)
     print_plan(args, stats)
     if args.host:
         from .host import export
@@ -172,8 +174,8 @@ def main():
     build = sub.add_parser("compile", help="lower the INT8 graph to a program")
     build.add_argument("--kib", type=nonnegative, default=256, help="shared SRAM per worker in KiB")
     build.add_argument("--pin", type=nonnegative, default=0, help="KiB reserved for convolution constants")
-    build.add_argument("--rows", type=nonnegative, default=64, help="maximum tile height, 0 disables tiling")
-    build.add_argument("--tile-mask", type=nonnegative, help="keep selected tile pairs, bit 0 for the first")
+    build.add_argument("--rows", type=nonnegative, default=0, help="maximum tile height, default untiled")
+    build.add_argument("--tile-mask", type=nonnegative, help="select pairs with --rows N, bit 0 for the first")
     build.add_argument("--order", choices=["graph", "chain"], default="graph")
     build.add_argument("--policy", choices=["first", "reuse"], default="first")
     build.add_argument("--emit-mlir", action="store_true", help="write logical and ISA MLIR modules")
