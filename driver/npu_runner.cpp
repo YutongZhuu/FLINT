@@ -180,15 +180,15 @@ void execute(const char *xclbin, Words program, const char *input,
   const uint64_t tag = (uint64_t(Clock::now().time_since_epoch().count()) & ~Reload) | 1;
   // A batch submits all active CUs before waiting. Its latency includes
   // both directions of BO synchronization, including the status record.
-  auto batch = [&](unsigned active, unsigned round, const char *phase = nullptr,
-                   const void *pixels = nullptr) {
+  auto batch = [&](unsigned active, unsigned round, const char *phase = nullptr) {
     const auto start = Clock::now();
     std::vector<xrt::run> runs;
     runs.reserve(active);
     for (unsigned i = 0; i < active; ++i) {
-      const unsigned frame = options.probe ? i ^ round : 0;
-      const void *src = pixels ? pixels : images.data() + frame * (size / 4);
-      units[i].arena.write(src, size, plan.input.offset());
+      if (!detector) {
+        const unsigned frame = options.probe ? i ^ round : 0;
+        units[i].arena.write(images.data() + frame * (size / 4), size, plan.input.offset());
+      }
       units[i].arena.sync(XCL_BO_SYNC_BO_TO_DEVICE, size, plan.input.offset());
     }
     unsigned completed = 0;
@@ -230,21 +230,25 @@ void execute(const char *xclbin, Words program, const char *input,
   if (options.sources) {
     auto &unit = units.front();
     xrt::bo spare(device, plan.header.ddr, unit.kernel.group_id(1));
+    auto *current = unit.arena.map<int8_t *>();
     replay(*detector, input, options.sources, options.runs, options.period,
-        [&](const Image &image, bool overlap) {
-          if (overlap) std::swap(unit.arena, spare);
-          batch(1, 0, unit.launches ? nullptr : "cold", image.pixels.data());
-          return unit.arena.map<int8_t *>();
+        current, spare.map<int8_t *>(), [&](int8_t *arena) {
+          if (current != arena) {
+            std::swap(unit.arena, spare);
+            current = arena;
+          }
+          batch(1, 0, unit.launches ? nullptr : "cold");
         });
     return;
   }
   if (detector) {
     const auto start = Clock::now();
-    auto image = detector->prepare(input);
+    auto *arena = units.front().arena.map<int8_t *>();
+    auto image = detector->prepare(input, arena);
     const auto ready = Clock::now();
-    const double batchMs = batch(1, 0, "cold", image.pixels.data());
+    const double batchMs = batch(1, 0, "cold");
     const auto completed = Clock::now();
-    auto boxes = detector->decode(image, units.front().arena.map<int8_t *>());
+    auto boxes = detector->decode(image, arena);
     const auto done = Clock::now();
     using Ms = std::chrono::duration<double, std::milli>;
     std::fprintf(stderr, "FLINT_FRAME width=%d height=%d prepare_ms=%.3f batch_ms=%.3f "

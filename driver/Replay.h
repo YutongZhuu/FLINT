@@ -10,17 +10,18 @@
 #include <thread>
 
 namespace flint {
-// infer() keeps the returned dense heads valid through the next launch.
-// Only this thread owns XRT. The two CPU tasks each own one frame.
+// Only this thread owns XRT. Preflight proves the next input and previous
+// outputs are disjoint, so the CPU tasks can share the inactive mapping.
 template<class Infer>
 void replay(const Detector &detector, const std::string &dir, unsigned sources,
-            unsigned runs, unsigned period, Infer infer) {
+            unsigned runs, unsigned period, int8_t *front, int8_t *back, Infer infer) {
   using Clock = std::chrono::steady_clock;
   using Ms = std::chrono::duration<double, std::milli>;
-  auto prepare = [&](unsigned id) {
-    return detector.prepare((dir + "/" + std::to_string(id % sources) + ".ppm").c_str());
+  auto prepare = [&](unsigned id, int8_t *arena) {
+    return detector.prepare((dir + "/" + std::to_string(id % sources) + ".ppm").c_str(), arena);
   };
-  infer(prepare(0), false); // exclude first launch and pinned parameter fill
+  prepare(0, front);
+  infer(front); // exclude first launch and pinned parameter fill
   std::vector<std::vector<Detection>> reference(std::min(sources, runs));
   // Use the shortest measured launch so a stall cannot schedule a long sleep.
   double fastest = std::numeric_limits<double>::max();
@@ -42,28 +43,30 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
     auto available = [&](double time, unsigned first) {
       return unsigned(std::clamp(time / period, double(first), double(runs - 1)));
     };
-    auto take = [&](unsigned first, unsigned wake) {
+    auto take = [&](unsigned first, unsigned wake, int8_t *arena) {
       const double requested = now();
       if (period)
         std::this_thread::sleep_until(epoch + std::chrono::milliseconds(int64_t(wake) * period));
       const double start = now();
       const unsigned newest = period ? available(start, first) : first;
       const unsigned id = mode == "latest" ? newest : first;
-      auto image = prepare(id);
+      auto image = prepare(id, arena);
       return Frame{first, id, newest - first, period ? double(id) * period : start,
-                   requested, start, now(), std::move(image)};
+                   requested, start, now(), image};
     };
-    auto pending = std::async(policy, take, 0U, 0U);
+    auto pending = std::async(policy, take, 0U, 0U, front);
     std::future<void> output;
     while (pending.valid()) {
       auto frame = pending.get();
+      auto *arena = front;
+      if (overlap) std::swap(front, back);
       // With two arrivals per launch, an eager resize will be obsolete
       // before admission. Time it for the next launch and only refresh
       // if the prepared pixels still waited a full camera period.
       const bool skipAhead = mode == "latest" && fastest >= 2 * period;
       const double since = skipAhead ? frame.ready : frame.arrival;
       if (mode == "latest" && frame.first && frame.id + 1 < runs && now() >= since + period) {
-        frame = take(frame.first, frame.first);
+        frame = take(frame.first, frame.first, arena);
         ++refreshed;
       }
       if (frame.id + 1 < runs) {
@@ -73,15 +76,15 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
         const double due = std::max(frame.arrival, frame.requested);
         const double lead = std::max(0., frame.ready - due - period);
         const auto wake = skipAhead ? available(now() + fastest - lead, next) : next;
-        pending = std::async(policy, take, next, wake);
+        pending = std::async(policy, take, next, wake, front);
       }
       const double submit = now();
-      const auto *arena = infer(frame.image, overlap);
+      infer(arena);
       const double completed = now();
       fastest = std::min(fastest, completed - submit);
-      // Release the previous mapping before it can be reused by the next launch.
+      // Finish reading the previous outputs before the next FPGA launch.
       if (output.valid()) output.get();
-      output = std::async(policy, [&, frame = std::move(frame), arena, submit, completed] {
+      output = std::async(policy, [&, frame, arena, submit, completed] {
         const auto start = now();
         auto boxes = detector.decode(frame.image, arena);
         const auto done = now();

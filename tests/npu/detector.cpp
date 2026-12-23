@@ -14,10 +14,13 @@ int main(int argc, char **argv) {
   }
   if (std::fread(arena.data(), 1, arena.size(), stdin) != arena.size())
     return 1;
-  flint::Detector detector(argv[1], {0, 3, 640, 640}, heads);
-  auto image = detector.prepare(argv[2]);
+  // A reused arena can contain stale input after the previous frame's heads.
+  flint::Region input{uint32_t(arena.size()), 3, 640, 640};
+  arena.resize(arena.size() + input.size(), 0x5a);
+  flint::Detector detector(argv[1], input, heads);
+  auto image = detector.prepare(argv[2], arena.data());
   auto boxes = detector.decode(image, arena.data(), std::stof(argv[3]));
-  std::fwrite(image.pixels.data(), 1, image.pixels.size(), stdout);
+  std::fwrite(arena.data() + input.offset(), 1, input.size(), stdout);
   for (auto &box : boxes) {
     float row[] = {float(box.label), box.score, box.x0, box.y0, box.x1, box.y1};
     std::fwrite(row, sizeof(row), 1, stdout);
