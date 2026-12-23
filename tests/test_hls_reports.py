@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -118,7 +119,10 @@ done
                       "worst_slack_ns=0.120", "0.120 0.000"):
             self.assertIn(field, summary)
         self.assertIn("flint.xclbin", (reports / "SHA256SUMS").read_text())
-        self.assertTrue((self.root / "build/firmware.tar.gz").exists())
+        with tarfile.open(self.root / "build/firmware.tar.gz") as archive:
+            self.assertEqual({Path(f.name).name for f in archive if not f.isdir()},
+                             {"flint.bit.bin", "flint.dtbo", "flint.xclbin", "shell.json",
+                              "build-info", "SHA256SUMS"})
 
     def test_counters(self):
         reports = self.build("counters")
