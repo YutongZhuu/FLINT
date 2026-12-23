@@ -89,7 +89,7 @@ FLINT_SETUP"
     exec ssh -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
       -- "$KV260_HOST" 'timeout -k 3s 30s python3 -u -' < scripts/kv260/health.py
     ;;
-  run-local|stream-local|compare-local|build) ;;
+  run-local|stream-local|compare-local|video-local|build) ;;
   hls-build|hls-relink)
     [[ ${SRAM_KIB:-256} =~ ^(256|512)$ && ${CUS:-1} =~ ^[12]$ ]] ||
       fail 2 "Use SRAM_KIB=256 or 512 and CUS=1 or 2."
@@ -106,7 +106,7 @@ FLINT_SETUP"
     [[ $strategy =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || fail 2 "Invalid Vivado implementation strategy."
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
-  hls-deploy|probe|run|stream|compare|benchmark|profile|tile-suite) require KV260_HOST ;;
+  hls-deploy|probe|run|stream|compare|video|benchmark|profile|tile-suite) require KV260_HOST ;;
   *) fail 2 "Unknown action. See make help." ;;
 esac
 
@@ -228,7 +228,7 @@ case "$action" in
     ) 9<build
     echo "FLINT_OUTPUT stage=build path=build/kv260"
     ;;
-  run-local|stream-local|compare-local|probe|run|stream|compare|benchmark|profile|tile-suite)
+  run-local|stream-local|compare-local|video-local|probe|run|stream|compare|video|benchmark|profile|tile-suite)
     [[ ${CPU:-0} == 0 ]] || fail 2 "Use make run-local for native inference."
     warmup=${WARMUP:-1}
     runs=${RUNS:-10}
@@ -236,15 +236,24 @@ case "$action" in
     source_count=0
     period=0
     mode=${action%-local}
+    detector=0
+    case "$mode" in run|stream|compare|video) detector=1 ;; esac
     if [[ $mode == compare ]]; then
       runs=${RUNS:-3}
       [[ $warmup =~ ^[0-9]{1,6}$ && $runs =~ ^[1-9][0-9]{0,5}$ && ${ASYNC:-0} == 0 ]] ||
         fail 2 "Use WARMUP=0..999999, RUNS=1..999999 and ASYNC=0 for serial comparisons."
     fi
-    if [[ $mode == stream ]]; then
+    if [[ $mode == stream || $mode == video ]]; then
       period=${PERIOD_MS:-200}
-      [[ $period =~ ^(0|[1-9][0-9]{0,3})$ && $runs =~ ^[1-9][0-9]{0,5}$ ]] ||
-        fail 2 "Use PERIOD_MS=0..9999 and RUNS=1..999999."
+      if [[ $mode == video ]]; then
+        [[ -f ${VIDEO:-} ]] || fail 2 "Use VIDEO=path/to/clip.mp4."
+        runs=${RUNS:-30}
+        [[ $period =~ ^[1-9][0-9]{0,3}$ && $runs =~ ^[1-9][0-9]{0,5}$ && $runs != 1 ]] ||
+          fail 2 "Use PERIOD_MS=1..9999 and RUNS=2..999999 for video."
+      else
+        [[ $period =~ ^(0|[1-9][0-9]{0,3})$ && $runs =~ ^[1-9][0-9]{0,5}$ ]] ||
+          fail 2 "Use PERIOD_MS=0..9999 and RUNS=1..999999."
+      fi
     fi
     if [[ $action == benchmark || $action == profile || $action == tile-suite ]]; then
       [[ $warmup =~ ^[0-9]{1,6}$ && $runs =~ ^[1-9][0-9]{0,5}$ && ${ASYNC:-0} =~ ^[01]$ ]] ||
@@ -260,7 +269,7 @@ case "$action" in
       files=(npu_runner)
       if [[ $# -eq 0 && $action != tile-suite ]]; then
         files+=(program.flint commands.txt plan.json traffic.csv)
-        if [[ $mode == run || $mode == stream || $mode == compare ]]; then
+        if (( detector )); then
           files+=(detector.bin)
         else
           files+=(quantize.onnx decode.onnx reference.onnx)
@@ -284,9 +293,14 @@ case "$action" in
     cp "$bundle"/{program.flint,commands.txt,plan.json,traffic.csv} "$result/"
     image=${IMAGE:-samples/bus.jpg}
     options=()
-    if [[ $mode == run || $mode == stream || $mode == compare ]]; then
+    if (( detector )); then
       [[ -s $bundle/detector.bin ]] || fail 2 "Run make build to refresh the Arm detector."
-      if [[ $mode == stream ]]; then
+      if [[ $mode == video ]]; then
+        input=frames
+        source_count=$(.venv/bin/python scripts/yolo/preprocess_yolo.py --video "$runs" "$period" -- "$VIDEO" "$tmp/$input")
+        runs=$source_count
+        options=("$runs" "$period")
+      elif [[ $mode == stream ]]; then
         input=frames
         source_count=$(.venv/bin/python scripts/yolo/preprocess_yolo.py --frames "${RUNS:-999999}" "${FRAMES:-$image}" "$tmp/$input")
         if [[ -n ${FRAMES:-} && -z ${RUNS:-} ]]; then runs=$source_count; fi
@@ -310,9 +324,13 @@ case "$action" in
     else
       run_board -C "$result" program.flint "${inputs[@]}"
     fi
-    if [[ $mode == stream ]]; then
-      grep -qx "FLINT_VERIFY stage=stream status=pass frames=$runs sources=$source_count" "$result/run.log" ||
-        fail 1 "Missing verified stream results."
+    if [[ $mode == stream || $mode == video ]]; then
+      grep -qx "FLINT_VERIFY stage=$mode status=pass frames=$runs sources=$source_count" "$result/run.log" ||
+        fail 1 "Missing verified $mode results."
+      if [[ $mode == video ]]; then
+        .venv/bin/python -m scripts.yolo.video "$tmp/$input" "$result" "$period"
+        printf 'FLINT_OUTPUT stage=video-report path=%q\n' "$result/video.html"
+      fi
       exit 0
     fi
     if [[ $mode == compare ]]; then
