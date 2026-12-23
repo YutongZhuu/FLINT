@@ -81,10 +81,10 @@ Open the printed `video.html` offline. Each side holds its last completed
 frame until the next result arrives. Seek, change playback speed for both
 sides or toggle labels. Local timings use the Mac CPU for both paths.
 
-FFmpeg samples up to 30 frames by default, one every 200 ms (5 FPS),
-and limits the longest side to 960 pixels. Make installs a bundled FFmpeg
-in the virtual environment if needed. Use short clips since both passes
-read the same staged RGB files. Video decoding and SSH finish before timing.
+The bundled FFmpeg samples up to 30 frames by default, one every 200 ms
+(5 FPS), and limits the longest side to 960 pixels. Use a short, self-contained
+clip since both passes read the same staged RGB files. Video decoding and
+SSH finish before timing.
 After one warm-up each, the CPU baseline and double-buffered pipeline run
 separately with identical arrival times. Every frame stays in order. The
 runner checks that all final detections match before building the replay.

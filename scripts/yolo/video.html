@@ -20,7 +20,7 @@ section { font-size:clamp(16px,1.6vw,22px); font-weight:650; letter-spacing:-.02
 section b { color:var(--accent); font-size:.88em }
 figure { background:#060e13; margin:0; position:relative }
 svg { width:100%; max-height:59vh; height:auto; display:block }
-.waiting svg > g,.clean svg > g,.boxes svg > g > g { display:none }
+.clean svg > g,.boxes svg > g > g { display:none }
 .waiting::after { content:'Processing first frame'; display:grid; place-items:center; position:absolute; inset:0; background:#060e137a; font-weight:600 }
 aside { color:#bcd0db; gap:6px; flex-wrap:wrap }
 aside b { color:var(--accent) }
@@ -49,8 +49,8 @@ footer b { color:#93e9d3 }
 <main class="boxes">
   <header><b>FLINT</b> YOLOv5n INT8 · $shape <strong>$target</strong></header>
   <div>
-    <article><section>CPU only <b></b></section><figure></figure><aside><b></b><span></span></aside><i></i></article>
-    <article><section>$second <b></b></section><figure></figure><aside><b></b><span></span></aside><i></i></article>
+    <article><section>CPU only <b>$cpu_fps FPS</b></section><figure></figure><aside><b></b><span></span></aside><i></i></article>
+    <article><section>$second <b>$other_fps FPS</b></section><figure></figure><aside><b></b><span></span></aside><i></i></article>
   </div>
   <nav>
     <button id="play">Play</button>
@@ -86,8 +86,8 @@ function show(ms) {
     panel.dataset.done = done;
     const figure = panel.querySelector('figure');
     figure.classList.toggle('waiting', !done);
-    figure.replaceChildren(frames[Math.max(done-1, 0)].cloneNode(true));
-    panel.querySelector('section b').textContent = (1000 * count / times[count-1]).toFixed(2) + ' FPS';
+    // A shallow clone reserves the frame size without showing pixels before completion.
+    figure.replaceChildren(done ? frames[done-1].cloneNode(true) : frames[0].cloneNode(false));
     panel.querySelector('aside b').textContent = 'Frame ' + done + ' / ' + count;
     panel.querySelector('i').style.width = 100 * done / count + '%';
   });

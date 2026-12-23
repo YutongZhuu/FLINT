@@ -64,7 +64,7 @@ ifneq ($(strip $(SIM_ARGS)),)
 run stream compare video probe benchmark profile: compiler
 endif
 run-local stream-local compare-local video-local: build/npu/runner
-video video-local: .venv/.video
+video video-local test: .venv/.video
 build $(inference): .venv/.requirements
 	@./scripts/flint.sh $@ $(SIM_ARGS)
 
@@ -136,9 +136,8 @@ build/npu/runner-dual: build/npu/second.o
 	@touch $@
 
 .venv/.video: .venv/.requirements
-	@if ! command -v ffmpeg >/dev/null; then \
-		.venv/bin/python -m pip install --quiet imageio-ffmpeg==0.6.0 && touch $@; \
-	fi
+	.venv/bin/python -m pip install --quiet imageio-ffmpeg==0.6.0
+	@touch $@
 
 build/bus-input.bin: samples/bus.jpg scripts/yolo/preprocess_yolo.py .venv/.requirements
 	@mkdir -p build

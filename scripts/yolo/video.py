@@ -1,7 +1,7 @@
 """Build a single offline replay from two independently timed passes."""
 from html import escape
 import json
-from math import isclose, isfinite
+from math import isfinite
 from pathlib import Path
 from string import Template
 import sys
@@ -21,7 +21,7 @@ def timeline(log, count, period):
             len(frames) != 2 * count or len(streams) != 2 or records(log, "DROP")):
         raise ValueError("incomplete or unverified replay")
 
-    tracks = []
+    tracks, rates = [], []
     for index, mode in enumerate(("cpu", "ordered")):
         ready = []
         for i, row in enumerate(frames[index * count:(index + 1) * count]):
@@ -33,19 +33,21 @@ def timeline(log, count, period):
             ready.append(arrival + age)
         stats = streams[index]
         total, fps = float(stats["total_ms"]), float(stats["fps"])
+        half = .0005  # The log rounds duration and FPS independently to three decimals.
         if (stats["mode"] != mode or int(stats["period_ms"]) != period or
                 int(stats["delivered"]) != count or int(stats["dropped"]) or
-                not isfinite(total) or total <= 0 or total < ready[-1] - .001 or
-                not isclose(fps, 1000 * count / total, abs_tol=.001)):
+                not isfinite(total) or total < ready[-1] - .001 or not isfinite(fps) or fps <= 0 or
+                not (total - half) * (fps - half) <= 1000 * count <= (total + half) * (fps + half)):
             raise ValueError(f"inconsistent {mode} summary")
         tracks.append(ready)
-    return meta["engine"], tracks
+        rates.append(f"{fps:.2f}")
+    return meta["engine"], tracks, rates
 
 
 def render(source, directory, period):
     log = (directory / "run.log").read_text()
     count = len(list(source.glob("*.ppm")))
-    engine, tracks = timeline(log, count, period)
+    engine, tracks, rates = timeline(log, count, period)
     prefix, *groups = log.split("FLINT_DETECTIONS count=")
     if len(groups) != count or records(prefix, "DETECTION"):
         raise ValueError("incomplete video detections")
@@ -67,7 +69,7 @@ def render(source, directory, period):
         second="FPGA pipeline" if board else "FPGA simulation",
         note="Includes XRT synchronization." if board else "Both paths ran on the local CPU.",
         screens="".join(slides), count=count, period=period, tracks=json.dumps(tracks),
-        rate=f"{1000 / period:g}")
+        rate=f"{1000 / period:g}", cpu_fps=rates[0], other_fps=rates[1])
     (directory / "video.html").write_text(page)
 
 

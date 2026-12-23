@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 from pathlib import Path
-import shutil
 import subprocess
 
 import numpy as np
@@ -65,19 +64,20 @@ def frames(path, folder, limit):
 
 
 def video(path, folder, limit, period):
+    from imageio_ffmpeg import get_ffmpeg_exe
+
     if limit < 2 or period < 1:
         raise ValueError("video needs a positive frame period and at least two frames")
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        from imageio_ffmpeg import get_ffmpeg_exe
-        ffmpeg = get_ffmpeg_exe()
     folder.mkdir()
     # Resample by presentation time and bound RGB staging on the board.
     filters = (f"setpts=PTS-STARTPTS,fps=1000/{period}:round=up,"
                "scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease")
-    subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-i", str(path.resolve(strict=True)),
-                    "-an", "-vf", filters, "-frames:v", str(limit), "-start_number", "0",
-                    str(folder / "%d.ppm")], check=True)
+    # Restrict input to the open clip. Single-thread decode keeps Theora pixels reproducible.
+    with path.open("rb") as clip:
+        subprocess.run([get_ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror", "-threads", "1",
+                        "-protocol_whitelist", "fd", "-i", "fd:", "-an", "-vf", filters,
+                        "-frames:v", str(limit), "-pix_fmt", "rgb24", "-start_number", "0",
+                        str(folder / "%d.ppm")], stdin=clip, check=True)
     count = len(list(folder.glob("*.ppm")))
     if count < 2:
         raise ValueError("video yielded fewer than two frames, try a shorter PERIOD_MS")

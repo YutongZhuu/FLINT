@@ -1,14 +1,15 @@
 import base64
 from io import BytesIO
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from xml.etree import ElementTree
 
 from PIL import Image
 
+from scripts.yolo import preprocess_yolo, video
 from scripts.yolo.report import render
-from scripts.yolo import video
 
 
 class TestReport(unittest.TestCase):
@@ -68,6 +69,19 @@ class TestReport(unittest.TestCase):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 self.run_log(hardware.replace(old, new))
 
+    def test_video_staging(self):
+        from imageio_ffmpeg import get_ffmpeg_exe
+        clip = self.path / "10 bit.mkv"
+        subprocess.run([get_ffmpeg_exe(), "-nostdin", "-v", "error", "-f", "lavfi",
+                        "-i", "testsrc2=size=64x64:rate=5", "-frames:v", "3", "-pix_fmt",
+                        "yuv420p10le", "-c:v", "ffv1", str(clip)], check=True)
+        frames = self.path / "frames"
+        self.assertEqual(preprocess_yolo.video(clip, frames, 5, 200), 3)
+        for i in range(3):
+            pixels = (frames / f"{i}.ppm").read_bytes()
+            self.assertTrue(pixels.startswith(b"P6\n64 64\n255\n"))
+            self.assertEqual(len(pixels.split(b"\n", 3)[3]), 3 * 64 * 64)
+
     def test_video(self):
         frames = self.path / "frames"
         frames.mkdir()
@@ -76,7 +90,7 @@ class TestReport(unittest.TestCase):
         log = ("FLINT_VIDEO engine=simulation\n"
                "FLINT_FRAME mode=cpu id=0 source=0 arrival_ms=0 age_ms=250\n"
                "FLINT_FRAME mode=cpu id=1 source=1 arrival_ms=100 age_ms=400\n"
-               "FLINT_STREAM mode=cpu period_ms=100 delivered=2 dropped=0 total_ms=500 fps=4\n"
+               "FLINT_STREAM mode=cpu period_ms=100 delivered=2 dropped=0 total_ms=625 fps=3.2\n"
                "FLINT_FRAME mode=ordered id=0 source=0 arrival_ms=0 age_ms=80\n"
                "FLINT_FRAME mode=ordered id=1 source=1 arrival_ms=100 age_ms=100\n"
                "FLINT_STREAM mode=ordered period_ms=100 delivered=2 dropped=0 total_ms=200 fps=10\n"
@@ -84,16 +98,22 @@ class TestReport(unittest.TestCase):
                "FLINT_DETECTION class_id=0 score=0.75 box_xyxy=10,20,75,80\n"
                "FLINT_VERIFY stage=video status=pass frames=2 sources=2\n")
         self.assertEqual(video.timeline(log, 2, 100)[1], [[250, 500], [80, 200]])
+        short = (log.replace("period_ms=100", "period_ms=1").replace("arrival_ms=100", "arrival_ms=1")
+                 .replace("age_ms=250", "age_ms=12").replace("age_ms=400", "age_ms=29")
+                 .replace("total_ms=625 fps=3.2", "total_ms=30.001 fps=66.666"))
+        self.assertEqual(video.timeline(short, 2, 1)[2], ["66.67", "10.00"])
         for engine, title in [("simulation", "FPGA simulation"), ("fpga", "FPGA pipeline")]:
             (self.path / "run.log").write_text(log.replace("simulation", engine))
             video.render(frames, self.path, 100)
             page = (self.path / "video.html").read_text()
             self.assertIn(title, page)
+            self.assertIn("3.20 FPS", page)
+            self.assertIn("10.00 FPS", page)
             self.assertEqual(page.count("data:image/jpeg;base64,"), 2)
             self.assertEqual(page.count("person 75%"), 1)
         for old, new in [("id=0", "id=1"), ("source=0", "source=1"), ("age_ms=400", "age_ms=nan"),
                          ("age_ms=400", "age_ms=5"), ("arrival_ms=100", "arrival_ms=200"),
-                         ("delivered=2", "delivered=1"), ("dropped=0", "dropped=1"), ("fps=4", "fps=5"),
+                         ("delivered=2", "delivered=1"), ("dropped=0", "dropped=1"), ("fps=3.2", "fps=4"),
                          ("pass", "fail"), ("count=0\nFLINT_DETECTIONS count=1", "count=1\nFLINT_DETECTIONS count=0")]:
             with self.subTest(old=old), self.assertRaises(ValueError):
                 (self.path / "run.log").write_text(log.replace(old, new))

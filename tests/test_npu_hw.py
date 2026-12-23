@@ -552,7 +552,7 @@ class TestHardware(unittest.TestCase):
             args = [BUILD / "runner", "mock.xclbin", "program.flint", "frames", "512", "1",
                     "video", "detector.bin"]
             log = subprocess.run([*args, "2", "10"], cwd=d, check=True, capture_output=True, text=True).stderr
-            engine, tracks = timeline(log, 2, 10)
+            engine, tracks, _ = timeline(log, 2, 10)
             self.assertEqual(engine, "simulation")
             self.assertEqual([len(t) for t in tracks], [2, 2])
             self.assertEqual(log.count("FLINT_PROGRAM "), 1)
