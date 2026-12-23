@@ -115,6 +115,32 @@ class TestMachine(unittest.TestCase):
             with self.subTest(cmd=cmd), self.assertRaises(ValueError):
                 cmd.check(0, 2 * dst, params)
 
+    def test_identity_chain(self):
+        # Keep the input and output distinct. Two middle identities may share
+        # storage even when an earlier value feeds another branch.
+        values = np.arange(-128, 128, dtype=np.int8)
+        mapped = values.copy()
+        mapped[-1] = -128
+        t = "tensor<1x8x32xi8>"
+        ops = [f'%0 = "flint.input"() <{{tensor = "x"}}> : () -> {t}']
+        for i, (src, table) in enumerate([(i, values) for i in range(4)] + [(1, mapped)], 1):
+            ops.append(f'%{i} = "flint.map"(%{src}) <{{tensor = "v{i}", table = '
+                       f'dense<"0x{table.tobytes().hex()}"> : tensor<256xi8>}}> : ({t}) -> {t}')
+        ops.append(f'"flint.output"(%4, %5) : ({t}, {t}) -> ()')
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "identity.mlir"
+            path.write_text("module {\n" + "\n".join(ops) + "\n}")
+            image = values.reshape(1, 8, 32)
+            for options, count in [([], 3), (["--copy"], 5)]:
+                subprocess.check_output([COMPILER, path, "--kib", "0", "--out", folder, *options])
+                data = (path.parent / "program.flint").read_bytes()
+                program = Program.decode(data)
+                self.assertEqual(len(program.commands), count)
+                self.assertEqual(program.constants, mapped.tobytes())
+                out = machine.run(data, image)
+                np.testing.assert_array_equal(np.array(out).reshape(2, 256), [values, mapped])
+                Engine(256).check(program, image, out)
+
     def test_add_codes(self):
         x, y = np.meshgrid(np.arange(-128, 128, dtype=np.int8),
                            np.arange(-128, 128, dtype=np.int8), indexing="ij")
@@ -231,11 +257,11 @@ module {
     def test_program_digests(self):
         # FLNT v1 programs for the checked-in model, including DDR placement.
         for options, digest in [
-                ((256, 64), "e2a2a3786bc459bc6b2ccf6e2513ab768b133edc40ac15dd73a0b44662404025"),
+                ((256, 64), "d7ddfb8f52e998181a7b24e011d3e9f0111c46d4bbfbbce47f7524b7e8aea5e3"),
                 ((256, 64, "chain", True, "first", 16),
-                 "984804ce5f3b198c50bc0ff5a43b2630d56658ec94707b59836859223b78f455"),
+                 "459dcfb64a2d6c72f137308f92b1550300053c6289a1fe92ee71e35334430298"),
                 ((128, 8, "graph", False, "reuse"),
-                 "479835bc3a2c4414082895c7f7e1b46b80aaa1ef43dfa8923bbfda9c7e5be64d")]:
+                 "318fe49de7b5ac906b8869bd2d68511147870f298e669f0de43cda79439b4c43")]:
             with self.subTest(options=options):
                 data = compile_graph(self.graph, *options).data
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
@@ -304,9 +330,9 @@ module {
         ddr = measure(0)
         whole = measure(256)
         tiled = measure(256, 64)
-        self.assertEqual(ddr["commands"], 60 + 7 + 4 + 3 + 2)
+        self.assertEqual(ddr["commands"], 60 + 7 + 3 + 3 + 2)
         self.assertEqual(ddr["macs"], 2_234_060_800)
-        self.assertEqual(ddr["constants"], 1_896_500 + 60 * 20 + 7 * 1032 + 4 * 256)
+        self.assertEqual(ddr["constants"], 1_896_500 + 60 * 20 + 7 * 1032 + 3 * 256)
         self.assertLess(whole["ddr_total"], ddr["ddr_total"])
         self.assertLess(tiled["ddr_total"], whole["ddr_total"])
         self.assertGreater(tiled["macs"], whole["macs"])

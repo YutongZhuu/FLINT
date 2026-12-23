@@ -330,7 +330,7 @@ class TestHardware(unittest.TestCase):
             op = Command(cmd.op, 0, 2 * n, 1, 256, 256, b=n if cmd.op == Op.ADD else 0)
             p = Program(0, 3 * n, Buffer(0, 2, 256, 256), (op.output,), (op,), params)
             self.engines[256].check(p, image, machine.run(pack_fixture(p), image))
-        self.assertEqual(len(seen), 11)
+        self.assertEqual(len(seen), 7 + 3)  # residuals and non-identity maps
 
     def test_failed_launch_invalidates_prefix(self):
         # A failed fill must never publish the new tag or leave a previous tag live.

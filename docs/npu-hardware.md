@@ -153,7 +153,7 @@ make probe SIM_ARGS='--order chain --pin 16'
 The [runner](../driver/npu_runner.cpp) probes the image and its intensity
 inverse in sequence. On dual-CU firmware it submits a frame to each CU
 before waiting, swaps frames on the second round and checks that both
-CUs agree. On the pinned schedule, expect 15,804
+CUs agree. On the pinned schedule, expect 16,060
 bytes loaded per CU on the first frame and zero on the second. The Mac
 checks both sets of raw heads against the simulator and compares decoded
 predictions against the original model. See [build outputs](build.md).
@@ -164,8 +164,8 @@ Both the health check and the board script verify this marker.
 ## Data movement
 
 One program upload includes the command stream and all model constants.
-For the default graph the file occupies 1,910,908 bytes and the buffer
-occupies 1,910,912 bytes after padding. Each subsequent frame uses the
+For the default graph the file occupies 1,910,652 bytes and the buffer
+occupies 1,910,656 bytes after padding. Each subsequent frame uses the
 following XRT buffer ranges, even on a cold SRAM fill.
 
 | Direction | Payload | Bytes |
@@ -178,9 +178,9 @@ The host synchronizes 3,370,816 bytes per frame including status.
 The detector reads mapped output buffers after synchronization. Probe and
 benchmark runs copy all three heads into host memory. The default
 76 commands include 60 whole convolutions. The native kernel requested
-17,561,600 activation bytes from DDR, wrote 13,764,400 and read 1,905,948
+17,561,600 activation bytes from DDR, wrote 13,764,400 and read 1,905,692
 constant bytes. Adding 4,864 command bytes gives the simulator's
-33,236,812 logical bytes per frame. This total
+33,236,556 logical bytes per frame. This total
 excludes 96 bytes of header and I/O descriptors and 16 bytes of status.
 Physical AXI traffic depends on burst packing and the memory controller.
 

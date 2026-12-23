@@ -85,6 +85,13 @@ SmallVector<Command> tilePair(Command a, Command b, Gap gap, unsigned rows) {
   return result;
 }
 
+bool identityLookup(Operation *op) {
+  if (!isa<MapOp, SiluOp>(op))
+    return false;
+  auto entries = op->getAttrOfType<DenseIntElementsAttr>("table").getValues<int8_t>();
+  return llvm::all_of(llvm::seq(0, 256), [&](int i) { return entries[i] == i - 128; });
+}
+
 struct Planner {
   Options opts;
   unsigned capacity;
@@ -112,7 +119,8 @@ struct Planner {
     for (Operation &op : module.getBody()->getOperations()) {
       if (isa<InputOp, OutputOp>(op))
         continue;
-      params.append(&op);
+      if (!identityLookup(&op))
+        params.append(&op);
       pending.push_back(&op);
       if (auto conv = dyn_cast<ConvOp>(op))
         useful += uint64_t(conv.getWeights().getNumElements()) * region(conv.getResult()).plane();
@@ -245,6 +253,24 @@ struct Planner {
           break;
         }
     }
+
+    // Retain hot SRAM operands. Two DDR values connected by an identity
+    // lookup can share one slice. Walk consumers first to flatten chains.
+    if (!opts.alias)
+      return;
+    for (auto *op : llvm::reverse(layers)) {
+      if (!identityLookup(op))
+        continue;
+      Value x = op->getOperand(0), y = op->getResult(0);
+      if (grouped.contains(x) || external.contains(y) || buffer(x).local() || buffer(y).local())
+        continue;
+      auto &dst = alloc[root(y)];
+      dst.start = std::min(dst.start, alloc[x].start);
+      dst.stop = std::max(dst.stop, alloc[x].stop);
+      aliases[x] = {root(y), aliases.lookup(y).second};
+      grouped.insert(x);
+      alloc.erase(x);
+    }
   }
 
   Command compute(Operation *op) const {
@@ -327,7 +353,7 @@ struct Planner {
     // final read and the heads before their first writes.
     auto order = io;
     for (Value x : roots)
-      if (!external.contains(x))
+      if (!external.contains(x) && !aliases.count(x))
         order.push_back(x);
     llvm::stable_sort(llvm::drop_begin(order, io.size()),
                       [&](Value a, Value b) { return alloc[a].start < alloc[b].start; });
@@ -384,6 +410,10 @@ struct Planner {
             dst += region(v).size();
           }
         }
+      } else if (identityLookup(op)) {
+        auto src = buffer(op->getOperand(0)), dst = buffer(y);
+        if (src.address != dst.address)
+          add(transfer(src, dst.address), y);
       } else {
         add(compute(op), y);
       }
