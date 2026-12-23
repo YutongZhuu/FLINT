@@ -1,5 +1,5 @@
 // One program upload per process, one invocation per frame on each active CU.
-#include "Npu.h"
+#include "Detector.h"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_kernel.h"
@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -93,14 +94,10 @@ struct Worker {
   Words heads;
   uint32_t info[4] = {};
   unsigned launches = 0;
-  Worker(xrt::device &device, const xrt::uuid &uuid, unsigned id, const Plan &plan)
+  Worker(xrt::device &device, const xrt::uuid &uuid, unsigned id, const Plan &plan, size_t headBytes)
       : kernel(device, uuid, "flint_npu:{flint_npu_" + std::to_string(id) + "}"),
-        arena(device, plan.header.ddr, kernel.group_id(1)), status(device, sizeof(info), kernel.group_id(2)) {
-    size_t size = 0;
-    for (const auto &out : plan.outputs)
-      size += out.size() / 4;
-    heads.resize(size);
-  }
+        arena(device, plan.header.ddr, kernel.group_id(1)), status(device, sizeof(info), kernel.group_id(2)),
+        heads(headBytes / 4) {}
 
   void report(unsigned id, const char *phase) const {
     std::fprintf(stderr, "FLINT_CU cu=%u phase=%s status=%u pc=%u pinned_load_bytes=%u "
@@ -120,7 +117,8 @@ struct Worker {
     size_t start = 0;
     for (const Region &out : plan.outputs) {
       arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE, out.size(), out.offset());
-      arena.read(heads.data() + start, out.size(), out.offset());
+      if (!heads.empty())
+        arena.read(heads.data() + start, out.size(), out.offset());
       start += out.size() / 4;
     }
   }
@@ -140,18 +138,28 @@ unsigned number(const char *value, unsigned min, unsigned max) {
   return static_cast<unsigned>(n);
 }
 
-void execute(const char *xclbin, Words program, const Words &images,
-    uint32_t capacity, const Options &options) {
+void execute(const char *xclbin, Words program, const char *input,
+    uint32_t capacity, const Options &options, const char *tables) {
   const unsigned count = options.workers;
   const auto plan = preflight(program, capacity);
   const uint32_t bytes = program.size() * 4, size = plan.input.size();
-  require(images.size() * 4 == (options.probe ? 2ULL : 1ULL) * size, "incorrect input length");
+  Words images;
+  std::optional<Detector> detector;
+  if (tables) {
+    detector.emplace(tables, plan.input, plan.outputs);
+  } else {
+    images = load(input);
+    require(images.size() * 4 == (options.probe ? 2ULL : 1ULL) * size, "incorrect input length");
+  }
   xrt::device device(0);
   const auto uuid = device.load_xclbin(xclbin);
   std::vector<Worker> units;
   units.reserve(count);
+  size_t headBytes = 0;
+  for (auto &out : plan.outputs)
+    headBytes += out.size();
   for (unsigned i = 0; i < count; ++i)
-    units.emplace_back(device, uuid, i + 1, plan);
+    units.emplace_back(device, uuid, i + 1, plan, detector ? 0 : headBytes);
   const auto group = units.front().kernel.group_id(0);
   for (auto &unit : units)
     require(unit.kernel.group_id(0) == group, "CUs need shared program memory");
@@ -165,19 +173,20 @@ void execute(const char *xclbin, Words program, const Words &images,
   std::fprintf(stderr, "FLINT_PROGRAM program_bytes=%u commands=%u cus=%u upload_bytes=%zu\n",
       bytes, plan.header.commands, count, uploadBytes);
   std::fprintf(stderr, "FLINT_IO input_bytes=%u head_bytes=%zu status_bytes=%zu\n",
-      size, units.front().heads.size() * 4, sizeof(units.front().info));
+      size, headBytes, sizeof(units.front().info));
 
   Words results[2];
   const uint64_t tag = (uint64_t(Clock::now().time_since_epoch().count()) & ~Reload) | 1;
   // A batch submits all active CUs before waiting. Its latency includes
   // both directions of BO synchronization, including the status record.
-  auto batch = [&](unsigned active, unsigned round, const char *phase = nullptr) {
+  auto batch = [&](unsigned active, unsigned round, const char *phase = nullptr,
+                   const void *pixels = nullptr) {
     const auto start = Clock::now();
     std::vector<xrt::run> runs;
     runs.reserve(active);
     for (unsigned i = 0; i < active; ++i) {
       const unsigned frame = options.probe ? i ^ round : 0;
-      const auto *src = images.data() + frame * (size / 4);
+      const void *src = pixels ? pixels : images.data() + frame * (size / 4);
       units[i].arena.write(src, size, plan.input.offset());
       units[i].arena.sync(XCL_BO_SYNC_BO_TO_DEVICE, size, plan.input.offset());
     }
@@ -202,7 +211,7 @@ void execute(const char *xclbin, Words program, const Words &images,
     for (unsigned i = 0; i < active; ++i)
       units[i].collect(plan, i + 1, capacity);
     const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    for (unsigned i = 0; i < active; ++i) {
+    for (unsigned i = 0; !detector && i < active; ++i) {
       auto &saved = results[options.probe ? i ^ round : 0];
       if (saved.empty())
         saved = units[i].heads;
@@ -217,6 +226,21 @@ void execute(const char *xclbin, Words program, const Words &images,
     return ms;
   };
 
+  if (detector) {
+    const auto start = Clock::now();
+    auto image = detector->prepare(input);
+    const auto ready = Clock::now();
+    const double batchMs = batch(1, 0, "cold", image.pixels.data());
+    const auto completed = Clock::now();
+    auto boxes = detector->decode(image, units.front().arena.map<int8_t *>());
+    const auto done = Clock::now();
+    using Ms = std::chrono::duration<double, std::milli>;
+    std::fprintf(stderr, "FLINT_FRAME width=%d height=%d prepare_ms=%.3f batch_ms=%.3f "
+        "decode_ms=%.3f total_ms=%.3f\n", image.width, image.height, Ms(ready - start).count(),
+        batchMs, Ms(done - completed).count(), Ms(done - start).count());
+    detector->report(boxes);
+    return;
+  }
   batch(count, 0, "cold");
   if (options.probe)
     batch(count, 1, "warm");
@@ -250,21 +274,22 @@ void execute(const char *xclbin, Words program, const Words &images,
 } // namespace
 
 int main(int argc, char **argv) try {
-  require(argc == 7 || argc == 10,
-      "usage: npu_runner xclbin program images 256|512 1|2 run|probe|benchmark [warmup runs workers]");
+  require(argc == 7 || argc == 8 || argc == 10,
+      "usage: npu_runner xclbin program input 256|512 1|2 run tables|probe|benchmark warmup runs workers");
   const std::string kib = argv[4], mode = argv[6];
   require(kib == "256" || kib == "512", "bad firmware SRAM capacity");
   const unsigned available = number(argv[5], 1, 2);
   Options options{mode == "probe", mode == "benchmark", 0, 1, mode == "probe" ? available : 1};
-  require((options.benchmark && argc == 10) ||
-          ((options.probe || mode == "run") && argc == 7), "bad runner mode or argument count");
+  require((options.benchmark && argc == 10) || (options.probe && argc == 7) ||
+          (mode == "run" && argc == 8), "bad runner mode or argument count");
   if (options.benchmark) {
     options.warmup = number(argv[7], 0, 999999);
     options.runs = number(argv[8], 1, 999999);
     options.workers = number(argv[9], 1, available);
     require(options.workers <= options.runs, "too few frames for requested concurrency");
   }
-  execute(argv[1], load(argv[2]), load(argv[3]), kib == "256" ? 262144 : 524288, options);
+  execute(argv[1], load(argv[2]), argv[3], kib == "256" ? 262144 : 524288,
+          options, mode == "run" ? argv[7] : nullptr);
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "FLINT_ERROR stage=runner %s\n", e.what());

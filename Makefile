@@ -53,7 +53,7 @@ build $(inference): .venv/.requirements
 
 test: build/bus-input.bin build/npu/engine256.so build/npu/engine512.so \
       build/npu/engine256x8.so build/npu/engine256x32.so build/npu/runner build/npu/runner-dual \
-      build/npu/cosim
+      build/npu/cosim build/npu/detector
 	@build/npu/cosim full
 	@build/npu/cosim diagnose
 	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
@@ -97,10 +97,15 @@ build/npu/second.o: $(kernel) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -std=c++14 $(native_flags) $(width_flag) -DFLINT_NPU_KIB=512 -Dflint_npu=fake_npu_2 -c $< -o $@
 
-build/npu/runner build/npu/runner-dual: driver/npu_runner.cpp $(kernel) $(wildcard tests/npu/native/xrt/*.h) Makefile
+host_flags := -std=c++17 $(native_flags) -ffp-contract=off -Ihw/hls -Idriver
+build/npu/detector: tests/npu/detector.cpp driver/Detector.cpp driver/Detector.h hw/hls/Npu.h Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 $(native_flags) $(width_flag) $(mock_flag) -DFLINT_NPU_KIB=512 -Ihw/hls \
-		$< hw/hls/Npu.cpp $(filter %.o,$^) -o $@
+	$(CXX) $(host_flags) $< driver/Detector.cpp -o $@
+
+build/npu/runner build/npu/runner-dual: driver/npu_runner.cpp driver/Detector.cpp driver/Detector.h $(kernel) $(wildcard tests/npu/native/xrt/*.h) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(host_flags) $(width_flag) $(mock_flag) -DFLINT_NPU_KIB=512 \
+		$< driver/Detector.cpp hw/hls/Npu.cpp $(filter %.o,$^) -o $@
 
 build/npu/runner-dual: mock_flag := -DFLINT_MOCK_DUAL
 build/npu/runner-dual: build/npu/second.o

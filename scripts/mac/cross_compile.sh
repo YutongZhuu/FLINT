@@ -132,7 +132,7 @@ xrt_compile_flags=(-I"$xrt_include_dir")
 xrt_link_flags=(-L"$xrt_lib_dir"
   -lxrt_coreutil -pthread)
 "$clangxx" "${target_flags[@]}" -std=c++17 -O2 "$linker_flag" \
-  "${xrt_compile_flags[@]}" -Ihw/hls driver/npu_runner.cpp \
+  "${xrt_compile_flags[@]}" -ffp-contract=off -Ihw/hls driver/npu_runner.cpp driver/Detector.cpp \
   -Wl,-rpath-link,"$target_lib_dir" "${xrt_link_flags[@]}" \
   -Wl,--no-as-needed "$sysroot/lib/aarch64-linux-gnu/libm.so.6" -Wl,--as-needed \
   -o "$out_dir/npu_runner"

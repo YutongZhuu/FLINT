@@ -231,23 +231,36 @@ case "$action" in
     printf 'FLINT_OUTPUT stage=%s path=%q\n' "$action" "$result"
     cp "$bundle"/{program.flint,commands.txt,plan.json,traffic.csv} "$result/"
     image=${IMAGE:-samples/bus.jpg}
-    .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$result/input.bin"
     options=()
-    if [[ $action == probe ]]; then options+=(--probe); fi
-    .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" ${options[@]+"${options[@]}"}
+    if [[ $action == run || $action == run-local ]]; then
+      [[ -s $bundle/detector.bin ]] || fail 2 "Run make build to refresh the Arm detector."
+      .venv/bin/python scripts/yolo/preprocess_yolo.py --ppm "$image" "$tmp/input.ppm"
+      inputs=(-C "$tmp" input.ppm -C "$bundle" detector.bin)
+    else
+      .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$result/input.bin"
+      if [[ $action == probe ]]; then options+=(--probe); fi
+      .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" ${options[@]+"${options[@]}"}
+      inputs=(images.i8)
+    fi
     if [[ $action == run-local ]]; then
       runner=$PWD/build/npu/runner
-      (cd "$result" && "$runner" native program.flint images.i8 512 1 run) 2>&1 | tee "$result/run.log" >&2
+      "$runner" native "$result/program.flint" "$tmp/input.ppm" 512 1 run "$bundle/detector.bin" 2>&1 |
+        tee "$result/run.log" | sed '/^FLINT_DETECTION/d' >&2
     else
       printf '%s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" > "$tmp/request"
       tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
-        -C "$PWD/build/kv260" npu_runner -C "$result" program.flint images.i8 -C "$tmp" request |
+        -C "$PWD/build/kv260" npu_runner -C "$result" program.flint "${inputs[@]}" -C "$tmp" request |
         ssh -- "$KV260_HOST" 'set -e
           work=$(mktemp -d)
           trap "rm -rf \"$work\"" EXIT
           cd "$work"
           tar -xzf -
           bash run.sh' | tar -xzf - -C "$result"
+    fi
+    if [[ $action == run || $action == run-local ]]; then
+      grep -q '^FLINT_DETECTIONS count=' "$result/run.log" || fail 1 "Missing detector results."
+      grep '^FLINT_DETECTION' "$result/run.log"
+      exit 0
     fi
     if [[ $action == benchmark || $action == profile ]]; then
       batches=$(( (runs + workers - 1) / workers ))

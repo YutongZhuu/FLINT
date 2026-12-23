@@ -68,8 +68,8 @@ def main():
     with Image.open(args.image) as image:
         w, h = image.size
     scale = min(640 / w, 640 / h)
-    left = (640 - round(w * scale)) // 2
-    top = (640 - round(h * scale)) // 2
+    left = (640 - max(1, round(w * scale))) // 2
+    top = (640 - max(1, round(h * scale))) // 2
     boxes[:, [0, 2]] = np.clip((boxes[:, [0, 2]] - left) / scale, 0, w)
     boxes[:, [1, 3]] = np.clip((boxes[:, [1, 3]] - top) / scale, 0, h)
     print(f"FLINT_DETECTIONS count={len(classes)}")

@@ -4,8 +4,9 @@ FLINT uses MLIR to compile quantized YOLOv5n into a program for the Kria KV260.
 The default FPGA design runs one frame per launch on a single compute
 unit with a [pipelined 16-channel MAC array](docs/mac.md), from an INT8 image to
 three raw detection heads. The compiler plans activation lifetimes, SRAM
-placement, tiling and optional weight residency. The Mac quantizes the
-input, decodes the heads and prints detections.
+placement, tiling and optional weight residency. The KV260 Arm CPU
+resizes and quantizes RGB images, then decodes and filters detections
+directly from the FPGA's output buffers.
 
 ## Run locally
 
