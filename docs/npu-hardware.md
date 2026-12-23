@@ -56,7 +56,10 @@ time `128000` before the 45-minute wall limit. A partial waveform was
 retained. There was no explicit deadlock report. The first case used
 a DDR-only 1×1 convolution, bypassing the SRAM commit. The board probes
 start with a 6×6 convolution and the timeout does not identify the stalled
-command.
+command. The revised [kernel](mac.md#what-overlaps) ends the dataflow
+region at the staging RAM. It commits each batch to DDR or SRAM only
+after all input reads finish. This removes the concurrent arena reader
+and writer. The change awaits RTL and board validation.
 
 Start on the Vitis host with one 16-channel DDR convolution. No board or
 place-and-route job is needed. Use the repository root with the Vitis
@@ -71,8 +74,7 @@ the generated C simulation makefile includes `Npu.cpp` after a directory
 change. Each run creates a new project under `build/` and prints its path.
 The [bench](../tests/npu/cosim.cpp) checks the status and every output byte.
 At 16 channels the minimal case has 32 input words, eight windows, four
-packets per result link and 64 output words. These totals fit inside
-their respective FIFOs.
+packets per result link and one commit of 64 staged words.
 
 If the minimal case stalls, run `COSIM_CASE=copy` to check the control and
 memory path without convolution. If the minimal case passes, run
@@ -84,11 +86,11 @@ memory path without convolution. If the minimal case passes, run
 | 2 | `minimal` | One 1×1 output group |
 | 3 | `partial` | 33 filters, partial final group |
 | 4 | `results` | 48 packets per 32-entry result FIFO, 528 output words |
-| 5 | `codes` | 2,112 words through the 2,048-entry output FIFO |
+| 5 | `codes` | Four stripes staged together, 64 words committed per DDR channel |
 | 6 | `local` | Small 1×1 with SRAM load, commit and store |
-| 7 | `stem-ddr` | Cropped 6×6 stem with 640-pixel input rows in DDR |
+| 7 | `stem-ddr` | Cropped 6×6 stem with 640-pixel input rows in DDR, two commits |
 | 8 | `stem-sram` | Same stem in SRAM, second batch reuses the line buffer |
-| 9 | `original` | First transaction of the original four-case test |
+| 9 | `original` | First transaction of the original test, three full DDR batches and a short tail |
 
 Total traffic can exceed FIFO capacity as the consumer drains it. Check
 actual occupancy and blocked reads or writes. Use the simulator's completed
@@ -101,8 +103,9 @@ handshakes in a small stalled case. The [trace options](https://docs.amd.com/r/2
 also accept `none`. Multi-transaction runs enable
 [Dataflow Viewer profiling](https://docs.amd.com/r/2024.2-English/ug1399-vitis-hls/Dataflow-Viewer).
 Inspect `loadInputs` and `formWindows` when the MAC waits for input.
-For blocked result writes, inspect `requantize`, `storeOutputs` and AXI
-responses. Inspect `CommitWords` outside the pipeline for local outputs.
+For blocked result writes, inspect `requantize` and the staging RAM.
+Check that `pipelineBatch` returns before `commitDDR` or `commitLocal`
+starts. For DDR, check write responses before the next batch begins.
 
 Finally run `make hls-cosim MAC_CHANNELS=16 COSIM_CASE=full` for the
 original four DDR and SRAM 1×1 and 3×3 transactions. This is still the
@@ -200,10 +203,9 @@ Physical AXI traffic depends on burst packing and the memory controller.
   beat. The native test counts all such reads, including repeated beats.
   Pinned records use SRAM after their initial fill.
 - [MacCore.h](../hw/hls/MacCore.h) overlaps input loads, window
-  generation, MACs, requantization with optional SiLU and writeback.
-  SRAM inputs and parameters share a single port. DDR outputs stream
-  directly. Local outputs use a bounded BRAM buffer and a separate
-  [SRAM write phase](mac.md#what-overlaps).
+  generation, MACs and requantization with optional SiLU.
+  SRAM inputs and parameters share a single port. Both output paths use
+  the same 16 KiB BRAM buffer and a separate [write phase](mac.md#what-overlaps).
 - [NpuVectors.h](../hw/hls/NpuVectors.h) handles pitched transfers, channel
   copies, four-lane table lookups and residuals, separable 5×5 max pooling
   and nearest-neighbor 2× resize. Separate read and write phases use

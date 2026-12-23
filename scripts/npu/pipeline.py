@@ -14,19 +14,16 @@ from .schedule import schedule
 
 
 def batches(cmd, stripe):
-    """Yield output rows, row words and fresh input words per DATAFLOW call."""
+    """Yield words per output channel and fresh input words for up to four stripes."""
     rows = 1 if cmd.k == 1 else cmd.oh
     row_words = cmd.oh * cmd.ow // (4 * rows)
-    if not cmd.dst & SRAM:
-        yield rows, row_words, cmd.c * cmd.h * cmd.w // 4
-        return
     loaded = 0
     for y in range(rows):
         end = min(cmd.h, y * cmd.stride - cmd.top + cmd.k)
         for x in range(0, row_words, 4 * stripe):
             words = min(4 * stripe, row_words - x)
             loads = cmd.c * words if cmd.k == 1 else (end - loaded) * cmd.c * cmd.w // 4
-            yield 1, words, loads
+            yield words, loads
             loaded = end
 
 
@@ -41,23 +38,22 @@ def work(commands, channels):
             active = min(cmd.block_channels, cmd.m - start)
             groups = (active + channels - 1) // channels
             stripe = 16 if active <= 64 else 8 if active <= 128 else 4
-            for rows, row_words, loads in batches(cmd, stripe):
-                words = rows * row_words
-                full, tail = divmod(row_words, stripe)
-                stripes = rows * (full + bool(tail))
-                bubbles = rows * depth * max(0, 4 - tail * groups) if tail else 0
+            for words, loads in batches(cmd, stripe):
+                full, tail = divmod(words, stripe)
+                stripes = full + bool(tail)
+                bubbles = depth * max(0, 4 - tail * groups) if tail else 0
                 windows = words * depth
                 issues = windows * groups
                 stores = words * active
-                # Spatial layers fill before gathering. Local commits start
-                # only after the pipeline has finished writing the staging RAM.
+                # Spatial layers fill before gathering. Each batch drains into
+                # BRAM before its DDR or SRAM commit can begin.
                 prepare = loads + (windows if cmd.k != 1 else 0)
                 drain = stores + words * groups
-                commits = stores if cmd.dst & SRAM else 0
+                counts["sram_commits" if cmd.dst & SRAM else "ddr_commits"] += stores
                 counts.update(loads=loads, windows=windows, prepare=prepare, issues=issues,
                               bubbles=bubbles, drain=drain, stores=stores, stripes=stripes,
                               old_starts=stripes * depth, macs=windows * active * 16,
-                              batches=1, commits=commits, floor=max(prepare, issues + bubbles, drain) + commits)
+                              batches=1, floor=max(prepare, issues + bubbles, drain) + stores)
     return counts
 
 

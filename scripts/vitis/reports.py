@@ -40,7 +40,7 @@ def lines(path):
                 yield row.strip()
 
 
-PIPELINE_LOOPS = ("MacLoop", "LoadWords", "FillLine", "PointLoop", "WindowLoop",
+PIPELINE_LOOPS = ("MacLoop", "LoadWords", "LoadLocal", "FillLine", "PointLoop", "WindowLoop",
                   "Receive", "RequantLoop", "StoreWords", "CommitWords")
 
 

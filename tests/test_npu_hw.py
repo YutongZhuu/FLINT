@@ -70,12 +70,12 @@ class TestHardware(unittest.TestCase):
                     self.assertEqual(engine.iterations.value, expected)
                     self.assertEqual(engine.stripes.value, stripes)
                     self.assertEqual(engine.bubbles.value, 0)
-                    outputs = sum(cmd.m * cmd.oh * cmd.ow // 4 for cmd in convs)
-                    self.assertEqual(engine.stages[2:4], [outputs, outputs])
+                    outputs = sum(cmd.output.size // 4 for cmd in convs)
+                    local = sum(cmd.output.size // 4 for cmd in convs if cmd.dst & SRAM)
+                    self.assertEqual(engine.stages[2:], [outputs, outputs - local, local])
+                    self.assertEqual(engine.stages[2:], [model["stores"], model["ddr_commits"],
+                                                         model["sram_commits"]])
                     self.assertEqual(engine.batches.value, model["batches"])
-                    self.assertEqual(engine.stages[4], model["commits"])
-                    self.assertEqual(model["commits"], sum(cmd.output.size // 4 for cmd in convs
-                                                           if cmd.dst & SRAM))
                     self.assertEqual(engine.stages[:], narrow.stages[:])
                     self.assertEqual(engine.words[:], narrow.words[:])
                     self.assertEqual(engine.beats[:], narrow.beats[:])
@@ -84,49 +84,62 @@ class TestHardware(unittest.TestCase):
             self.assertEqual(self.widths[16].iterations.value * 2, narrow.iterations.value)
 
     def test_pipeline_model(self):
-        # One block is limited by pointwise inputs, the other by draining
-        # 33 channels. Overlap is possible only inside a single block.
+        # One batch is limited by pointwise inputs, the other by draining
+        # 33 channels. Both commits happen outside the pipeline.
         point = Command(Op.CONV, 0, 1024, 64, 1, 16, m=16, oh=1, ow=16, k=1, stride=1)
         drain = replace(point, c=4, m=33)
         counts = work([point, drain], 16)
-        self.assertEqual(counts["floor"], 64 * 4 + (33 + 3) * 4)
+        self.assertEqual(counts["floor"], (64 + 16) * 4 + (33 + 3 + 33) * 4)
         self.assertEqual(counts["old_starts"], 17)
         self.assertEqual(counts["stripes"], 2)
         spatial = replace(point, c=16, k=3, left=1, top=1)
         counts = work([spatial], 16)
-        self.assertEqual(counts["floor"], 16 * 4 + 4 * 9 * 4)
+        self.assertEqual(counts["floor"], 16 * 4 + 4 * 9 * 4 + 16 * 4)
         self.assertEqual(counts["issues"], 4 * 9 * 4)
 
-        local = work([replace(point, dst=SRAM)], 16)
-        self.assertEqual(local["floor"], 64 * 4 + 16 * 4)
+        # The first batch is drain-limited. The last word reuses the same
+        # input row and needs four issue slots per tap for MAC feedback.
+        tail = replace(spatial, c=4, w=260, ow=260, dst=1040)
+        for dst in (tail.dst, SRAM):
+            counts = work([replace(tail, dst=dst)], 16)
+            self.assertEqual(counts["batches"], 2)
+            self.assertEqual(counts["loads"], 260)
+            self.assertEqual(counts["floor"], 64 * 17 + 4 * 9 + 65 * 16)
 
-    def test_local_output_batches(self):
+    def test_output_batches(self):
         # Fill every staging pitch, then force a one-word tail. Check the
         # rolling rows across batches, a second filter block, and pinned data.
         rng = np.random.default_rng(207)
         for k, stride, c, h, w, m, pad in ((1, 1, 8, 1, 68, 257, 0),
+                                           (3, 1, 4, 3, 68, 257, 1),
                                            (3, 1, 4, 3, 132, 128, 1),
                                            (3, 1, 4, 3, 260, 64, 1),
                                            (6, 2, 3, 8, 520, 16, 2)):
             oh = (h + 2 * pad - k) // stride + 1
             ow = (w + 2 * pad - k) // stride + 1
             image = rng.integers(-128, 128, (c, h, w), dtype=np.int8)
-            src = SRAM + 12
-            conv = Command(Op.CONV, src, src + image.nbytes + 8, c, h, w, m=m, oh=oh, ow=ow,
+            conv = Command(Op.CONV, 12, image.nbytes + 20, c, h, w, m=m, oh=oh, ow=ow,
                            k=k, left=pad, top=pad, stride=stride)
             params = CONV_PARAMS.pack(3, -7, 2, 0, 2 ** -12) + rng.bytes(conv.weights) + bytes(4 * m)
-            load = Command(Op.LOAD, 0, src, c, h, w)
-            store = Command(Op.STORE, conv.dst, image.nbytes, m, oh, ow)
-            p = Program(256 * 1024, store.output.end, Buffer(0, c, h, w), (store.output,),
-                        (load, conv, store), params, resident=len(params))
             expected = machine.conv(conv, image, params)
-            for channels, engine in self.widths.items():
-                with self.subTest(k=k, m=m, channels=channels):
-                    engine.check(p, image, [expected])
-                    self.assertEqual(engine.batches.value, 3 if m == 257 else 2 * oh)
-                    self.assertEqual(engine.stages[0], image.nbytes * conv.passes // 4)
-                    self.assertEqual(engine.stages[4], expected.nbytes // 4)
-                    self.assertEqual(engine.batches.value, work([conv], channels)["batches"])
+            words = expected.nbytes // 4
+            for src, dst in product((0, SRAM), repeat=2):
+                op = replace(conv, a=src + conv.a, dst=dst + conv.dst)
+                commands = []
+                if src:
+                    commands.append(Command(Op.LOAD, conv.a, op.a, c, h, w))
+                commands.append(op)
+                if dst:
+                    commands.append(Command(Op.STORE, op.dst, conv.dst, m, oh, ow))
+                p = Program(256 * 1024, conv.output.end, conv.inputs[0], (conv.output,),
+                            tuple(commands), params, resident=len(params))
+                for channels, engine in self.widths.items():
+                    with self.subTest(k=k, m=m, src=src, dst=dst, channels=channels):
+                        engine.check(p, image, [expected])
+                        self.assertEqual(engine.batches.value, (3 if m == 257 else 2) * oh)
+                        self.assertEqual(engine.stages[0], image.nbytes * conv.passes // 4)
+                        self.assertEqual(engine.stages[2:], [words, 0, words] if dst else [words, words, 0])
+                        self.assertEqual(engine.batches.value, work([op], channels)["batches"])
 
     def test_pin_lifetime(self):
         e, p = self.engines[256], self.pinned

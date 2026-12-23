@@ -20,8 +20,8 @@ static const Case full[] = {
     {"local-spatial", 8, 33, 3, 260, 3, 1, 1, 3, 260, true},
 };
 
-// At width 16 the results and codes cases successively exceed the total
-// capacity of the result and output FIFOs. Occupancy depends on the consumer.
+// At width 16, results spans three groups. Codes fills all four stripes
+// in a DDR batch. The stem cases reuse a loaded row across two batches.
 static const Case diagnose[] = {
     {"copy", 1, 1, 1, 4, 0, 0, 0, 1, 4, false},
     {"minimal", 8, 16, 1, 16, 1, 1, 0, 1, 16, false},

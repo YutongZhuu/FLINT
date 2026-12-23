@@ -2,6 +2,9 @@
 #define FLINT_MAC_CORE_H
 
 #include <hls_stream.h>
+#ifndef __SYNTHESIS__
+#include <cassert>
+#endif
 #include "Npu.h"
 #include "Int8Requantize.h"
 #include "ProgramBlock.h"
@@ -99,46 +102,43 @@ using WordStream = hls::stream<uint32_t>;
 using Windows = hls::stream<Window>;
 using Results = hls::stream<Result>;
 
-struct Block {
-  int c, h, w, k, left, top, stride;
-  int rows, rowWords, stripe, depth, active, groups;
-  int y0, x0; // origin of this batch in output rows and packed words
+// A batch is a contiguous part of one output row (one flat plane for 1x1).
+// The loader and window generator share exactly the same input row bounds.
+struct Batch {
+  int c, h, w, k, left, stride;
+  int rowWords, stripe, depth, active, groups;
+  int x0, firstY, beginRow, endRow;
   int width(int x) const { return rowWords - x < stripe ? rowWords - x : stripe; }
-
-  // Exclusive input row limit after producing n spatial rows. Later batches
-  // of the same row reuse the entire ring loaded by the first batch.
-  int rowsLoaded(int n) const {
-    if (!n)
-      return 0;
-    const int end = (n - 1) * stride - top + k;
-    return end < h ? end : h;
-  }
-  int firstInputRow() const { return rowsLoaded(y0 + (x0 != 0)); }
 };
 
-// Spatial layers traverse new rows in channel order once per output block.
-// Pointwise layers visit the same CHW planes in flat stripes.
-static void loadInputs(const uint32_t *x, const uint32_t *sram, int src,
-    Block b, WordStream &inputs) {
+// Read each new spatial row once per output block. Pointwise layers visit
+// the same CHW planes in flat stripes. Keep DDR bursts unconditional.
+static void loadInputs(const uint32_t *arena, const uint32_t *sram,
+    uint32_t src, bool local, Batch b, WordStream &inputs) {
 #pragma HLS INLINE off
   const bool point = b.k == 1;
   const int plane = b.h * b.w / 4;
   const int step = point ? b.stripe : b.w / 4;
-  const int begin = point ? b.x0 : b.firstInputRow() * step;
-  const int end = point ? b.x0 + b.rowWords : b.rowsLoaded(b.y0 + b.rows) * step;
+  const int begin = point ? b.x0 : b.beginRow * step;
+  const int end = point ? b.x0 + b.rowWords : b.endRow * step;
   for (int offset = begin; offset < end; offset += step) {
     const int count = end - offset < step ? end - offset : step;
     for (int ic = 0; ic < b.c; ++ic) {
-      const int start = ic * plane + offset;
-    LoadWords:
-      for (int i = 0; i < count; ++i) {
+      const uint32_t start = src + ic * plane + offset;
+      if (local) {
+      LoadLocal:
+        for (int i = 0; i < count; ++i) {
 #pragma HLS PIPELINE II=1
-        COUNT_STAGE(0);
-        if (src < 0) {
-          inputs.write(x[start + i]);
+          inputs.write(sram[start + i]);
+          COUNT_STAGE(0);
+        }
+      } else {
+      LoadWords:
+        for (int i = 0; i < count; ++i) {
+#pragma HLS PIPELINE II=1
+          inputs.write(arena[start + i]);
+          COUNT_STAGE(0);
           COUNT_WORD(0);
-        } else {
-          inputs.write(sram[src + start + i]);
         }
       }
     }
@@ -147,7 +147,7 @@ static void loadInputs(const uint32_t *x, const uint32_t *sram, int src,
 
 // As each fourth channel arrives, emit its windows directly. Only the
 // preceding three channels of this stripe need buffering for pointwise MACs.
-static void pointWindows(WordStream &inputs, Windows &windows, Block b) {
+static void pointWindows(WordStream &inputs, Windows &windows, Batch b) {
 #pragma HLS INLINE
   uint32_t held[R - 1][MaxWords];
 #pragma HLS ARRAY_PARTITION variable=held complete dim=1
@@ -257,7 +257,7 @@ static void gatherWord(const uint64_t lines[R][FLINT_LINE_DEPTH],
   }
 }
 
-static void formWindows(WordStream &inputs, Windows &windows, Block b, int x_zero) {
+static void formWindows(WordStream &inputs, Windows &windows, Batch b, int x_zero) {
 #pragma HLS INLINE off
   // Only this process accesses the ring. The first batch of every output
   // block starts at row zero and fills all required rows before gathering.
@@ -273,32 +273,26 @@ static void formWindows(WordStream &inputs, Windows &windows, Block b, int x_zer
   const int pitch = (b.w + 7) / 8;
   const int channels = stem ? b.c : b.c / R;
   const int step = stem ? 2 : 1;
-  int loaded = b.firstInputRow();
-  for (int y = b.y0; y < b.y0 + b.rows; ++y) {
-    const int first = y * b.stride - b.top;
-    const int end = b.rowsLoaded(y + 1);
-    for (int iy = loaded; iy < end; ++iy)
-      fillLine(inputs, lines, iy, b.c, b.w / 4, pitch, stem);
-    loaded = end;
-    for (int x = 0; x < b.rowWords; x += b.stripe) {
-      const int words = b.width(x);
-      int group = 0, tap = 0, word = 0;
-    WindowLoop:
-      for (int i = 0; i < words * b.depth; ++i) {
+  for (int iy = b.beginRow; iy < b.endRow; ++iy)
+    fillLine(inputs, lines, iy, b.c, b.w / 4, pitch, stem);
+  for (int x = 0; x < b.rowWords; x += b.stripe) {
+    const int words = b.width(x);
+    int group = 0, tap = 0, word = 0;
+  WindowLoop:
+    for (int i = 0; i < words * b.depth; ++i) {
 #pragma HLS PIPELINE II=1
 #pragma HLS LOOP_TRIPCOUNT min=1 max=4608
-        Window window;
-        gatherWord(lines, window, pitch, channels, group, first + step * (tap / 3),
-            (b.x0 + x + word) * P * b.stride - b.left + step * (tap % 3),
-            b.h, b.w, b.stride, stem, x_zero);
-        COUNT_STAGE(1);
-        windows.write(window);
-        if (++word == words) {
-          word = 0;
-          if (++tap == 9) {
-            tap = 0;
-            ++group;
-          }
+      Window window;
+      gatherWord(lines, window, pitch, channels, group, b.firstY + step * (tap / 3),
+          (b.x0 + x + word) * P * b.stride - b.left + step * (tap % 3),
+          b.h, b.w, b.stride, stem, x_zero);
+      COUNT_STAGE(1);
+      windows.write(window);
+      if (++word == words) {
+        word = 0;
+        if (++tap == 9) {
+          tap = 0;
+          ++group;
         }
       }
     }
@@ -309,84 +303,82 @@ static void formWindows(WordStream &inputs, Windows &windows, Block b, int x_zer
 // spatial taps. Revisit a partial sum only after at least four issue slots.
 // A very short tail inserts bubbles. These consume no inputs or weights.
 static void macStripes(Windows &windows, Results results[Links],
-    const uint32_t weights[WeightBanks][WeightDepth], Block b, int x_zero, int w_zero) {
+    const uint32_t weights[WeightBanks][WeightDepth], Batch b, int x_zero, int w_zero) {
 #pragma HLS INLINE off
   int32_t sums[M][P][AccumDepth];
 #pragma HLS ARRAY_PARTITION variable=sums complete dim=1
 #pragma HLS ARRAY_PARTITION variable=sums complete dim=2
 #pragma HLS BIND_STORAGE variable=sums type=ram_2p impl=lutram
-  for (int y = 0; y < b.rows; ++y) {
-    for (int x = 0; x < b.rowWords; x += b.stripe) {
-      Window cache[MaxWords];
+  for (int x = 0; x < b.rowWords; x += b.stripe) {
+    Window cache[MaxWords];
 #pragma HLS ARRAY_PARTITION variable=cache complete dim=1
-      const int words = b.width(x);
-      const int slots = b.groups * words;
-      const int period = slots < 4 ? 4 : slots;
-      int index = 0, word = 0, reduction = 0, base = 0;
+    const int words = b.width(x);
+    const int slots = b.groups * words;
+    const int period = slots < 4 ? 4 : slots;
+    int index = 0, word = 0, reduction = 0, base = 0;
 #ifdef FLINT_MAC_TEST_IO
-      ++mac_stripes;
-      mac_bubbles += (period - slots) * b.depth;
+    ++mac_stripes;
+    mac_bubbles += (period - slots) * b.depth;
 #endif
-    MacLoop:
-      for (int i = 0; i < period * b.depth; ++i) {
+  MacLoop:
+    for (int i = 0; i < period * b.depth; ++i) {
 #pragma HLS PIPELINE II=1
 #pragma HLS LOOP_TRIPCOUNT min=4 max=36864
 #pragma HLS DEPENDENCE variable=sums type=inter direction=RAW distance=4 true
-        if (index < slots) {
+      if (index < slots) {
 #ifdef FLINT_MAC_TEST_IO
-          ++mac_iterations;
+        ++mac_iterations;
 #endif
-          Window window;
-          if (index < words) {
-            window = windows.read();
-            cache[word] = window;
-          } else {
-            window = cache[word];
-          }
-          Operand activations[P][R];
+        Window window;
+        if (index < words) {
+          window = windows.read();
+          cache[word] = window;
+        } else {
+          window = cache[word];
+        }
+        Operand activations[P][R];
 #pragma HLS ARRAY_PARTITION variable=activations complete dim=0
-          for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < R; ++r) {
 #pragma HLS UNROLL
-            for (int p = 0; p < P; ++p) {
+          for (int p = 0; p < P; ++p) {
 #pragma HLS UNROLL
-              activations[p][r] = center(window.data[r], p, x_zero);
-            }
+            activations[p][r] = center(window.data[r], p, x_zero);
           }
-          Result finalSums[Links];
+        }
+        Result finalSums[Links];
 #pragma HLS ARRAY_PARTITION variable=finalSums complete dim=1
-          for (int lane = 0; lane < M; ++lane) {
+        for (int lane = 0; lane < M; ++lane) {
 #pragma HLS UNROLL
-            const uint32_t packed = weights[lane % WeightBanks][base + (lane / WeightBanks) * b.depth];
-            for (int p = 0; p < P; ++p) {
+          const uint32_t packed = weights[lane % WeightBanks][base + (lane / WeightBanks) * b.depth];
+          for (int p = 0; p < P; ++p) {
 #pragma HLS UNROLL
-              int32_t terms[R];
+            int32_t terms[R];
 #pragma HLS ARRAY_PARTITION variable=terms complete
-              for (int r = 0; r < R; ++r) {
+            for (int r = 0; r < R; ++r) {
 #pragma HLS UNROLL
-                terms[r] = product(activations[p][r], center(packed, r, w_zero));
-              }
-              const int32_t prior = reduction == 0 ? 0 : sums[lane][p][index];
-              const int32_t dot = (terms[0] + terms[1]) + (terms[2] + terms[3]);
-              const int32_t updated = prior + dot;
-              sums[lane][p][index] = updated;
-              finalSums[lane / Filters].data[lane % Filters][p] = updated;
+              terms[r] = product(activations[p][r], center(packed, r, w_zero));
             }
-          }
-          if (reduction == b.depth - 1) {
-            for (int link = 0; link < Links; ++link) {
-#pragma HLS UNROLL
-              results[link].write(finalSums[link]);
-            }
-          }
-          if (++word == words) {
-            word = 0;
-            base += BankReads * b.depth;
+            const int32_t prior = reduction == 0 ? 0 : sums[lane][p][index];
+            const int32_t dot = (terms[0] + terms[1]) + (terms[2] + terms[3]);
+            const int32_t updated = prior + dot;
+            sums[lane][p][index] = updated;
+            finalSums[lane / Filters].data[lane % Filters][p] = updated;
           }
         }
-        if (++index == period) {
-          index = 0;
-          base = ++reduction;
+        if (reduction == b.depth - 1) {
+          for (int link = 0; link < Links; ++link) {
+#pragma HLS UNROLL
+            results[link].write(finalSums[link]);
+          }
         }
+        if (++word == words) {
+          word = 0;
+          base += BankReads * b.depth;
+        }
+      }
+      if (++index == period) {
+        index = 0;
+        base = ++reduction;
       }
     }
   }
@@ -394,7 +386,7 @@ static void macStripes(Windows &windows, Results results[Links],
 
 // Unpack one group while the result FIFOs accept the following group. Only
 // the active channels reach the single set of four requantizers.
-static void requantize(Results results[Links], WordStream &codes, Block b,
+static void requantize(Results results[Links], uint32_t staged[BatchWords], Batch b,
     const int32_t biases[256], const uint32_t lut[P][64], int silu,
     uint32_t multiplier, int y_zero) {
 #pragma HLS INLINE off
@@ -402,105 +394,95 @@ static void requantize(Results results[Links], WordStream &codes, Block b,
 #pragma HLS ARRAY_PARTITION variable=tile complete dim=1
 #pragma HLS ARRAY_PARTITION variable=tile complete dim=2
 #pragma HLS BIND_STORAGE variable=tile type=ram_1p impl=lutram
-  for (int y = 0; y < b.rows; ++y) {
-    for (int x = 0; x < b.rowWords; x += b.stripe) {
-      const int words = b.width(x);
-      for (int start = 0; start < b.active; start += M) {
-      Receive:
-        for (int i = 0; i < words; ++i) {
+  for (int x = 0; x < b.rowWords; x += b.stripe) {
+    const int words = b.width(x);
+    for (int start = 0; start < b.active; start += M) {
+    Receive:
+      for (int i = 0; i < words; ++i) {
 #pragma HLS PIPELINE II=1
-          for (int link = 0; link < Links; ++link) {
+        for (int link = 0; link < Links; ++link) {
 #pragma HLS UNROLL
-            const Result packet = results[link].read();
-            for (int lane = 0; lane < Filters; ++lane) {
+          const Result packet = results[link].read();
+          for (int lane = 0; lane < Filters; ++lane) {
 #pragma HLS UNROLL
-              for (int p = 0; p < P; ++p) {
+            for (int p = 0; p < P; ++p) {
 #pragma HLS UNROLL
-                tile[link * Filters + lane][p][i] = packet.data[lane][p];
-              }
+              tile[link * Filters + lane][p][i] = packet.data[lane][p];
             }
           }
         }
-        const int active = b.active - start < M ? b.active - start : M;
-        int lane = 0, word = 0;
-      RequantLoop:
-        for (int i = 0; i < active * words; ++i) {
+      }
+      const int active = b.active - start < M ? b.active - start : M;
+      // Pack directly into BRAM with a batch-local CHW pitch. No AXI
+      // write or FIFO consumer is needed to let this process finish.
+      int dest = start * b.rowWords + x;
+      int lane = 0, word = 0;
+    RequantLoop:
+      for (int i = 0; i < active * words; ++i) {
 #pragma HLS PIPELINE II=1
-          uint32_t packed = 0;
-          const int32_t bias = biases[start + lane];
-          for (int p = 0; p < P; ++p) {
+        uint32_t packed = 0;
+        const int32_t bias = biases[start + lane];
+        for (int p = 0; p < P; ++p) {
 #pragma HLS UNROLL
-            const int8_t q = flint_int8::requantize(tile[lane][p][word], bias, multiplier, y_zero);
-            const uint8_t code = (uint8_t)(q + 128);
-            const uint8_t value = silu ?
-                (uint8_t)(lut[p][code >> 2] >> (8 * (code & 3))) : (uint8_t)q;
-            packed |= (uint32_t)value << (8 * p);
-          }
-          COUNT_STAGE(2);
-          codes.write(packed);
-          if (++word == words) {
-            word = 0;
-            ++lane;
-          }
+          const int8_t q = flint_int8::requantize(tile[lane][p][word], bias, multiplier, y_zero);
+          const uint8_t code = (uint8_t)(q + 128);
+          const uint8_t value = silu ?
+              (uint8_t)(lut[p][code >> 2] >> (8 * (code & 3))) : (uint8_t)q;
+          packed |= (uint32_t)value << (8 * p);
+        }
+        COUNT_STAGE(2);
+        staged[dest + word] = packed;
+        if (++word == words) {
+          word = 0;
+          ++lane;
+          dest += b.rowWords;
         }
       }
     }
   }
 }
 
-static void storeOutputs(WordStream &codes, Block b, uint32_t *output,
-    uint32_t staged[BatchWords], bool local, uint32_t offset) {
-#pragma HLS INLINE off
-  const int plane = b.rowWords * b.rows;
-  for (int y = 0; y < b.rows; ++y) {
-    for (int x = 0; x < b.rowWords; x += b.stripe) {
-      const int words = b.width(x);
-      for (int c = 0; c < b.active; ++c) {
-        const uint32_t start = (local ? 0 : offset) + c * plane + y * b.rowWords + x;
-      StoreWords:
-        for (int i = 0; i < words; ++i) {
-#pragma HLS PIPELINE II=1
-          COUNT_STAGE(3);
-          const uint32_t value = codes.read();
-          if (local) {
-            staged[start + i] = value;
-          } else {
-            output[start + i] = value;
-            COUNT_WORD(3);
-          }
-        }
-      }
-    }
-  }
-}
-
-// SRAM is strictly read-only in DATAFLOW. Even disjoint ranges of the
-// same on-chip array trigger a read-before-write violation in Vitis 2024.2.
-static void pipelineBlock(const uint32_t *x, uint32_t *output, const uint32_t *sram,
-    uint32_t staged[BatchWords], int src, bool local, uint32_t offset, Block b,
+// The arena has a single AXI master. Keep both it and SRAM read-only
+// throughout DATAFLOW, even when the input and output regions are disjoint.
+static void pipelineBatch(const uint32_t *arena, const uint32_t *sram,
+    uint32_t staged[BatchWords], uint32_t src, bool local, Batch b,
     const uint32_t weights[WeightBanks][WeightDepth],
     const int32_t biases[256], const uint32_t lut[P][64],
     int x_zero, int w_zero, int y_zero, int silu, uint32_t multiplier) {
 #pragma HLS INLINE off
 #pragma HLS DATAFLOW
-  WordStream inputs, codes;
+  WordStream inputs;
   Windows windows;
   Results results[Links];
 #pragma HLS ARRAY_PARTITION variable=results complete dim=1
 #pragma HLS STREAM variable=inputs depth=2048
 #pragma HLS STREAM variable=windows depth=512
 #pragma HLS STREAM variable=results depth=32
-#pragma HLS STREAM variable=codes depth=2048
 #pragma HLS BIND_STORAGE variable=results type=fifo impl=lutram
-  loadInputs(x, sram, src, b, inputs);
+  loadInputs(arena, sram, src, local, b, inputs);
   formWindows(inputs, windows, b, x_zero);
   macStripes(windows, results, weights, b, x_zero, w_zero);
-  requantize(results, codes, b, biases, lut, silu, multiplier, y_zero);
-  storeOutputs(codes, b, output, staged, local, offset);
+  requantize(results, staged, b, biases, lut, silu, multiplier, y_zero);
 }
 
-// Commit a packed, single-row batch after the last input read. The full
-// CHW plane pitch can be much larger than the local staging pitch.
+// Both writes start only after the pipeline returns. The full CHW plane
+// pitch can be much larger than the staging pitch. Keep each DDR channel
+// contiguous, up to 64 words per burst.
+static void commitDDR(const uint32_t staged[BatchWords], uint32_t *arena,
+    uint32_t start, int plane, int active, int words) {
+#pragma HLS INLINE off
+  for (int c = 0; c < active; ++c) {
+  StoreWords:
+    for (int i = 0; i < words; ++i) {
+#pragma HLS PIPELINE II=1
+#pragma HLS LOOP_TRIPCOUNT min=1 max=64
+      arena[start + c * plane + i] = staged[c * words + i];
+      COUNT_WORD(3);
+      COUNT_STAGE(3);
+    }
+  }
+}
+
 static void commitLocal(const uint32_t staged[BatchWords], uint32_t *sram,
     uint32_t start, int plane, int active, int words) {
 #pragma HLS INLINE off
@@ -518,14 +500,14 @@ CommitWords:
   }
 }
 
-// Negative offsets read from DDR. Other offsets select the shared SRAM.
-static void runMac(const uint32_t *x, const flint::ProgramBeat *program,
-    uint32_t weight, uint32_t bias, uint32_t *output, int c, int h, int w, int m,
-    int oh, int ow, int k, int left, int top, int stride, int x_zero,
-    int w_zero, uint32_t multiplier, int y_zero, int src_offset, int dst_offset,
-    int silu, uint32_t output_base, uint32_t *sram,
+static void runMac(uint32_t *arena, const flint::ProgramBeat *program,
+    uint32_t weight, uint32_t bias, const flint::Command &cmd, int x_zero,
+    int w_zero, uint32_t multiplier, int y_zero, int silu, uint32_t *sram,
     int weight_local, int bias_local) {
 #pragma HLS INLINE
+  const flint::Region input = cmd.input(), output = cmd.output();
+  const int c = cmd.c, h = cmd.h, w = cmd.w, m = cmd.m, k = cmd.k;
+  const int oh = cmd.oh, ow = cmd.ow, stride = cmd.stride;
   // One read per pixel lane during the drain. Load once per convolution, even
   // when a deep filter requires several passes over the same activation.
   uint32_t lut[P][64];
@@ -617,25 +599,32 @@ OutputBlocks:
       }
     }
 
-    // DDR keeps a single invocation for the whole output block. SRAM
-    // batches split only at stripe boundaries, preserving reduction order.
-    const bool local = dst_offset >= 0;
-    const int batchRows = local ? 1 : rows;
-    const int batchWidth = local ? BatchStripes * stripe : row_words;
-    const uint32_t offset = output_base + (uint32_t)m0 * output_words;
-    for (int y = 0; y < rows; y += batchRows) {
+    // A full batch holds at most 4 * 1024 packed words at any width.
+    // Subsequent batches on the same spatial row reuse the filled ring.
+    const int batchWidth = BatchStripes * stripe;
+    const uint32_t offset = output.word() + m0 * output_words;
+    int loaded = 0;
+    for (int y = 0; y < rows; ++y) {
+      const int first = y * stride - (int)cmd.top;
+      const int end = first + k < h ? first + k : h;
       for (int x0 = 0; x0 < row_words; x0 += batchWidth) {
         const int words = row_words - x0 < batchWidth ? row_words - x0 : batchWidth;
-        const Block b{c, h, w, k, left, top, stride, batchRows, words, stripe, depth,
-                      active, groups, y, x0};
+#ifndef __SYNTHESIS__
+        assert(words * active <= BatchWords);
+#endif
+        const Batch b{c, h, w, k, (int)cmd.left, stride, words, stripe, depth,
+                      active, groups, x0, first, loaded, end};
 #ifdef FLINT_MAC_TEST_IO
         ++mac_batches;
 #endif
-        pipelineBlock(x, output, sram, staged, src_offset, local, offset, b,
+        pipelineBatch(arena, sram, staged, input.word(), input.local(), b,
             weights, biases, lut, x_zero, w_zero, y_zero, silu, multiplier);
-        if (local)
-          commitLocal(staged, sram, dst_offset + offset + y * row_words + x0,
-              output_words, active, words);
+        loaded = end;
+        const uint32_t start = offset + y * row_words + x0;
+        if (output.local())
+          commitLocal(staged, sram, start, output_words, active, words);
+        else
+          commitDDR(staged, arena, start, output_words, active, words);
       }
     }
   }
