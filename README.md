@@ -18,10 +18,15 @@ versions and custom paths. From the repository root, run
 make compiler-deps
 make test
 make run-local
+make compare-local
 make run-local IMAGE=path/to/photo.jpg
 ```
 
 The local runner executes the HLS C++ source behind a mock XRT interface.
+Open `detections.svg` in the printed run directory for labeled boxes.
+`make compare-local` also writes a standalone `comparison.html` with both
+timings. Use [`make compare`](docs/build.md#compare-cpu-and-fpga-detection)
+on a configured KV260 to measure the actual speedup.
 `make arm-check` also cross-links the Linux Arm runner against Ubuntu's
 XRT packages without needing Vitis, a board or SSH. Its output stays in
 `build/arm-check/`. Use `make build` with the board's XRT for deployment.

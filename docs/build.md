@@ -48,14 +48,18 @@ and CU count from `build-info`. For a 256 KiB, single-CU image, run
 ```
 
 `make run-local` uses the same CPU code and native kernel with mock XRT.
-Both Make targets save the program, reports and `run.log` in the printed
-`build/run.*/` directory. The log includes stage timings and detections.
+Both Make targets save the program, `run.log` and `detections.svg` in the
+printed `build/run.*/` directory. The Mac draws confidence labels and boxes
+over the original RGB pixels after the runner finishes.
 
 ### Compare CPU and FPGA detection
 
 After `make build`, run `make compare IMAGE=photo.jpg WARMUP=1 RUNS=3` on
 the same firmware. `make compare-local` checks the two paths on the Mac with
 simulated XRT. Only a board run reports hardware speedup.
+Open `comparison.html` from the printed run directory to toggle the boxes
+and compare per-stage times and FPS. The page includes the image and works
+offline.
 
 The baseline runs the same INT8 program in ordinary memory with direct
 single-threaded C++ convolution and normal compiler optimization. Each pair

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FLINT · CPU vs $title</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#ecf1f3; color:#112631; font:15px system-ui,sans-serif; font-variant-numeric:tabular-nums }
+main { width:min(1110px,94%); margin:4vh auto }
+header,footer,.meter { display:flex; align-items:center; gap:16px }
+header { margin:0 0 20px; color:#47606c }
+header b { letter-spacing:.14em; color:#102b35; font-size:19px }
+header strong { margin-left:auto; font-size:12px; letter-spacing:.12em; text-transform:uppercase }
+article { display:grid; grid-template-columns:44% 56%; border-radius:18px; overflow:hidden; background:white; box-shadow:0 8px 32px #102a3510 }
+figure { margin:0; background:#112631; display:grid; place-items:center; position:relative }
+svg { display:block; width:100%; height:auto; max-height:82vh }
+label { position:absolute; bottom:16px; left:16px; padding:9px 13px; border-radius:8px; background:#071e25e6; color:white; font-size:13px; cursor:pointer }
+input { accent-color:#48f3ce; margin:0 7px 0 0; vertical-align:-1px }
+figure:has(input:not(:checked)) svg > g { display:none }
+section { align-self:center; padding:clamp(22px,4vw,48px) }
+h1 { font-size:clamp(25px,3.35vw,42px); letter-spacing:-.045em; line-height:1.1; margin:0 0 12px }
+p { color:#536a75; margin:0; line-height:1.5 }
+.match { color:#08755e; font-weight:600 }
+.meter { margin:25px 0; gap:9px 14px; flex-wrap:wrap }
+.meter strong { margin-left:auto; font-size:19px }
+.meter span { font-size:14px; color:#536a75 }
+.meter div { width:100%; background:#eef3f4; border-radius:5px }
+i { display:block; height:11px; background:#596c92; border-radius:inherit }
+.meter + .meter i { background:#09987c }
+table { border-collapse:collapse; width:100%; font-size:14px; text-align:right }
+th,td { padding:10px 0; border-bottom:1px solid #e3e9eb }
+th { text-align:left; font-weight:500 }
+thead { color:#536a75; font-size:13px }
+.note { background:#f0f6f5; border-radius:9px; padding:14px 17px; margin:25px 0 0; font-size:14px; color:#155a51 }
+.note b { font-size:22px; margin-right:6px }
+footer { justify-content:space-between; margin-top:17px; color:#536a75; font-size:13px; flex-wrap:wrap }
+@media (min-width:1000px) {
+  .wide { grid-template-columns:56% 44% }
+  .wide section { padding:30px }
+}
+@media (max-width:800px) {
+  main { max-width:590px; margin:20px auto }
+  article { display:block }
+  svg { max-height:63vh }
+  header,footer { gap:8px; font-size:12px; flex-wrap:wrap }
+  header strong { letter-spacing:.03em }
+  .meter strong { font-size:16px }
+}
+</style>
+<main>
+  <header><b>FLINT</b> YOLOv5n INT8 &nbsp;·&nbsp; $model <strong>$target</strong></header>
+  <article class="$layout">
+    <figure>$image<label><input type="checkbox" checked>Show detections</label></figure>
+    <section>
+      <h1>CPU vs $title</h1>
+      <p class="match">✓ $verified &nbsp;·&nbsp; Identical output bytes</p>
+      $bars
+      <table>
+        <thead><tr><th>Mean time (ms)</th><td>CPU only</td><td>$title</td></tr></thead>
+        <tbody>$rows</tbody>
+      </table>
+      <p class="note">$description</p>
+    </section>
+  </article>
+  <footer><span>Single-threaded CPU baseline &nbsp;·&nbsp; Direct INT8 convolution</span>
+    <span>Warm-up pairs $warmup &nbsp;·&nbsp; Timed pairs $runs &nbsp;·&nbsp; RGB to boxes</span></footer>
+</main>
+</html>
