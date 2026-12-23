@@ -341,7 +341,9 @@ class TestHardware(unittest.TestCase):
             for w, h, heads, threshold in [
                     (810, 1080, self.heads, .25), (321, 123, synthetic, .25),
                     (987, 645, synthetic, np.nextafter(np.float32(.25), np.float32(1))),
-                    (640, 640, self.heads, 1)]:
+                    (640, 640, self.heads, 1), (640, 371, self.heads, .25),
+                    (3, 41, self.heads, .25), (1, 16384, self.heads, .25),
+                    (16384, 1, self.heads, .25), (1920, 1080, self.heads, .25)]:
                 with self.subTest(width=w, height=h, threshold=threshold):
                     rgb = np.random.default_rng(w).integers(0, 256, (h, w, 3), np.uint8)
                     path = folder / "frame.ppm"

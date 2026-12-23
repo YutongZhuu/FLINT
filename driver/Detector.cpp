@@ -13,38 +13,34 @@ constexpr int Side = 640;
 
 // Separable bilinear resampling with a widened filter for shrinking images.
 // Match Pillow's RGB rounding after each pass, including the clipped edges.
-struct Filter {
-  int first;
-  std::vector<int> taps;
-};
 constexpr int Unit = 1 << 22;
 
-std::vector<Filter> filters(int in, int out) {
+struct Filters {
+  int width;
+  std::vector<int> first, taps;
+};
+
+Filters filters(int in, int out) {
   const double scale = double(in) / out, radius = std::max(1., scale);
-  std::vector<Filter> result(out);
+  const int width = std::min(in, int(std::ceil(2 * radius)));
+  Filters f{width, std::vector<int>(out), std::vector<int>(out * width)};
   for (int i = 0; i < out; ++i) {
-    auto &f = result[i];
     const double center = (i + .5) * scale;
-    f.first = std::max(0, int(center - radius + .5));
-    const int end = std::min(in, int(center + radius + .5));
+    const int begin = std::max(0, int(center - radius + .5));
+    // Keep clipped filters inside the row. Rounding can include one
+    // extra zero-weight endpoint when upsampling (e.g. 3 to 47).
+    f.first[i] = std::min(begin, in - width);
+    const int end = std::min(f.first[i] + width, int(center + radius + .5));
     auto weight = [&](int x) {
       return std::max(0., 1 - std::abs((x - center + .5) * (1 / radius)));
     };
     double total = 0;
-    for (int x = f.first; x < end; ++x)
+    for (int x = begin; x < end; ++x)
       total += weight(x);
-    for (int x = f.first; x < end; ++x)
-      f.taps.push_back(int(weight(x) / total * Unit + .5));
+    for (int x = begin; x < end; ++x)
+      f.taps[i * width + x - f.first[i]] = int(weight(x) / total * Unit + .5);
   }
-  return result;
-}
-
-uint8_t sample(const uint8_t *src, int stride, const Filter &filter) {
-  int sum = Unit / 2;
-  int i = filter.first;
-  for (int tap : filter.taps)
-    sum += src[i++ * stride] * tap;
-  return std::min(255, sum / Unit);
+  return f;
 }
 
 float iou(const Detection &a, const Detection &b) {
@@ -128,22 +124,70 @@ Image Detector::prepare(const char *path) const {
   const int nw = std::max(1, int(std::nearbyint(w * scale)));
   const int nh = std::max(1, int(std::nearbyint(h * scale)));
   Image image{w, h, (Side - nw) / 2, (Side - nh) / 2, float(scale), {}};
-  const auto horizontal = filters(w, nw), vertical = filters(h, nh);
-  std::vector<uint8_t> row(w * 3), resized(h * nw * 3);
-  for (int y = 0; y < h; ++y) {
+  image.pixels.assign(3 * Side * Side, quantize[114]);
+  auto output = [&](int c, int y) {
+    return image.pixels.data() + (c * Side + y + image.top) * Side + image.left;
+  };
+  std::vector<uint8_t> row(w * 3);
+  auto readRow = [&] {
     if (!file.read(reinterpret_cast<char *>(row.data()), row.size()))
       throw std::runtime_error("truncated PPM image");
-    for (int x = 0; x < nw; ++x)
-      for (int c = 0; c < 3; ++c)
-        resized[(y * nw + x) * 3 + c] = sample(row.data() + c, 3, horizontal[x]);
-  }
-  image.pixels.assign(3 * Side * Side, quantize[114]);
-  for (int y = 0; y < nh; ++y)
-    for (int x = 0; x < nw; ++x)
+  };
+  if (w == nw && h == nh) {
+    for (int y = 0; y < h; ++y) {
+      readRow();
       for (int c = 0; c < 3; ++c) {
-        auto value = sample(resized.data() + 3 * x + c, 3 * nw, vertical[y]);
-        image.pixels[(c * Side + y + image.top) * Side + x + image.left] = quantize[value];
+        auto *dst = output(c, y);
+        for (int x = 0; x < w; ++x)
+          dst[x] = quantize[row[3 * x + c]];
       }
+    }
+    return image;
+  }
+  const auto horizontal = filters(w, nw), vertical = filters(h, nh);
+  // Share each horizontal weight across RGB and store the channels side by side.
+  auto resizeRow = [&](uint8_t *dst) {
+    readRow();
+    for (int x = 0; x < nw; ++x) {
+      const auto *src = row.data() + horizontal.first[x] * 3;
+      int r = Unit / 2, g = Unit / 2, b = Unit / 2;
+      for (int j = 0; j < horizontal.width; ++j) {
+        const int tap = horizontal.taps[x * horizontal.width + j];
+        r += src[0] * tap;
+        g += src[1] * tap;
+        b += src[2] * tap;
+        src += 3;
+      }
+      dst[x] = std::min(255, r / Unit);
+      dst[nw + x] = std::min(255, g / Unit);
+      dst[nw * 2 + x] = std::min(255, b / Unit);
+    }
+  };
+  // Each source row is read once. Keep just the rows covered by a vertical filter.
+  const int window = vertical.width;
+  std::vector<uint8_t> resized(window * nw * 3);
+  int next = 0;
+  for (int y = 0; y < nh; ++y) {
+    // Keep the inner loop contiguous so the Arm compiler can vectorize it.
+    int sums[3 * Side];
+    std::fill_n(sums, 3 * nw, Unit / 2);
+    for (int j = 0; j < window; ++j) {
+      const int source = vertical.first[y] + j;
+      const int tap = vertical.taps[y * window + j];
+      auto *src = resized.data() + (source % window) * nw * 3;
+      if (source == next) {
+        resizeRow(src);
+        ++next;
+      }
+      for (int i = 0; i < 3 * nw; ++i)
+        sums[i] += src[i] * tap;
+    }
+    for (int c = 0; c < 3; ++c) {
+      auto *dst = output(c, y);
+      for (int x = 0; x < nw; ++x)
+        dst[x] = quantize[std::min(255, sums[c * nw + x] / Unit)];
+    }
+  }
   return image;
 }
 
