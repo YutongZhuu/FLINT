@@ -28,7 +28,7 @@ help:
 	  'make test            Run local compiler, kernel, host and runner checks (SWEEP=1 for 120 more schedules)' \
 	  'make run-local       Run the native kernel and print detections (IMAGE=path)' \
 	  'make compare-local   Check CPU-only detection against native HLS simulation' \
-	  'make video-local     Replay CPU and simulated detection side by side (VIDEO=clip.mp4)' \
+	  'make video-local     Save CPU and simulation MP4s with boxes (VIDEO=clip.mp4)' \
 	  'make stream-local    Compare serial and overlapping RGB replay with mock XRT' \
 	  'make mac-profile     Compare pipeline work and local ONNX Runtime CPU latency' \
 	  'make hls-cosim       Run RTL on the Vitis host (COSIM_CASE=minimal, diagnose or full)' \
@@ -48,7 +48,7 @@ help:
 	  'make probe           Check two frames on every compute unit' \
 	  'make run             Run on the KV260 and print detections (IMAGE=path)' \
 	  'make compare         Compare KV260 CPU-only and FPGA detection (WARMUP=1 RUNS=3)' \
-	  'make video           Replay CPU and FPGA detection (VIDEO=clip.mp4 RUNS=30 PERIOD_MS=200)' \
+	  'make video           Save CPU and FPGA MP4s with boxes (VIDEO=clip.mp4 RUNS=30 PERIOD_MS=200)' \
 	  'make stream          Replay RGB frames on CU 1 (FRAMES=dir RUNS=10 PERIOD_MS=200)' \
 	  'make benchmark       Time warm frames (WARMUP=1 RUNS=10 ASYNC=0)' \
 	  'make profile         Benchmark with XRT profiling and fetch results' \

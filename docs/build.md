@@ -95,9 +95,10 @@ make build
 make video VIDEO=clip.mp4 RUNS=30 PERIOD_MS=200
 ```
 
-Open the printed `video.html` offline. Each side holds its last completed
-frame until the next result arrives. Seek, change playback speed for both
-sides or toggle labels. Local timings use the Mac CPU for both paths.
+In the printed run directory, open `cpu.mp4` and either `fpga.mp4` (board)
+or `simulation.mp4` (local). Start both videos together or seek to the
+same timestamp in each. Both silent videos start blank and show each boxed
+frame at its measured completion time. Both local runs use the Mac CPU.
 
 The bundled FFmpeg samples up to 30 frames by default, one every 200 ms
 (5 FPS), and limits the longest side to 960 pixels. Use a short, self-contained
@@ -105,7 +106,7 @@ clip since both passes read the same staged RGB files. Video decoding and
 SSH finish before timing.
 After one warm-up each, the CPU baseline and double-buffered pipeline run
 separately with identical arrival times. Every frame stays in order. The
-runner checks that all final detections match before building the replay.
+runner checks that all final detections match before encoding the videos.
 
 ### Conditional detection on the Arm CPU
 

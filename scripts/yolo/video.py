@@ -1,14 +1,15 @@
-"""Build a single offline replay from two independently timed passes."""
-from html import escape
-import json
+"""Write one annotated MP4 per timed pass with the measured frame timestamps."""
 from math import isfinite
 from pathlib import Path
-from string import Template
+from shlex import quote
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
-from PIL import Image
+from imageio_ffmpeg import get_ffmpeg_exe
+from PIL import Image, ImageDraw
 
-from .report import annotate, records
+from .report import detections, records
 
 
 def timeline(log, count, period):
@@ -44,6 +45,22 @@ def timeline(log, count, period):
     return meta["engine"], tracks, rates
 
 
+def encode(folder, name, times, period):
+    # Hold the initial blank and then each result until its successor is ready.
+    # The concat demuxer needs a repeated last image to honor its duration.
+    stamps = [0, *times, times[-1] + period]
+    with (folder / "frames.txt").open("w") as manifest:
+        for i, (start, end) in enumerate(zip(stamps, stamps[1:])):
+            manifest.write(f"file {i}.ppm\noption framerate 1000\nduration {(end-start)/1000:.6f}\n")
+        manifest.write(f"file {len(times)}.ppm\noption framerate 1000\n")
+    subprocess.run([get_ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror",
+                    "-f", "concat", "-safe", "0", "-i", "frames.txt",
+                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+                    # Use a normal nominal rate for AVC level selection. Timestamps stay in ms.
+                    "-c:v", "libx264", "-x264-params", "fps=30/1", "-bf", "0", "-fps_mode", "vfr",
+                    "-movflags", "+faststart", name], check=True, cwd=folder)
+
+
 def render(source, directory, period):
     log = (directory / "run.log").read_text()
     count = len(list(source.glob("*.ppm")))
@@ -51,30 +68,30 @@ def render(source, directory, period):
     prefix, *groups = log.split("FLINT_DETECTIONS count=")
     if len(groups) != count or records(prefix, "DETECTION"):
         raise ValueError("incomplete video detections")
-    slides = []
-    for i, group in enumerate(groups):
-        size, _, rows = group.partition("\n")
-        boxes = records(rows, "DETECTION")
-        if int(size) != len(boxes):
-            raise ValueError(f"inconsistent detections at frame {i}")
-        with Image.open(source / f"{i}.ppm") as image:
-            slides.append(annotate(image, boxes, "jpeg"))
-    schedule = json.loads((directory / "plan.json").read_text())["schedule"]
-    shape = escape(schedule["shape"].replace("x", " × "))
-    if schedule["arm_heads"]:
-        shape += " · Arm heads"
-    board = engine == "fpga"
-    page = Template(Path(__file__).with_name("video.html").read_text()).substitute(
-        target="KV260" if board else "Local simulation", shape=shape,
-        second="FPGA pipeline" if board else "FPGA simulation",
-        note="Includes XRT synchronization." if board else "Both paths ran on the local CPU.",
-        screens="".join(slides), count=count, period=period, tracks=json.dumps(tracks),
-        rate=f"{1000 / period:g}", cpu_fps=rates[0], other_fps=rates[1])
-    (directory / "video.html").write_text(page)
+    names = ["cpu.mp4", f"{engine}.mp4"]
+    with TemporaryDirectory(dir=directory) as tmp:
+        folder = Path(tmp)
+        for i, group in enumerate(groups):
+            size, _, rows = group.partition("\n")
+            boxes = records(rows, "DETECTION")
+            if int(size) != len(boxes):
+                raise ValueError(f"inconsistent detections at frame {i}")
+            with Image.open(source / f"{i}.ppm") as image:
+                if i == 0:
+                    Image.new("RGB", image.size).save(folder / "0.ppm")
+                draw = ImageDraw.Draw(image)
+                for rect, color, _ in detections(boxes, image.size):
+                    draw.rectangle(rect, outline=color, width=2)
+                image.save(folder / f"{i+1}.ppm")
+        for name, times in zip(names, tracks):
+            encode(folder, name, times, period)
+        for name, rate in zip(names, rates):
+            path = (folder / name).replace(directory / name)
+            print(f"FLINT_OUTPUT stage=video-report fps={rate} path={quote(str(path))}")
 
 
 if __name__ == "__main__":
     try:
         render(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"FLINT_ERROR stage=video-report {exc}") from exc

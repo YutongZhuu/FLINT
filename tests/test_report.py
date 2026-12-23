@@ -1,6 +1,7 @@
 import base64
 from io import BytesIO
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -83,6 +84,7 @@ class TestReport(unittest.TestCase):
             self.assertEqual(len(pixels.split(b"\n", 3)[3]), 3 * 64 * 64)
 
     def test_video(self):
+        from imageio_ffmpeg import get_ffmpeg_exe
         frames = self.path / "frames"
         frames.mkdir()
         for i in range(2):
@@ -102,15 +104,21 @@ class TestReport(unittest.TestCase):
                  .replace("age_ms=250", "age_ms=12").replace("age_ms=400", "age_ms=29")
                  .replace("total_ms=625 fps=3.2", "total_ms=30.001 fps=66.666"))
         self.assertEqual(video.timeline(short, 2, 1)[2], ["66.67", "10.00"])
-        for engine, title in [("simulation", "FPGA simulation"), ("fpga", "FPGA pipeline")]:
+        for engine in ("simulation", "fpga"):
             (self.path / "run.log").write_text(log.replace("simulation", engine))
             video.render(frames, self.path, 100)
-            page = (self.path / "video.html").read_text()
-            self.assertIn(title, page)
-            self.assertIn("3.20 FPS", page)
-            self.assertIn("10.00 FPS", page)
-            self.assertEqual(page.count("data:image/jpeg;base64,"), 2)
-            self.assertEqual(page.count("person 75%"), 1)
+        for name, expected in [("cpu", [.25, .5]), ("simulation", [.08, .2]), ("fpga", [.08, .2])]:
+            result = subprocess.run([get_ffmpeg_exe(), "-nostdin", "-i", str(self.path / f"{name}.mp4"),
+                                     "-vf", "showinfo", "-fps_mode", "passthrough", "-pix_fmt", "rgb24",
+                                     "-f", "rawvideo", "-"], capture_output=True, check=True)
+            times = [float(t) for t in re.findall(rb"pts_time:([\d.]+)", result.stderr)]
+            self.assertEqual(times[:3], [0, *expected])
+            size = len(self.image.tobytes())
+            self.assertLess(max(result.stdout[:size]), 10)
+            # Green border is absent on the empty frame and visible on the next one.
+            offset = (20 * self.image.width + 40) * 3 + 1
+            self.assertLess(result.stdout[size + offset], 90)
+            self.assertGreater(result.stdout[2 * size + offset], 150)
         for old, new in [("id=0", "id=1"), ("source=0", "source=1"), ("age_ms=400", "age_ms=nan"),
                          ("age_ms=400", "age_ms=5"), ("arrival_ms=100", "arrival_ms=200"),
                          ("delivered=2", "delivered=1"), ("dropped=0", "dropped=1"), ("fps=3.2", "fps=4"),
