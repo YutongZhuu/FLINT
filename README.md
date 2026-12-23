@@ -28,8 +28,9 @@ Open `detections.svg` in the printed run directory for labeled boxes.
 `make compare-local` also writes a standalone `comparison.html` with both
 timings. Use [`make compare`](docs/build.md#compare-cpu-and-fpga-detection)
 on a configured KV260 to measure the actual speedup.
-For a [side-by-side video replay](docs/build.md#compare-a-video), open
-`video.html` from `make video-local` or `make video` on a configured KV260.
+For [video](docs/build.md#compare-a-video), `make video-local` writes
+`cpu.mp4` and `simulation.mp4` with boxes. `make video` uses the KV260
+and writes `cpu.mp4` and `fpga.mp4`.
 
 `make arm-check` also cross-links the Linux Arm runner against Ubuntu's
 XRT packages without needing Vitis, a board or SSH. Its output stays in

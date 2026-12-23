@@ -77,9 +77,10 @@ make build
 make video VIDEO=clip.mp4 RUNS=30 PERIOD_MS=200
 ```
 
-Open the printed `video.html` offline. Each side holds its last completed
-frame until the next result arrives. Seek, change playback speed for both
-sides or toggle labels. Local timings use the Mac CPU for both paths.
+Open the two silent MP4s in the printed run directory. Compare `cpu.mp4`
+with `fpga.mp4` on the board or `simulation.mp4` for a local run. Both
+start blank, then show each boxed frame at its measured completion time.
+Local timings use the Mac CPU for both paths.
 
 The bundled FFmpeg samples up to 30 frames by default, one every 200 ms
 (5 FPS), and limits the longest side to 960 pixels. Use a short, self-contained

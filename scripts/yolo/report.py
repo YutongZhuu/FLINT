@@ -43,17 +43,8 @@ def label_position(box, canvas, width, placed):
     return best[1:]
 
 
-def annotate(image, boxes, encoding="png"):
-    w, h = image.size
-    data = BytesIO()
-    image.save(data, format=encoding, quality=88)
-    pixels = base64.b64encode(data.getvalue()).decode()
-    scale = min(w / 810, h / 480)
-    if len(boxes) > 6:
-        scale *= .8
-    marks = []
-    tags = []
-    placed = []
+def detections(boxes, size):
+    w, h = size
     colors = ("#48f3ce", "#ffc85a", "#99bfff", "#ff9eb4")
     for box in boxes:
         cls, score = int(box["class_id"]), float(box["score"])
@@ -61,8 +52,21 @@ def annotate(image, boxes, encoding="png"):
         if not (0 <= cls < len(NAMES) and 0 <= score <= 1 and
                 0 <= x <= right <= w and 0 <= y <= bottom <= h):
             raise ValueError("invalid detection")
-        label = f"{NAMES[cls]} {score:.0%}"
-        color = colors[cls % len(colors)]
+        yield (x, y, right, bottom), colors[cls % len(colors)], f"{NAMES[cls]} {score:.0%}"
+
+
+def annotate(image, boxes):
+    w, h = image.size
+    data = BytesIO()
+    image.save(data, format="PNG")
+    pixels = base64.b64encode(data.getvalue()).decode()
+    scale = min(w / 810, h / 480)
+    if len(boxes) > 6:
+        scale *= .8
+    marks = []
+    tags = []
+    placed = []
+    for (x, y, right, bottom), color, label in detections(boxes, image.size):
         marks.append(f'<rect x="{x}" y="{y}" width="{right-x}" height="{bottom-y}" '
                      f'fill="none" stroke="{color}" stroke-width="{4*scale}"/>')
         width = 14 * len(label) + 18
@@ -74,7 +78,7 @@ def annotate(image, boxes, encoding="png"):
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
             f'viewBox="0 0 {w} {h}" role="img">'
             f'<title>{len(boxes)} detections on the original RGB image</title>'
-            f'<image width="{w}" height="{h}" href="data:image/{encoding};base64,{pixels}"/>'
+            f'<image width="{w}" height="{h}" href="data:image/png;base64,{pixels}"/>'
             f'<g>{"".join(marks)}<g transform="scale({scale})" font-family="monospace" '
             f'font-size="22" font-weight="bold" fill="#071e25">{"".join(tags)}</g></g></svg>')
 

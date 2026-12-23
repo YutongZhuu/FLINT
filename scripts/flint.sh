@@ -329,7 +329,6 @@ case "$action" in
         fail 1 "Missing verified $mode results."
       if [[ $mode == video ]]; then
         .venv/bin/python -m scripts.yolo.video "$tmp/$input" "$result" "$period"
-        printf 'FLINT_OUTPUT stage=video-report path=%q\n' "$result/video.html"
       fi
       exit 0
     fi
