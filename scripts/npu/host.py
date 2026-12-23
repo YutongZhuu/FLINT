@@ -10,45 +10,51 @@ import onnxruntime as ort
 from .isa import Program
 from .machine import run
 from .reference import session
-from ..yolo.postprocess_yolo import NAMES
+from ..yolo.postprocess_yolo import NAMES, report
+from ..yolo.preprocess_yolo import load_input
+from ..yolo.reshape import SIZES
 
 
 def detector_tables(quantizer, decoder):
     """Tabulate the calibrated RGB and YOLOv5 boundaries for the Arm CPU."""
     pixels = np.arange(256, dtype=np.float32) / 255
     source, = quantizer.get_inputs()
-    if source.shape != [1, 3, 640, 640]:
-        raise ValueError("expected a 640x640 RGB quantizer")
+    batch, channels, height, width = source.shape
+    if (batch, channels) != (1, 3) or (width, height) not in SIZES.values():
+        raise ValueError("unexpected YOLOv5 input shape")
     image = np.resize(pixels, source.shape)
     codes, = quantizer.run(None, {source.name: image})
     quantize = codes.ravel()[:256]
     if codes.dtype != np.int8 or not np.array_equal(codes, np.resize(quantize, image.shape)):
         raise ValueError("expected a per-tensor INT8 input quantizer")
-    sizes = (80, 40, 20)
+    strides = (8, 16, 32)
+    sizes = [(height // stride, width // stride) for stride in strides]
     heads = decoder.get_inputs()
-    if [i.shape for i in heads] != [[1, 255, n, n] for n in sizes]:
+    if [i.shape for i in heads] != [[1, 255, h, w] for h, w in sizes]:
         raise ValueError("unexpected YOLOv5 head layout")
-    # Each plane has at least 256 sites. Exercise all signed codes in one call.
-    ramp = np.arange(-128, 128, dtype=np.int8)
-    feeds = {i.name: np.broadcast_to(np.resize(ramp, (n, n)), i.shape)
-             for i, n in zip(heads, sizes)}
-    decoded, = decoder.run(None, feeds)
-    tables = []
-    start = 0
-    for n in sizes:
-        rows = decoded[0, start:start + 3*n*n].reshape(3, n*n, 85)
-        tables.append(np.vstack((rows[0, :256, 4], rows[:, :256, 2:4].transpose(0, 2, 1).reshape(6, 256))))
-        start += 3*n*n
+    # The smallest grid has only 240 sites. Exercise half the codes per call.
+    tables = np.empty((3, 7, 256), np.float32)
+    for start in (0, 128):
+        ramp = np.arange(start - 128, start, dtype=np.int8)
+        feeds = {i.name: np.broadcast_to(np.resize(ramp, size), i.shape)
+                 for i, size in zip(heads, sizes)}
+        decoded, = decoder.run(None, feeds)
+        offset = 0
+        for table, (h, w) in zip(tables, sizes):
+            rows = decoded[0, offset:offset + 3 * h * w].reshape(3, h * w, 85)
+            table[0, start:start + 128] = rows[0, :128, 4]
+            table[1:, start:start + 128] = rows[:, :128, 2:4].transpose(0, 2, 1).reshape(6, 128)
+            offset += 3 * h * w
     # Reject a different grid, channel order or score transform at compile time.
     rng = np.random.default_rng(0)
     feeds = {i.name: rng.integers(-128, 128, i.shape, dtype=np.int8) for i in heads}
     decoded, = decoder.run(None, feeds)
     expected = []
-    for x, n, table in zip(feeds.values(), sizes, tables):
-        idx = x.reshape(3, 85, n, n).transpose(0, 2, 3, 1).astype(np.int16) + 128
+    for x, (h, w), table, stride in zip(feeds.values(), sizes, tables, strides):
+        idx = x.reshape(3, 85, h, w).transpose(0, 2, 3, 1).astype(np.int16) + 128
         y = table[0, idx]
-        grid = np.indices((n, n), dtype=np.float32)[::-1].transpose(1, 2, 0) - .5
-        y[..., :2] = (y[..., :2] * 2 + grid) * (640 // n)
+        grid = np.indices((h, w), dtype=np.float32)[::-1].transpose(1, 2, 0) - .5
+        y[..., :2] = (y[..., :2] * 2 + grid) * stride
         for anchor in range(3):
             for d in range(2):
                 y[anchor, ..., 2+d] = table[1 + 2*anchor + d, idx[anchor, ..., 2+d]]
@@ -81,11 +87,12 @@ def load(path):
     return ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
 
 
-def prepare(bundle, work, probe):
+def prepare(bundle, work, path, probe):
     program = Program.decode((bundle / "program.flint").read_bytes())
     quantizer = load(bundle / "quantize.onnx")
     source, = quantizer.get_inputs()
-    image = np.fromfile(work / "input.bin", np.float32).reshape(source.shape)
+    image = load_input(path, source.shape)
+    image.tofile(work / "input.bin")
     frames = [image, 1 - image] if probe else [image]
     with (work / "images.i8").open("wb") as output:
         for frame in frames:
@@ -129,6 +136,7 @@ def finish(bundle, work, probe):
     if probe:
         print(f"FLINT_VERIFY stage=probe status=pass frames={count} heads={len(inputs)} "
               f"decoded_values={decoded.size * count}")
+    return program.image.w, program.image.h
 
 
 def main():
@@ -136,10 +144,15 @@ def main():
     parser.add_argument("step", choices=["prepare", "finish"])
     parser.add_argument("bundle", type=Path)
     parser.add_argument("work", type=Path)
+    parser.add_argument("image", type=Path)
     parser.add_argument("--probe", action="store_true")
     args = parser.parse_args()
     try:
-        (prepare if args.step == "prepare" else finish)(args.bundle, args.work, args.probe)
+        if args.step == "prepare":
+            prepare(args.bundle, args.work, args.image, args.probe)
+        else:
+            size = finish(args.bundle, args.work, args.probe)
+            report(args.image, args.work / "output.bin", size)
     except (OSError, ValueError, AssertionError) as exc:
         raise SystemExit(f"FLINT_ERROR stage={args.step} {exc}") from exc
 

@@ -115,6 +115,70 @@ class TestMachine(unittest.TestCase):
             with self.subTest(cmd=cmd), self.assertRaises(ValueError):
                 cmd.check(0, 2 * dst, params)
 
+    def test_sram_fragmentation(self):
+        # The second 200-byte tensor stays live across an 800-byte resize.
+        # Against the high edge they fit in 1 KiB. With 2 KiB first fit ties.
+        small, large = "tensor<1x10x20xi8>", "tensor<1x20x40xi8>"
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "fork.mlir"
+            path.write_text(f"""
+module {{
+  %0 = "flint.input"() <{{tensor = "x"}}> : () -> {small}
+  %1 = "flint.maxpool"(%0) <{{tensor = "a"}}> : ({small}) -> {small}
+  %2 = "flint.maxpool"(%1) <{{tensor = "b"}}> : ({small}) -> {small}
+  %3 = "flint.resize"(%2) <{{tensor = "c"}}> : ({small}) -> {large}
+  %4 = "flint.maxpool"(%2) <{{tensor = "d"}}> : ({small}) -> {small}
+  %5 = "flint.maxpool"(%3) <{{tensor = "e"}}> : ({large}) -> {large}
+  "flint.output"(%4, %5) : ({small}, {large}) -> ()
+}}
+""")
+            for kib, offset in [(1, 824), (2, 200)]:
+                subprocess.check_output([COMPILER, path, "--kib", str(kib), "--out", folder])
+                program = Program.decode((path.parent / "program.flint").read_bytes())
+                self.assertEqual(program.commands[1].dst, SRAM + offset)
+                stats = machine.measure(program)
+                self.assertEqual(stats["spill_read"] + stats["spill_write"], 0)
+
+    def test_identity_chain(self):
+        # Keep the input and output distinct. Two middle identities may share
+        # storage even when an earlier value feeds another branch.
+        values = np.arange(-128, 128, dtype=np.int8)
+        mapped = values.copy()
+        mapped[-1] = -128
+        t = "tensor<1x8x32xi8>"
+        ops = [f'%0 = "flint.input"() <{{tensor = "x"}}> : () -> {t}']
+        for i, (src, table) in enumerate([(i, values) for i in range(4)] + [(1, mapped)], 1):
+            ops.append(f'%{i} = "flint.map"(%{src}) <{{tensor = "v{i}", table = '
+                       f'dense<"0x{table.tobytes().hex()}"> : tensor<256xi8>}}> : ({t}) -> {t}')
+        ops.append(f'"flint.output"(%4, %5) : ({t}, {t}) -> ()')
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "identity.mlir"
+            path.write_text("module {\n" + "\n".join(ops) + "\n}")
+            image = values.reshape(1, 8, 32)
+            for options, count in [([], 3), (["--copy"], 5)]:
+                subprocess.check_output([COMPILER, path, "--kib", "0", "--out", folder, *options])
+                data = (path.parent / "program.flint").read_bytes()
+                program = Program.decode(data)
+                self.assertEqual(len(program.commands), count)
+                self.assertEqual(program.constants, mapped.tobytes())
+                out = machine.run(data, image)
+                np.testing.assert_array_equal(np.array(out).reshape(2, 256), [values, mapped])
+                Engine(256).check(program, image, out)
+
+    def test_exact_conv_before_bias(self):
+        # Cancel an odd dot product on either side of the FP32 integer limit.
+        # Rounding before the bias changes the final answer by one.
+        cmd = Command(Op.CONV, 0, 2048, 512, 1, 4, m=1, oh=1, ow=4, k=1, stride=1)
+        x = np.full((512, 1, 4), 127, np.int8)
+        for count in (257, 259):
+            weights = np.full(512, -128, np.int8)
+            weights[:count] = 127
+            bias = np.array([1 - count * 255 * 255], "<i4")
+            params = CONV_PARAMS.pack(-128, -128, 0, 0, 1.) + weights.tobytes() + bias.tobytes()
+            expected = np.ones((1, 1, 4), np.int8)
+            np.testing.assert_array_equal(machine.conv(cmd, x, params), expected)
+            Engine(256).check_conv(cmd, x, params, expected)
+
     def test_add_codes(self):
         x, y = np.meshgrid(np.arange(-128, 128, dtype=np.int8),
                            np.arange(-128, 128, dtype=np.int8), indexing="ij")
@@ -231,11 +295,11 @@ module {
     def test_program_digests(self):
         # FLNT v1 programs for the checked-in model, including DDR placement.
         for options, digest in [
-                ((256, 64), "e2a2a3786bc459bc6b2ccf6e2513ab768b133edc40ac15dd73a0b44662404025"),
+                ((256, 64), "7b2d35cccd51be76e91115f6024db31a2ad3df3ae1c557e33c1970216ce02c87"),
                 ((256, 64, "chain", True, "first", 16),
-                 "984804ce5f3b198c50bc0ff5a43b2630d56658ec94707b59836859223b78f455"),
+                 "bdbdfe8724c524e1207889f3c8978bbc9a1558ba155657baf42902af964e6640"),
                 ((128, 8, "graph", False, "reuse"),
-                 "479835bc3a2c4414082895c7f7e1b46b80aaa1ef43dfa8923bbfda9c7e5be64d")]:
+                 "503b04cca72cafbfa10fb341ae0f6726ba6debc3c612539c6b7bbee7863d70c2")]:
             with self.subTest(options=options):
                 data = compile_graph(self.graph, *options).data
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
@@ -304,9 +368,9 @@ module {
         ddr = measure(0)
         whole = measure(256)
         tiled = measure(256, 64)
-        self.assertEqual(ddr["commands"], 60 + 7 + 4 + 3 + 2)
+        self.assertEqual(ddr["commands"], 60 + 7 + 3 + 3 + 2)
         self.assertEqual(ddr["macs"], 2_234_060_800)
-        self.assertEqual(ddr["constants"], 1_896_500 + 60 * 20 + 7 * 1032 + 4 * 256)
+        self.assertEqual(ddr["constants"], 1_896_500 + 60 * 20 + 7 * 1032 + 3 * 256)
         self.assertLess(whole["ddr_total"], ddr["ddr_total"])
         self.assertLess(tiled["ddr_total"], whole["ddr_total"])
         self.assertGreater(tiled["macs"], whole["macs"])

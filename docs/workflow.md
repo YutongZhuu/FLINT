@@ -118,7 +118,7 @@ and kernel sources. Use `hls-relink` to skip HLS compilation and try a fresh
 Vivado implementation. For the one-CU 200 MHz counter build, run
 
 ```sh
-make hls-relink hls-logs hls-fetch CUS=1 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters
+make hls-relink hls-logs hls-fetch CUS=1 MAC_CHANNELS=16 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters
 ```
 
 The retry defaults to `Performance_ExplorePostRoutePhysOpt`. A regular
@@ -129,13 +129,9 @@ strategy in `FLINT_BUILD`. A retry reuses only the compiled kernel and
 synthesis reports from the last remote job. Linking, timing checks and
 firmware packaging run again. Fetch any diagnostics before the next attempt.
 
-If the previous kernel is unavailable or incompatible, the retry stops
-before replacing the job. For a fresh build with the same timing strategy
-and a matching runner, run
-
-```sh
-make hls-build build hls-logs hls-fetch CUS=1 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters VITIS_STRATEGY=Performance_ExplorePostRoutePhysOpt
-```
+If the kernel or its checksum list is missing or inconsistent, the retry
+stops before replacing the job. The [200 MHz build command](npu-hardware.md#verified-kv260-configuration)
+rebuilds the firmware and runner with the same implementation strategy.
 
 For a retry, repeat the original settings including any explicit `MAC_CHANNELS`.
 Use a fresh build after changing the width, CU count or kernel sources.

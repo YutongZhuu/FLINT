@@ -77,7 +77,7 @@ void prepareEndpoints(ModuleOp module, llvm::json::Object &report) {
       require(conv && y.hasOneUse() && !conv.getSilu() && conv.getStride() == 1 &&
                   conv.getWeights().getType().getShape()[2] == 1 &&
                   region(conv.getInput()).c == (64U << i) && region(y).c == 255 &&
-                  region(y).h == (80U >> i) && region(y).w == (80U >> i),
+                  region(y).h * (8U << i) == shape.h && region(y).w * (8U << i) == shape.w,
               "expected terminal 1x1 YOLO projection");
       params.append(conv);
       outputs.push_back(tensor(conv.getInput()).str());

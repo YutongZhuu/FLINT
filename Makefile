@@ -70,8 +70,8 @@ test: build/bus-input.bin build/npu/engine256.so build/npu/engine512.so \
 	@build/npu/cosim diagnose
 	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 
-simulate: build/bus-input.bin
-	@.venv/bin/python -m scripts.npu compile --verify build/bus-input.bin $(SIM_ARGS)
+simulate: .venv/.requirements
+	@.venv/bin/python -m scripts.npu compile --verify samples/bus.jpg $(SIM_ARGS)
 
 sim-sweep: .venv/.requirements
 	@.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
