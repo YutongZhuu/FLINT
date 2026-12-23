@@ -133,17 +133,26 @@ and a matching runner, run
 make hls-build build hls-logs hls-fetch CUS=1 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters VITIS_STRATEGY=Performance_ExplorePostRoutePhysOpt
 ```
 
-Use a fresh build after changing the Vitis installation or platform files
-in place. The retry checks their configured paths.
+For a retry, repeat the original settings including any explicit `MAC_CHANNELS`.
+Use a fresh build after changing the width, CU count or kernel sources.
+Changes to the Vitis installation or platform files in place also require a
+fresh build because the retry checks their configured paths.
 
 ## Configuration
 
-The default firmware has two compute units with 256 KiB of SRAM each.
-Set `CUS=1` to reduce resource use. To use a larger scratchpad, keep
-the firmware and program capacity in sync. For example
+The default firmware has one compute unit with 256 KiB of SRAM.
+Its [MAC array](mac.md) processes 16 output channels in parallel.
+`make hls-build MAC_CHANNELS=8` keeps the pipeline and halves the array width.
+`make hls-build CUS=2` builds two 8-channel units for independent frames.
+Single-CU firmware also supports an experimental `MAC_CHANNELS=32`.
+The build summary records the width per CU. All widths use the same
+FLNT program. See [pipeline profiling](npu-hardware.md#profile-the-pipeline)
+for the local CPU benchmark, stage counts and RTL co-simulation.
+
+To use a larger scratchpad, keep the firmware and program capacity in sync.
 
 ```sh
-make hls-build build hls-logs hls-fetch CUS=1 SRAM_KIB=512
+make hls-build build hls-logs hls-fetch SRAM_KIB=512
 make hls-deploy health
 make probe SIM_ARGS='--kib 512 --order chain --policy reuse --rows 32'
 ```
@@ -167,8 +176,12 @@ and a human-readable message.
 | Record | What to check |
 | --- | --- |
 | `FLINT_OUTPUT` | The final path to the build, report or run directory |
+| `FLINT_BUILD` | CU count, MAC output channels per CU, SRAM per CU, profiling mode and requested clock |
+| `FLINT_PIPELINE` | Stage work counts, useful lanes and the modeled convolution floor at 200 MHz |
+| `FLINT_CPU` | Host OS, CPU architecture, ONNX Runtime thread setting and warm INT8 graph latency |
 | `FLINT_PLAN`, `FLINT_COMPUTE`, `FLINT_SWEEP` | Schedule, MAC count and useful MACs per modeled DDR byte |
 | `FLINT_MEMORY`, `FLINT_TRAFFIC`, `FLINT_DDR`, `FLINT_SPILL`, `FLINT_SRAM` | Compiler estimates per frame. DDR totals include commands and constants. |
+| `FLINT_FIRMWARE` | Profile, ABI, SRAM, CU count and SHA-256 digest of the XCLBIN at health check or launch |
 | `FLINT_PROGRAM`, `FLINT_IO` | One-time program upload and per-frame input, head and status sizes |
 | `FLINT_CU`, `FLINT_BATCH` | Per-CU status and elapsed time for the cold batch and the probe's second batch |
 | `FLINT_VERIFY`, `FLINT_DETECTIONS`, `FLINT_DETECTION` | Correctness checks, detection count and individual boxes in original image pixels |
@@ -211,6 +224,12 @@ CU shown in that section (eight for counters, two for trace). The average
 size can be rounded. The top-transfer table can select a different port between runs.
 Compare host latency separately from these port measurements.
 
+Before timing each invocation, the board copies the active XCLBIN into the
+run directory on the board, hashes that copy and gives the same file to XRT.
+The suite checks the digest and firmware metadata in every probe, benchmark
+and profile log against the initial health check. If any differ, the suite
+stops. Repeat the full suite after selecting one firmware image.
+
 The report labels modeled DDR traffic and includes selected XRT summary
 rows. Missing counter labels are flagged for review. Local synthesis and
 routing excerpts are included only when the XCLBIN checksum recorded by
@@ -222,14 +241,14 @@ currently deployed image. To collect device counters, build it with
 
 ```sh
 make benchmark WARMUP=2 RUNS=30
-make benchmark ASYNC=1 WARMUP=2 RUNS=30
-make profile ASYNC=1 WARMUP=1 RUNS=10
+make profile WARMUP=1 RUNS=10
 ```
 
 The runner uploads the program once per process. One cold batch and
 `WARMUP` additional batches precede the timed interval. The default batch
-has one frame. `ASYNC=1` submits two independent CU launches before waiting.
-It requires two CUs and at least two measured frames. `RUNS` counts total
+has one frame. On dual-CU firmware only, `make benchmark ASYNC=1` submits
+two independent CU launches before waiting. It requires at least two measured
+frames and also works with `make profile ASYNC=1`. `RUNS` counts total
 measured frames. An odd count ends with one frame. All frames use the same
 image and the runner checks each result against the first.
 

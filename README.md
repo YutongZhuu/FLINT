@@ -1,7 +1,8 @@
 # FLINT
 
 FLINT compiles quantized YOLOv5n into a program for the Kria KV260.
-Each FPGA compute unit runs one frame per launch, from an INT8 image to
+The default FPGA design runs one frame per launch on a single compute
+unit with a [pipelined 16-channel MAC array](docs/mac.md), from an INT8 image to
 three raw detection heads. The compiler plans activation lifetimes, SRAM
 placement, tiling and optional weight residency. The Mac quantizes the
 input, decodes the heads and prints detections.
@@ -19,27 +20,34 @@ make run-local IMAGE=path/to/photo.jpg
 
 The local runner executes the HLS C++ source behind a mock XRT interface.
 Use `make simulate` for the Python interpreter and `make sim-sweep` to
-compare memory schedules. See `make help` for the full list.
+compare memory schedules. `make mac-profile` compares stage work across
+8, 16 and 32 channels and benchmarks the INT8 graph on the local CPU.
+See `make help` for the full list.
 
 ## Run on the KV260
+
+**Hardware validation is blocked.** At 200 MHz the [16-channel probes timed
+out and the 32-channel build missed timing](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387).
+Keep the working PR #17 image on the board while running the
+[16-channel RTL diagnostic](docs/npu-hardware.md#profile-the-pipeline).
 
 Complete the [one-time setup](docs/workflow.md#one-time-setup).
 Trusted board administrators can optionally run
 [`make hls-deploy-setup`](docs/workflow.md#optional-passwordless-firmware-deployment)
 to enable passwordless firmware deployment.
 
-The following sequence builds the firmware and host software, then tests both
-compute units and prints sample detections. **Deployment interrupts
+After RTL validation, the following sequence builds firmware and host software, then checks
+two frames and prints sample detections. **Deployment interrupts
 anyone using the FPGA.**
 
 ```sh
 make hls-build build hls-logs hls-fetch
 make hls-deploy health probe run
-make benchmark ASYNC=1
+make benchmark
 ```
 
-The HLS source has native coverage. Synthesis, fit, timing and board
-execution still need verification.
+See the [build options](docs/workflow.md#configuration)
+for other array widths and the optional dual-CU design.
 
 - [Build and run](docs/workflow.md) explains deployment, benchmarking and profiling.
 - [Compilation and inference](docs/build.md) describes the program and host artifacts.

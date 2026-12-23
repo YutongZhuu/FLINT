@@ -20,9 +20,11 @@ done
 profile=${VITIS_PROFILE:-0}
 compile_flags=(--report_level 2)
 kernel=flint_npu
-cus=${CUS:-2}
+cus=${CUS:-1}
+# Split the same 16 output lanes across frames only on explicit dual-CU builds.
+channels=${MAC_CHANNELS:-$((16 / cus))}
 kib=${SRAM_KIB:-256}
-compile_flags+=(--define "FLINT_NPU_KIB=$kib")
+compile_flags+=(--define "FLINT_NPU_KIB=$kib" --define "FLINT_MAC_CHANNELS=$channels")
 link_flags=(--connectivity.nk "$kernel:$cus" --report_level 1
             --advanced.param compiler.addOutputTypes=hw_export)
 if [[ $strategy != default ]]; then
@@ -60,8 +62,8 @@ run_vitis() {
 }
 
 # Capture each stage before the next can fail. Runtime counters are independent.
-printf 'FLINT_BUILD kernel=%s cus=%s sram_kib=%s profile=%s requested_hz=%s action=%s strategy=%s\n' \
-  "$kernel" "$cus" "$kib" "$profile" "${KV260_KERNEL_CLOCK_HZ:-100000000}" "$action" "$strategy" |
+printf 'FLINT_BUILD kernel=%s cus=%s sram_kib=%s profile=%s requested_hz=%s action=%s strategy=%s mac_channels=%s\n' \
+  "$kernel" "$cus" "$kib" "$profile" "${KV260_KERNEL_CLOCK_HZ:-100000000}" "$action" "$strategy" "$channels" |
   tee result/reports/summary.txt
 rc=0
 if [[ $action == hls-relink ]]; then

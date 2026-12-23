@@ -3,9 +3,11 @@
 #include "xrt/xrt_bo.h"
 #include <string>
 
+#ifdef FLINT_MOCK_DUAL
 // A second translation unit gives the second CU private static storage.
 extern "C" void fake_npu_2(const flint::ProgramBeat *, uint32_t *, uint32_t *,
     uint32_t, uint32_t, uint64_t);
+#endif
 enum { ERT_CMD_STATE_COMPLETED = 4 };
 
 namespace xrt {
@@ -14,11 +16,16 @@ struct run {
   void abort() { assert(false); }
 };
 struct kernel {
-  bool first;
+  decltype(&flint_npu) launch = flint_npu;
   unsigned launches = 0;
-  kernel(device &, const uuid &, const std::string &name)
-      : first(name == "flint_npu:{flint_npu_1}") {
-    assert(first || name == "flint_npu:{flint_npu_2}");
+  kernel(device &, const uuid &, const std::string &name) {
+#ifdef FLINT_MOCK_DUAL
+    if (name == "flint_npu:{flint_npu_2}") {
+      launch = fake_npu_2;
+      return;
+    }
+#endif
+    assert(name == "flint_npu:{flint_npu_1}");
   }
   int group_id(int i) const { return i; }
   run operator()(bo &program, bo &arena, bo &status, uint32_t bytes,
@@ -42,8 +49,7 @@ struct kernel {
     ++launches;
     std::vector<flint::ProgramBeat> beats(program.fpga.size() / flint::ProgramLanes);
     std::memcpy(beats.data(), program.fpga.data(), program.to_device);
-    (first ? flint_npu : fake_npu_2)(beats.data(), arena.fpga.data(),
-        status.fpga.data(), bytes, capacity, tag);
+    launch(beats.data(), arena.fpga.data(), status.fpga.data(), bytes, capacity, tag);
     return {};
   }
 };

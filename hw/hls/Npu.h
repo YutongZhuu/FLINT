@@ -2,7 +2,7 @@
 #define FLINT_NPU_H
 
 #include <stdint.h>
-#ifdef __SYNTHESIS__
+#if defined(__SYNTHESIS__) || defined(FLINT_VITIS_COSIM)
 #include <ap_int.h>
 #endif
 
@@ -17,7 +17,7 @@
 namespace flint {
 // Only gmem0 is wide. The program file and all offsets still use FLNT v1.
 constexpr unsigned ProgramLanes = 8;
-#ifdef __SYNTHESIS__
+#if defined(__SYNTHESIS__) || defined(FLINT_VITIS_COSIM)
 using ProgramBeat = ap_uint<32 * ProgramLanes>;
 #else
 struct ProgramBeat {

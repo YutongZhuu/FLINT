@@ -79,8 +79,7 @@ def build_summary(digest):
     if not lines:
         lines.extend(vitis_reports.synthesis_summary(reports))
         lines.extend(vitis_reports.route_summary(reports))
-    # Keep timing, resources and the MAC loop visible when details() truncates the table.
-    lines.sort(key=lambda row: row.startswith("FLINT_HLS loop=") and "MacLoop" not in row)
+    lines.sort(key=vitis_reports.report_order)
     return details("HLS and routed design", lines)
 
 
@@ -88,7 +87,15 @@ def collect():
     revision = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
     firmware = run("health")
     mode, cus = firmware["profile"], int(firmware["cus"])
+
+    def checked_log(folder):
+        log = (folder / "run.log").read_text(errors="replace")
+        if record(log, "FLINT_FIRMWARE") != firmware:
+            raise ValueError("Firmware changed during profile-suite. Repeat with one image.")
+        return log
+
     probe = run("probe")
+    checked_log(probe)
     reference = (probe / "output.bin").read_bytes()
     program = (probe / "program.flint").read_bytes()
     plan = Program.decode(program)
@@ -112,11 +119,12 @@ def collect():
               file=sys.stderr, flush=True)
         frames = workers * batches
         folder = run(action, *schedule, ASYNC=workers-1, RUNS=frames, WARMUP=warmup)
+        log = checked_log(folder)
         if (folder / "output.bin").read_bytes() != reference:
             raise ValueError(f"{label} output differs from the verified probe")
         if not schedule and (folder / "program.flint").read_bytes() != program:
             raise ValueError(f"program changed during {label}")
-        metrics = record((folder / "run.log").read_text(errors="replace"), "FLINT_BENCHMARK")
+        metrics = record(log, "FLINT_BENCHMARK")
         if [int(metrics[k]) for k in ("inflight", "runs", "warmup")] != [workers, frames, warmup]:
             raise ValueError(f"{label} settings changed. Check .env overrides.")
         if action == "profile":

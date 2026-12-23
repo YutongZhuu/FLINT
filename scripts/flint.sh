@@ -74,8 +74,10 @@ FLINT_SETUP"
     ;;
   run-local|build) ;;
   hls-build|hls-relink)
-    [[ ${SRAM_KIB:-256} =~ ^(256|512)$ && ${CUS:-2} =~ ^[12]$ ]] ||
+    [[ ${SRAM_KIB:-256} =~ ^(256|512)$ && ${CUS:-1} =~ ^[12]$ ]] ||
       fail 2 "Use SRAM_KIB=256 or 512 and CUS=1 or 2."
+    [[ -z ${MAC_CHANNELS:-} || $MAC_CHANNELS == 8 || ( $MAC_CHANNELS =~ ^(16|32)$ && ${CUS:-1} == 1 ) ]] ||
+      fail 2 "Use MAC_CHANNELS=8, 16 or 32. CUS=2 requires 8 channels per CU."
     require VITIS_HOST VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO
     for name in VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO; do
       [[ ${!name} == /* ]] || fail 2 "$name must be an absolute path on the Vitis server."
@@ -101,7 +103,7 @@ case "$action" in
     sources=(hw/hls/Npu.{cpp,h} hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/Int8Requantize.h hw/hls/MacCore.h
              scripts/vitis/*.sh scripts/vitis/*.tcl scripts/vitis/reports.py)
     # Send only the server settings, never the Mac's .env.
-    for name in SRAM_KIB CUS VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
+    for name in SRAM_KIB CUS MAC_CHANNELS VITIS_SETTINGS PLATFORM DEVICE_TREE_REPO KV260_KERNEL_CLOCK_HZ \
                 VITIS_PROFILE; do
       printf 'export %s=%q\n' "$name" "${!name:-}"
     done > "$tmp/vitis.env"
