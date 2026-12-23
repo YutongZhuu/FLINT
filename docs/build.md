@@ -46,6 +46,8 @@ Use the same flag with `make run`, `make stream` or `make probe`. The probe
 checks the features and independently reconstructs all predictions with
 ONNX Runtime. For direct board use, build with `make build SIM_ARGS='--arm-heads'`
 and keep its program and detector tables together. No firmware change is needed.
+`make profile-suite` keeps the compiled projection mode when varying tile height.
+Its timings end at FPGA readback. Use `make stream` to include CPU detection.
 
 ## Replay RGB frames
 

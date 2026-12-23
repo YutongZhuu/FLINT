@@ -30,8 +30,10 @@ class TestProfileSuite(unittest.TestCase):
                           (Command(Op.COPY, 0, 4, 1, 1, 4),), b"")
         (self.folder / "program.flint").write_bytes(pack_fixture(program))
         (self.folder / "output.bin").write_bytes(b"verified")
-        (self.folder / "plan.json").write_text(json.dumps(
-            {"summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}))
+        self.flags = ("--kib", "256", "--order", "chain", "--policy", "reuse", "--pin", "16", "--copy", "--arm-heads")
+        (self.folder / "plan.json").write_text(json.dumps({
+            "schedule": dict(order="chain", policy="reuse", pin=16, copy=True, arm_heads=True),
+            "summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}))
         self.firmware = dict(profile="counters", abi="npu-v1", cus="2", sram_kib="256", xclbin_sha256="abcd")
         build = patch.object(suite, "BUILD", self.root)
         build.start()
@@ -86,7 +88,8 @@ class TestProfileSuite(unittest.TestCase):
     def test_two_cus(self):
         with patch.object(suite, "run", side_effect=self.run_board) as run:
             comment = suite.collect()
-        run.assert_any_call("benchmark", "--kib", "256", "--rows", "0", ASYNC=0, RUNS=50, WARMUP=3)
+        run.assert_any_call("benchmark", *self.flags, "--rows", "0", ASYNC=0, RUNS=50, WARMUP=3)
+        self.assertIn("Arm projection inputs", comment)
         run.assert_any_call("profile", ASYNC=1, RUNS=12, WARMUP=1)
         self.assertIn("| Dual | 2 | 100 | 3.25 |", comment)
         self.assertIn("27.588 | 80.980", comment)
@@ -104,7 +107,7 @@ class TestProfileSuite(unittest.TestCase):
             comment = suite.collect()
         self.assertNotIn("Dual", comment)
         for label, rows in (("Untiled", "0"), ("32-row tiles", "32")):
-            run.assert_any_call("profile", "--kib", "256", "--rows", rows, ASYNC=0, RUNS=6, WARMUP=1)
+            run.assert_any_call("profile", *self.flags, "--rows", rows, ASYNC=0, RUNS=6, WARMUP=1)
             self.assertIn(f"XRT · 1 CU · {label}", comment)
         self.assertEqual(comment.count("HP1,READ,3814368,"), 3)
         self.assertEqual(comment.count("8 expected launches"), 3)
@@ -127,6 +130,18 @@ class TestProfileSuite(unittest.TestCase):
             return self.run_board(action, *args, **settings)
 
         with patch.object(suite, "run", side_effect=mismatch), self.assertRaisesRegex(ValueError, "differs"):
+            suite.collect()
+
+    def test_reject_changed_boundary(self):
+        def mismatch(action, *args, **settings):
+            folder = self.run_board(action, *args, **settings)
+            if args:
+                program = Program(256 * 1024, 8, Buffer(0, 1, 1, 4), (Buffer(4, 1, 2, 2),),
+                                  (Command(Op.COPY, 0, 4, 1, 1, 4),), b"")
+                (folder / "program.flint").write_bytes(pack_fixture(program))
+            return folder
+
+        with patch.object(suite, "run", side_effect=mismatch), self.assertRaisesRegex(ValueError, "output shapes"):
             suite.collect()
 
     def test_reports_require_matching_firmware(self):

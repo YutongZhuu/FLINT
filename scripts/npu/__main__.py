@@ -38,13 +38,15 @@ def summary(plan):
                 sram_write=counts["sram_write"])
 
 
-def save(plan, directory):
+def save(plan, args):
+    directory = args.out
     directory.mkdir(parents=True, exist_ok=True)
     p = plan.program
     data = plan.data
     (directory / "program.flint").write_bytes(data)
     (directory / "commands.txt").write_text("\n".join(listing(p, plan.origins)) + "\n")
-    report = dict(summary=summary(plan), opcodes=Counter(cmd.op.name for cmd in p.commands),
+    schedule = {k: getattr(args, k) for k in ("order", "policy", "pin", "copy", "rows", "tile_mask", "arm_heads")}
+    report = dict(summary=summary(plan), schedule=schedule, opcodes=Counter(cmd.op.name for cmd in p.commands),
                   tiled=plan.tiled, aliases=plan.aliases,
                   allocations=plan.allocations)
     (directory / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -95,7 +97,7 @@ def compile_program(args):
     model, graph = load_model(args.model, args.arm_heads)
     plan = compile_graph(graph, args.kib, args.rows, args.order, not args.copy, args.policy,
                          pin=args.pin, emit_dir=args.out if args.emit_mlir else None, tile_mask=args.tile_mask)
-    data, stats = save(plan, args.out)
+    data, stats = save(plan, args)
     print_plan(args, stats)
     if args.host:
         from .host import export

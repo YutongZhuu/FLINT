@@ -36,7 +36,7 @@ compile_bundle() {
 run_board() {
   printf '%s %s %s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" "$source_count" "$period" > "$tmp/request"
   tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
-    -C "$PWD/build/kv260" npu_runner "$@" -C "$tmp" request |
+    -C "$tmp" npu_runner "$@" -C "$tmp" request |
     ssh -- "$KV260_HOST" 'set -e
       work=$(mktemp -d)
       trap "rm -rf \"$work\"" EXIT
@@ -239,9 +239,21 @@ case "$action" in
         workers=2
       fi
     fi
-    bundle=$PWD/build/kv260
-    if [[ $action != *-local && ! -x $bundle/npu_runner ]]; then
-      fail 2 "Run make build to compile the program and Arm runner."
+    bundle=$tmp
+    if [[ $action != *-local ]]; then
+      files=(npu_runner)
+      if [[ $# -eq 0 && $action != tile-suite ]]; then
+        files+=(program.flint commands.txt plan.json traffic.csv)
+        if [[ $mode == run || $mode == stream ]]; then
+          files+=(detector.bin)
+        else
+          files+=(quantize.onnx decode.onnx reference.onnx)
+        fi
+      fi
+      # A concurrent build replaces the directory. Resolve every file
+      # relative to one open directory or fail before contacting the board.
+      (cd build/kv260 && test -x npu_runner && cp "${files[@]}" "$tmp/") ||
+        fail 2 "Incomplete KV260 bundle. Run make build to refresh it."
     fi
     result=$(mktemp -d "$PWD/build/run.XXXXXX")
     printf 'FLINT_OUTPUT stage=%s path=%q\n' "$action" "$result"
