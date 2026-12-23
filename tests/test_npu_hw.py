@@ -543,6 +543,7 @@ class TestHardware(unittest.TestCase):
             self.assertFalse((folder / "heads.i8").exists())
             rows = [dict(field.split("=") for field in line.split()[1:])
                     for line in result.stderr.splitlines() if line.startswith("FLINT_FRAME ")]
+            self.assertEqual(result.stderr.count("FLINT_DETECTIONS "), len(rows))
             for mode in ("serial", "ordered", "latest"):
                 delivered = [r for r in rows if r["mode"] == mode]
                 ids = [int(r["id"]) for r in delivered]
@@ -565,6 +566,28 @@ class TestHardware(unittest.TestCase):
             failed = subprocess.run(command, cwd=d, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0)
             self.assertNotIn("FLINT_VERIFY", failed.stderr)
+
+    def test_video(self):
+        from scripts.yolo.preprocess_yolo import frames
+        from scripts.yolo.video import timeline
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            host.export(self.model, self.graph, folder)
+            (folder / "program.flint").write_bytes(self.pinned_bytes)
+            frames(Path("samples/bus.jpg"), folder / "frames", 2)
+            args = [BUILD / "runner", "mock.xclbin", "program.flint", "frames", "512", "1",
+                    "video", "detector.bin"]
+            log = subprocess.run([*args, "2", "10"], cwd=d, check=True, capture_output=True, text=True).stderr
+            engine, tracks, _ = timeline(log, 2, 10)
+            self.assertEqual(engine, "simulation")
+            self.assertEqual([len(t) for t in tracks], [2, 2])
+            self.assertEqual(log.count("FLINT_PROGRAM "), 1)
+            self.assertEqual(log.count("FLINT_DETECTIONS "), 2)
+            self.assertFalse((folder / "heads.i8").exists())
+            for count, period in [("1", "10"), ("2", "0")]:
+                failed = subprocess.run([*args, count, period], cwd=d, capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertNotIn("FLINT_VERIFY", failed.stderr)
 
     def test_compare(self):
         with TemporaryDirectory() as d:

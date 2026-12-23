@@ -17,7 +17,7 @@ build/arm-check/sysroot/.ready: scripts/mac/fetch_sysroot.py
 	@touch $@
 
 workflow := hls-build hls-relink hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
-inference := run-local stream-local compare-local run stream compare probe benchmark profile
+inference := run-local stream-local compare-local video-local run stream compare video probe benchmark profile
 .PHONY: help build test simulate sim-sweep profile-suite tile-suite mac-profile hls-cosim $(inference) $(workflow)
 
 help:
@@ -28,6 +28,7 @@ help:
 	  'make test            Run local compiler, kernel, host and runner checks (SWEEP=1 for 120 more schedules)' \
 	  'make run-local       Run the native kernel and print detections (IMAGE=path)' \
 	  'make compare-local   Check CPU-only detection against native HLS simulation' \
+	  'make video-local     Replay CPU and simulated detection side by side (VIDEO=clip.mp4)' \
 	  'make stream-local    Compare serial and overlapping RGB replay with mock XRT' \
 	  'make mac-profile     Compare pipeline work and local ONNX Runtime CPU latency' \
 	  'make hls-cosim       Run RTL on the Vitis host (COSIM_CASE=minimal, diagnose or full)' \
@@ -47,6 +48,7 @@ help:
 	  'make probe           Check two frames on every compute unit' \
 	  'make run             Run on the KV260 and print detections (IMAGE=path)' \
 	  'make compare         Compare KV260 CPU-only and FPGA detection (WARMUP=1 RUNS=3)' \
+	  'make video           Replay CPU and FPGA detection (VIDEO=clip.mp4 RUNS=30 PERIOD_MS=200)' \
 	  'make stream          Replay RGB frames on CU 1 (FRAMES=dir RUNS=10 PERIOD_MS=200)' \
 	  'make benchmark       Time warm frames (WARMUP=1 RUNS=10 ASYNC=0)' \
 	  'make profile         Benchmark with XRT profiling and fetch results' \
@@ -57,11 +59,12 @@ help:
 $(workflow):
 	@./scripts/flint.sh $@
 
-build run-local stream-local compare-local test simulate sim-sweep profile-suite tile-suite mac-profile: compiler
+build run-local stream-local compare-local video-local test simulate sim-sweep profile-suite tile-suite mac-profile: compiler
 ifneq ($(strip $(SIM_ARGS)),)
-run stream compare probe benchmark profile: compiler
+run stream compare video probe benchmark profile: compiler
 endif
-run-local stream-local compare-local: build/npu/runner
+run-local stream-local compare-local video-local: build/npu/runner
+video video-local test: .venv/.video
 build $(inference): .venv/.requirements
 	@./scripts/flint.sh $@ $(SIM_ARGS)
 
@@ -130,6 +133,10 @@ build/npu/runner-dual: build/npu/second.o
 .venv/.requirements: requirements.txt
 	python3 -m venv .venv
 	.venv/bin/python -m pip install --quiet -r $<
+	@touch $@
+
+.venv/.video: .venv/.requirements
+	.venv/bin/python -m pip install --quiet imageio-ffmpeg==0.6.0
 	@touch $@
 
 build/bus-input.bin: samples/bus.jpg scripts/yolo/preprocess_yolo.py .venv/.requirements
