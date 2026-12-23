@@ -55,6 +55,23 @@ class TestHardware(unittest.TestCase):
                 self.engines[max(kib, 256)].check(plan.program, self.image, self.heads, binary=plan.data)
         self.assertEqual(ops, set(Op))
 
+    def test_tile_masks(self):
+        untiled = compile_graph(self.graph, 256)
+        for rows in (64, 8):
+            baseline = compile_graph(self.graph, 256, rows)
+            self.assertEqual(len(baseline.tiled), 4)
+            for mask in range(16):
+                with self.subTest(rows=rows, mask=mask):
+                    plan = compile_graph(self.graph, 256, rows, tile_mask=mask)
+                    self.assertEqual(plan.tiled, [p for i, p in enumerate(baseline.tiled) if mask & (1 << i)])
+                    if mask in (0, 15):
+                        self.assertEqual(plan.data, baseline.data if mask else untiled.data)
+                    if mask in (5, 10) or os.environ.get("SWEEP") == "1":
+                        self.engines[256].check(plan.program, self.image, self.heads, binary=plan.data)
+        for rows, mask in ((64, 16), (0, 1)):
+            with self.assertRaisesRegex(ValueError, "unavailable pair"):
+                compile_graph(self.graph, 256, rows, tile_mask=mask)
+
     def test_mac_width(self):
         # Count useful issue slots separately from feedback bubbles and stalls.
         for rows, stripes in ((0, 7374), (32, 7496), (64, 7491)):

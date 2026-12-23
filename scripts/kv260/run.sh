@@ -20,7 +20,7 @@ case "$action" in
   run) command+=(run "$runtime/detector.bin") ;;
   stream) command+=(stream "$runtime/detector.bin" "$sources" "$runs" "$period") ;;
   probe) command+=(probe) ;;
-  benchmark|profile)
+  benchmark|profile|tile-suite)
     [[ $workers -le $cus ]] || { echo "FLINT_ERROR stage=runner ASYNC=1 requires two CUs." >&2; exit 2; }
     command+=(benchmark "$warmup" "$runs" "$workers")
     ;;
@@ -46,7 +46,18 @@ fi
 {
   printf 'FLINT_FIRMWARE profile=%s abi=%s sram_kib=%s cus=%s xclbin_sha256=%s\n' \
     "$mode" "$abi" "$kib" "$cus" "${digest%% *}"
-  "${command[@]}"
+  if [[ $action == tile-suite ]]; then
+    while read -r id; do
+      printf 'FLINT_TILE id=%s\n' "$id"
+      command[2]="$runtime/plans/$id.flint"
+      "${command[@]}" || exit 1
+      cmp -s heads.i8 "$runtime/expected.i8" ||
+        { echo "FLINT_ERROR stage=tile-suite head mismatch for $id" >&2; exit 1; }
+      rm heads.i8
+    done < "$runtime/order"
+  else
+    "${command[@]}"
+  fi
 } 2>&1 | tee "$runtime/results/run.log" | sed '/^FLINT_DETECTION/d' >&2
 if [[ $action == profile ]]; then
   mv heads.i8 ..
