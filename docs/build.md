@@ -65,10 +65,16 @@ sudo apt install python3-opencv
 python3 camera.py
 ```
 
-Use `python3 camera.py 1` for the second camera. Press **Q** or **Esc**
-to exit. The runner loads the model once. Each window update shows boxes
-on the exact frame that produced them. Intermediate captures are skipped
-while the FPGA is busy. No frames are saved or sent over SSH.
+Press **C** for CPU-only inference or **F** for CPU + FPGA (the default).
+**Q** or **Esc** exits. Use `python3 camera.py 1` for the second camera.
+Both modes use the same model, loaded once. A switch lets the current
+request finish, discards its result and uses the newest frame. CPU-only
+frames run entirely on the Arm CPU. The FPGA stays ready for switching.
+
+The window shows the active mode, FPS between displayed results and
+milliseconds from encoding a frame through drawing its boxes. FPS resets
+on a switch. Intermediate captures are skipped. No frames are saved or
+sent over SSH.
 
 ### Compare CPU and FPGA detection
 

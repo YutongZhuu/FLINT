@@ -312,11 +312,16 @@ void execute(const char *xclbin, Words program, const char *input,
     return;
   }
   if (options.camera) {
-    auto *arena = units.front().arena.map<int8_t *>();
-    // One PPM in, one counted response out. Never wait for the next frame to flush.
-    while (std::cin.peek() != EOF) {
+    auto *deviceArena = units.front().arena.map<int8_t *>();
+    std::vector<int8_t> cpu(plan.header.ddr + plan.header.available());
+    // Each request is a selector byte and a PPM. Flush before waiting for the next one.
+    char engine;
+    while (std::cin.get(engine)) {
+      require(engine == 'C' || engine == 'F', "expected C or F before camera frame");
+      auto *arena = engine == 'C' ? cpu.data() : deviceArena;
       auto image = detector->prepare(std::cin, arena);
-      batch(1, 0);
+      if (engine == 'C') runCpu(program.data(), arena);
+      else batch(1, 0);
       detector->report(detector->decode(image, arena), stdout);
       require(std::fflush(stdout) == 0, "failed to send camera detections");
     }
