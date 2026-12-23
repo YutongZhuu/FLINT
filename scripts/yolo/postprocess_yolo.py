@@ -47,7 +47,8 @@ def detections(pred, conf=0.25, nms_iou=0.45):
     selected = []
     for cls in np.unique(classes):
         ids = np.flatnonzero(classes == cls)
-        ids = ids[np.argsort(scores[ids])[::-1]]
+        # On ties keep the later anchor first, as in the Arm decoder.
+        ids = ids[np.argsort(scores[ids], kind="stable")[::-1]]
         while len(ids):
             selected.append(ids[0])
             ids = ids[1:][iou(boxes[ids[0]], boxes[ids[1:]]) <= nms_iou]
