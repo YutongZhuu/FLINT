@@ -178,14 +178,14 @@ module {
                 import_model(original)
             del original.opset_import[-1]
 
-    def test_binary_compatibility(self):
-        # FLNT v1 output from 6a9f839 for the checked-in model and reference runtime.
+    def test_program_digests(self):
+        # FLNT v1 programs for the checked-in model, including DDR placement.
         for options, digest in [
-                ((256, 64), "a74339920fa300171e54f13041995755103d3f7769b4adb0f710838c47d43bed"),
+                ((256, 64), "e2a2a3786bc459bc6b2ccf6e2513ab768b133edc40ac15dd73a0b44662404025"),
                 ((256, 64, "chain", True, "first", 16),
-                 "5054ee2c8d5d0b57be1c445f9d960aeb0045059f79253f7399709657447cde35"),
+                 "a85c1c83dbc39239004375f13e47ea8e1d4fc043432f0e2e6488affcbc7bca8b"),
                 ((128, 8, "graph", False, "reuse"),
-                 "d111ee78e3717f06d14c63be5ee8a43e685f71821d7f956e55f7879b2414f4cc")]:
+                 "3db789dbed31ef3fdc84789980063ea2052fa3e58d464e2a9fde34f307e573eb")]:
             with self.subTest(options=options):
                 data = compile_graph(self.graph, *options).data
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
@@ -237,6 +237,7 @@ module {
                 self.ref.check(data, x)
                 counts = machine.measure(plan.program)
                 self.assertEqual((counts["host_input"], counts["host_output"]), (1228800, 2142000))
+                self.assertEqual(plan.program.ddr, counts["host_input"] + counts["host_output"])
                 if kib == 4096:
                     self.assertEqual(counts["ddr_read"], counts["host_input"])
                     self.assertEqual(counts["ddr_write"], counts["host_output"])

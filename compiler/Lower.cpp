@@ -192,8 +192,10 @@ struct Planner {
     for (Value x : roots) {
       auto &a = alloc[x];
       if (external.contains(x)) {
-        a.start = 0;
-        a.stop = layers.size();
+        if (x == io.front())
+          a.start = 0;
+        else
+          a.stop = layers.size();
         continue;
       }
       for (auto gap : gaps(local, a.start, a.stop, capacity))
@@ -286,8 +288,14 @@ struct Planner {
   }
 
   unsigned bindDDR() {
-    auto order = roots;
-    llvm::stable_sort(order, [&](Value a, Value b) { return alloc[a].start < alloc[b].start; });
+    // Assign disjoint I/O first. Temporaries can reuse the image after its
+    // final read and the heads before their first writes.
+    auto order = io;
+    for (Value x : roots)
+      if (!external.contains(x))
+        order.push_back(x);
+    llvm::stable_sort(llvm::drop_begin(order, io.size()),
+                      [&](Value a, Value b) { return alloc[a].start < alloc[b].start; });
     SmallVector<Allocation> arena;
     unsigned peak = 0;
     for (Value x : order) {
@@ -298,7 +306,8 @@ struct Planner {
       // convolution writes output. Protect the source through both calls.
       if (pairs.count(a.stop))
         ++a.stop;
-      auto free = gaps(arena, a.start, a.stop, Local - 1);
+      auto free = external.contains(x) ? gaps(arena, 0, layers.size(), Local - 1)
+                                       : gaps(arena, a.start, a.stop, Local - 1);
       auto it = llvm::find_if(free, [&](Gap gap) { return gap.size >= a.size; });
       require(it != free.end(), "device memory exhausted");
       a.addr = it->base;

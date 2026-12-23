@@ -125,7 +125,11 @@ one or more `flint_isa.conv` instructions. Run
    rows of every channel. The scheduler accepts a pair only when external
    bytes decrease including extra commands and uncached constants.
    It then allocates DDR, skipping the intermediate and extending the
-   source lifetime until the last tile drains.
+   source lifetime until the last tile drains. The input and outputs have
+   disjoint addresses. Temporaries reuse the image after its last read and
+   output space before its first write. Reload the image for every launch.
+   The dense model fits in 3,370,800 bytes of DDR per arena, the combined
+   size of its input and three heads.
 5. `--pin N` withholds N KiB before activation placement and packs whole
    weight, bias and activation-table records by descending read frequency,
    breaking ties by size. Unfilled space in that reservation stays unused.
