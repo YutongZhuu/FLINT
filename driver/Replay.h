@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <ctime>
 #include <future>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 
@@ -21,12 +22,14 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
   };
   infer(prepare(0), false); // exclude first launch and pinned parameter fill
   std::vector<std::vector<Detection>> reference(std::min(sources, runs));
+  // Use the shortest measured launch so a stall cannot schedule a long sleep.
+  double fastest = std::numeric_limits<double>::max();
   for (const std::string mode : {"serial", "ordered", "latest"}) {
     if (!period && mode == "latest") break; // on-demand input has no backlog
     const bool overlap = mode != "serial";
     const auto policy = overlap ? std::launch::async : std::launch::deferred;
     std::vector<double> ages;
-    unsigned queue = 0;
+    unsigned queue = 0, refreshed = 0;
     double prep = 0, batch = 0, decode = 0;
     const auto cpu = std::clock();
     const auto epoch = Clock::now();
@@ -36,29 +39,44 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
       double arrival, start, ready;
       Image image;
     };
-    auto take = [&](unsigned first) {
+    auto available = [&](double time, unsigned first) {
+      return unsigned(std::clamp(time / period, double(first), double(runs - 1)));
+    };
+    auto take = [&](unsigned first, unsigned wake) {
       if (period)
-        std::this_thread::sleep_until(epoch + std::chrono::milliseconds(int64_t(first) * period));
+        std::this_thread::sleep_until(epoch + std::chrono::milliseconds(int64_t(wake) * period));
       const double start = now();
-      const unsigned newest = period ? unsigned(std::clamp(start / period, double(first), double(runs - 1))) : first;
+      const unsigned newest = period ? available(start, first) : first;
       const unsigned id = mode == "latest" ? newest : first;
       auto image = prepare(id);
       return Frame{first, id, newest - first, period ? double(id) * period : start,
                    start, now(), std::move(image)};
     };
-    auto pending = std::async(policy, take, 0U);
+    auto pending = std::async(policy, take, 0U, 0U);
     std::future<void> output;
     while (pending.valid()) {
       auto frame = pending.get();
-      // Under overload a prepared frame can go stale during the previous
-      // launch. Refresh once at admission, without starving a slow resizer.
-      if (mode == "latest" && frame.first && frame.id + 1 < runs && now() >= frame.arrival + period)
-        frame = take(frame.first);
-      if (frame.id + 1 < runs)
-        pending = std::async(policy, take, frame.id + 1);
+      // With two arrivals per launch, an eager resize will be obsolete
+      // before admission. Time it for the next launch and only refresh
+      // if the prepared pixels still waited a full camera period.
+      const bool skipAhead = mode == "latest" && fastest >= 2 * period;
+      const double since = skipAhead ? frame.ready : frame.arrival;
+      if (mode == "latest" && frame.first && frame.id + 1 < runs && now() >= since + period) {
+        frame = take(frame.first, frame.first);
+        ++refreshed;
+      }
+      if (frame.id + 1 < runs) {
+        // Target the newest arrival by completion. Start earlier when
+        // the resize takes more than one camera period.
+        const auto next = frame.id + 1;
+        const double lead = std::max(0., frame.ready - frame.start - period);
+        const auto wake = skipAhead ? available(now() + fastest - lead, next) : next;
+        pending = std::async(policy, take, next, wake);
+      }
       const double submit = now();
       const auto *arena = infer(frame.image, overlap);
       const double completed = now();
+      fastest = std::min(fastest, completed - submit);
       // Release the previous mapping before it can be reused by the next launch.
       if (output.valid()) output.get();
       output = std::async(policy, [&, frame = std::move(frame), arena, submit, completed] {
@@ -94,10 +112,10 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
     const double total = now(), cpuPct = 1e5 * (std::clock() - cpu) / CLOCKS_PER_SEC / total;
     std::sort(ages.begin(), ages.end());
     const size_t n = ages.size();
-    std::fprintf(stderr, "FLINT_STREAM mode=%s period_ms=%u delivered=%zu dropped=%zu max_queue=%u "
+    std::fprintf(stderr, "FLINT_STREAM mode=%s period_ms=%u delivered=%zu dropped=%zu max_queue=%u resizes=%zu "
         "total_ms=%.3f fps=%.3f p50_ms=%.3f p95_ms=%.3f cpu_pct=%.2f "
         "prepare_ms=%.3f batch_ms=%.3f decode_ms=%.3f\n",
-        mode.c_str(), period, n, runs - n, queue, total, 1000 * n / total, ages[(n - 1) / 2],
+        mode.c_str(), period, n, runs - n, queue, n + refreshed, total, 1000 * n / total, ages[(n - 1) / 2],
         ages[(95 * n - 1) / 100], cpuPct, prep / n, batch / n, decode / n);
   }
   std::fprintf(stderr, "FLINT_VERIFY stage=stream status=pass frames=%u sources=%u\n", runs, sources);
