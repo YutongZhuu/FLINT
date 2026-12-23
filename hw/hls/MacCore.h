@@ -11,7 +11,7 @@
 
 #ifdef FLINT_MAC_TEST_IO
 extern "C" uint64_t mac_iterations, mac_stripes, mac_bubbles;
-extern "C" uint64_t mac_stages[5], mac_batches, mac_point_reads;
+extern "C" uint64_t mac_stages[5], mac_batches, mac_point_reads, mac_write_runs;
 #define COUNT_STAGE(stage) (++mac_stages[stage])
 #define COUNT_WORD(port) (++mac_words[port])
 #else
@@ -28,9 +28,7 @@ constexpr int M = FLINT_MAC_CHANNELS; // parallel output channels
 constexpr int P = 4; // adjacent pixels
 constexpr int R = 4; // reduction lanes
 constexpr int MaxWords = 16; // 64 pixels per stripe
-// A full stripe spans at most 64*16, 128*8 or 256*4 packed output words.
-constexpr int BatchStripes = 4;
-constexpr int BatchWords = BatchStripes * 64 * MaxWords;
+constexpr int BatchWords = 4096; // 16 KiB shared by all output channels
 constexpr int Filters = 8; // filters per program transfer and result link
 constexpr int Links = M / Filters;
 constexpr int WeightBanks = M == 32 ? 16 : 8;
@@ -108,7 +106,7 @@ using Results = hls::stream<Result>;
 struct Batch {
   int c, h, w, k, left, stride;
   int rowWords, stripe, step, depth, active, groups;
-  int x0, firstY, beginRow, endRow;
+  int x0, firstY, beginRow, endRow, stagePitch, stageOffset;
   int width(int x) const { return rowWords - x < stripe ? rowWords - x : stripe; }
 };
 
@@ -450,7 +448,7 @@ static void requantize(Results results[Links], uint32_t staged[BatchWords], Batc
       const int active = b.active - start < M ? b.active - start : M;
       // Pack directly into BRAM with a batch-local CHW pitch. No AXI
       // write or FIFO consumer is needed to let this process finish.
-      int dest = start * b.rowWords + x;
+      int dest = start * b.stagePitch + b.stageOffset + x;
       int lane = 0, word = 0;
     RequantLoop:
       for (int i = 0; i < active * words; ++i) {
@@ -470,7 +468,7 @@ static void requantize(Results results[Links], uint32_t staged[BatchWords], Batc
         if (++word == words) {
           word = 0;
           ++lane;
-          dest += b.rowWords;
+          dest += b.stagePitch;
         }
       }
     }
@@ -502,16 +500,19 @@ static void pipelineBatch(const uint32_t *arena, const uint32_t *sram,
 
 // Both writes start only after the pipeline returns. The full CHW plane
 // pitch can be much larger than the staging pitch. Keep each DDR channel
-// contiguous, up to 64 words per burst.
+// contiguous. AXI splits long runs into bursts of at most 64 words.
 static void commitDDR(const uint32_t staged[BatchWords], uint32_t *arena,
-    uint32_t start, int plane, int active, int words) {
+    uint32_t start, int plane, int active, int words, int pitch) {
 #pragma HLS INLINE off
+#ifdef FLINT_MAC_TEST_IO
+  mac_write_runs += active;
+#endif
   for (int c = 0; c < active; ++c) {
   StoreWords:
     for (int i = 0; i < words; ++i) {
 #pragma HLS PIPELINE II=1
-#pragma HLS LOOP_TRIPCOUNT min=1 max=64
-      arena[start + c * plane + i] = staged[c * words + i];
+#pragma HLS LOOP_TRIPCOUNT min=1 max=256
+      arena[start + c * plane + i] = staged[c * pitch + i];
       COUNT_WORD(3);
       COUNT_STAGE(3);
     }
@@ -634,25 +635,26 @@ OutputBlocks:
       }
     }
 
-    // A full batch holds at most 4 * 1024 packed words at any width.
-    // Subsequent batches on the same spatial row reuse the filled ring.
-    const int batchWidth = BatchStripes * stripe;
+    // Divide staging into equal power-of-two slices. A block with fewer
+    // filters can use more stripes without increasing the working set.
+    const int batchWidth = active <= 16 ? 256 : active <= 32 ? 128 : 4 * stripe;
     // The four line banks hold 8192 words. Keep whole stripes together
     // and preserve the direct streaming path for on-chip sources.
     const int span = c <= 128 ? 64 : c <= 256 ? 32 : 16;
     const int step = !point ? w / 4 : input.local() ? stripe : span;
     const uint32_t offset = output.word() + m0 * output_words;
-    int loaded = 0;
+    int loaded = 0, pending = 0;
     for (int y = 0; y < rows; ++y) {
       const int first = y * stride - (int)cmd.top;
       const int end = first + k < h ? first + k : h;
       for (int x0 = 0; x0 < row_words; x0 += batchWidth) {
         const int words = row_words - x0 < batchWidth ? row_words - x0 : batchWidth;
 #ifndef __SYNTHESIS__
-        assert(words * active <= BatchWords);
+        assert(pending + words <= batchWidth && batchWidth * active <= BatchWords);
 #endif
         const Batch b{c, h, w, k, (int)cmd.left, stride, words, stripe, step, depth,
-                      active, groups, x0, first, loaded, end};
+                      active, groups, x0, first, loaded, end,
+                      output.local() ? words : batchWidth, pending};
 #ifdef FLINT_MAC_TEST_IO
         ++mac_batches;
 #endif
@@ -660,10 +662,16 @@ OutputBlocks:
             weights, biases, lut, x_zero, w_zero, y_zero, silu, multiplier);
         loaded = end;
         const uint32_t start = offset + y * row_words + x0;
-        if (output.local())
+        if (output.local()) {
           commitLocal(staged, sram, start, output_words, active, words);
-        else
-          commitDDR(staged, arena, start, output_words, active, words);
+        } else if (y + 1 < rows && pending + words + row_words <= batchWidth) {
+          // A whole next row fits in every channel's staging slice.
+          pending += words;
+        } else {
+          commitDDR(staged, arena, start - pending, output_words, active,
+                    pending + words, batchWidth);
+          pending = 0;
+        }
       }
     }
   }

@@ -12,17 +12,18 @@ from .isa import Op, SRAM
 from .reference import Reference
 
 
-def batches(cmd, stripe):
-    """Yield words per output channel and fresh input words for up to four stripes."""
+def batches(cmd, pitch):
+    """Yield channel words, fresh input words and whether the DDR group drains."""
     rows = 1 if cmd.k == 1 else cmd.oh
     row_words = cmd.oh * cmd.ow // (4 * rows)
+    packed = max(1, pitch // row_words)
     loaded = 0
     for y in range(rows):
         end = min(cmd.h, y * cmd.stride - cmd.top + cmd.k)
-        for x in range(0, row_words, 4 * stripe):
-            words = min(4 * stripe, row_words - x)
+        for x in range(0, row_words, pitch):
+            words = min(pitch, row_words - x)
             loads = cmd.c * words if cmd.k == 1 else (end - loaded) * cmd.c * cmd.w // 4
-            yield words, loads
+            yield words, loads, (y + 1) % packed == 0 or y + 1 == rows
             loaded = end
 
 
@@ -35,7 +36,10 @@ def work(commands, channels):
         depth = cmd.c * cmd.k * cmd.k // 4
         for active, stripe, step in cmd.mac_blocks():
             groups = (active + channels - 1) // channels
-            for words, loads in batches(cmd, stripe):
+            pitch = 256 if active <= 16 else 128 if active <= 32 else 4 * stripe
+            for words, loads, commit in batches(cmd, pitch):
+                if commit and not cmd.dst & SRAM:
+                    counts["write_runs"] += active
                 full, tail = divmod(words, stripe)
                 stripes = full + bool(tail)
                 bubbles = depth * max(0, 4 - tail * groups) if tail else 0

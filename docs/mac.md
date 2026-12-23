@@ -51,11 +51,12 @@ The pipeline reads the DDR arena and SRAM while the requantizer writes
 to staging RAM. Keeping output writes outside the dataflow region lets
 all four processes finish independently of AXI write responses.
 
-Each batch covers up to four stripes of one output row. For 1×1 layers
-the row spans the flattened plane. At most 1,024 words per stripe across
-all active channels fit in the 16 KiB staging buffer. Once the pipeline
-returns, `commitDDR` writes up to 64 contiguous words per channel or
-`commitLocal` copies the batch into SRAM. Both use the full output plane
+Each batch covers part or all of one output row. For 1×1 layers the row
+spans the flattened plane. The 16 KiB staging buffer gives each channel
+256, 128, 64, 32 or 16 words for blocks of up to 16, 32, 64, 128 or 256
+filters respectively. `commitLocal` copies each batch directly to SRAM.
+For DDR, complete rows accumulate while another row fits. `commitDDR`
+writes only the valid words per channel, using the full output plane
 pitch for the destination. The spatial [ring buffer persists between batches](https://docs.amd.com/r/2024.2-English/ug1399-vitis-hls/Statics)
 so later batches on the same row consume no new input words. The
 [command checks](../hw/hls/Npu.h) reject overlapping tensors.
@@ -83,9 +84,11 @@ For each batch it takes the maximum of the four stages' issue counts
 and adds one cycle per word committed to DDR or SRAM. Preparation includes
 line fills, spatial gathers and pointwise replay. The drain includes receiving and converting
 sums. For the untiled frame the kernel reads 4,761,600 activation words,
-produces 3,027,200 windows and stages 3,492,300 output words across 2,693
-batches. At 200 MHz the model allows 14.13 ms for 2,826,700 DDR writes
-and 3.33 ms for 665,600 SRAM writes. Staging adds no external transfers.
+produces 3,027,200 windows and stages 3,492,300 output words across 2,014
+batches. At 200 MHz the model allows 14.13 ms for 2,826,700 DDR words
+and 3.33 ms for 665,600 SRAM words. The DDR writes use 58,892 contiguous
+loops (`write_runs`), down from 109,180. The AXI port can split a loop
+at a 4 KiB boundary or after 64 words.
 
 | Channels | Useful lanes during issue | MAC alone at 200 MHz | Ideal convolution pipeline at 200 MHz |
 | ---: | ---: | ---: | ---: |

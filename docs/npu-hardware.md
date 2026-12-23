@@ -83,9 +83,10 @@ memory path without convolution. If the minimal case passes, run
 | 4 | `results` | 48 packets per 32-entry result FIFO, 528 output words |
 | 5 | `codes` | Four stripes staged together, 64 words committed per DDR channel |
 | 6 | `local` | Small 1×1 with SRAM load, commit and store |
-| 7 | `stem-ddr` | Cropped 6×6 stem with 640-pixel input rows in DDR, two commits |
-| 8 | `stem-sram` | Same stem in SRAM, second batch reuses the line buffer |
-| 9 | `original` | First transaction of the original test, three full DDR batches and a short tail |
+| 7 | `stem-ddr` | Cropped 6×6 stem with 640-pixel input rows, 80-word DDR writes |
+| 8 | `stem-sram` | Same stem with packed SRAM writeback |
+| 9 | `rows` | Four staged 3×3 output rows in one DDR commit, then a single-row tail |
+| 10 | `original` | First transaction of the original test, three full DDR batches and a short tail |
 
 Total traffic can exceed FIFO capacity as the consumer drains it. Check
 actual occupancy and blocked reads or writes. Use the simulator's completed
