@@ -13,6 +13,8 @@ import uuid
 firmware = Path("/lib/firmware/xilinx/flint")
 tree = Path("/sys/firmware/devicetree/base")
 drm = Path("/sys/class/drm")
+overlays = Path("/sys/kernel/config/device-tree/overlays")
+manager = Path("/sys/class/fpga_manager/fpga0/state")
 
 
 def output(*args, **kwargs):
@@ -22,18 +24,25 @@ def output(*args, **kwargs):
 def active_app():
     try:
         apps = output("xmutil", "listapps", stderr=subprocess.STDOUT)
-    except subprocess.CalledProcessError:
-        apps = output("sudo", "-n", "xmutil", "listapps")
-    active = [row[0] for row in map(str.split, apps.splitlines())
-              if row and row[-1].rstrip(",") == "0"]
-    if active != ["flint"]:
-        raise ValueError(f"expected flint in slot 0, found {active or 'no active app'}")
-    state = Path("/sys/class/fpga_manager/fpga0/state")
-    if state.exists():
-        status = state.read_text().strip()
+    except (OSError, subprocess.CalledProcessError):
+        # Some xmutil releases require root even for listapps. libdfx writes
+        # the overlay filename and the kernel reports its application status.
+        paths = [path for path in overlays.glob("*/path")
+                 if path.read_text().strip() in ("flint.dtbo", "xilinx/flint/flint.dtbo")]
+        if len(paths) != 1 or paths[0].with_name("status").read_text().strip() != "applied":
+            raise ValueError("xmutil unavailable and no unique applied flint.dtbo in configfs")
+        detail = "flint.dtbo applied in configfs"
+    else:
+        active = [row[0] for row in map(str.split, apps.splitlines())
+                  if row and row[-1].rstrip(",") == "0"]
+        if active != ["flint"]:
+            raise ValueError(f"expected flint in slot 0, found {active or 'no active app'}")
+        detail = "flint active in slot 0"
+    if manager.exists():
+        status = manager.read_text().strip()
         if status != "operating":
             raise ValueError(f"FPGA manager reports {status}")
-    return "flint active in slot 0"
+    return detail
 
 
 def xrt():
@@ -140,19 +149,20 @@ def libraries():
     return "board XRT library present"
 
 
-system = os.uname()
-print(f"FLINT_BOARD host={system.nodename} kernel={system.release} arch={system.machine} "
-      f"disk_free_bytes={shutil.disk_usage(Path.home()).free}")
-for line in Path("/proc/meminfo").read_text().splitlines():
-    if line.startswith(("MemAvailable:", "CmaFree:")):
-        key = "available" if line.startswith("MemAvailable:") else "cma_free"
-        print(f"FLINT_BOARD_MEMORY kind={key} size_bytes={int(line.split()[1]) * 1024}")
-failed = False
-for label, check in [("fpga", active_app), ("xrt", xrt), ("firmware", bundle),
-                     ("overlay", live_overlay), ("runtime", libraries)]:
-    try:
-        print(f"FLINT_VERIFY stage=health check={label} status=pass detail={quote(check())}")
-    except (OSError, ValueError, IndexError, struct.error, subprocess.SubprocessError) as error:
-        print(f"FLINT_ERROR stage=health check={label} {error}", file=sys.stderr)
-        failed = True
-raise SystemExit(int(failed))
+if __name__ == "__main__":
+    system = os.uname()
+    print(f"FLINT_BOARD host={system.nodename} kernel={system.release} arch={system.machine} "
+          f"disk_free_bytes={shutil.disk_usage(Path.home()).free}")
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith(("MemAvailable:", "CmaFree:")):
+            key = "available" if line.startswith("MemAvailable:") else "cma_free"
+            print(f"FLINT_BOARD_MEMORY kind={key} size_bytes={int(line.split()[1]) * 1024}")
+    failed = False
+    for label, check in [("fpga", active_app), ("xrt", xrt), ("firmware", bundle),
+                         ("overlay", live_overlay), ("runtime", libraries)]:
+        try:
+            print(f"FLINT_VERIFY stage=health check={label} status=pass detail={quote(check())}")
+        except (OSError, ValueError, IndexError, struct.error, subprocess.SubprocessError) as error:
+            print(f"FLINT_ERROR stage=health check={label} {error}", file=sys.stderr)
+            failed = True
+    raise SystemExit(int(failed))
