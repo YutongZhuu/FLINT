@@ -34,15 +34,17 @@ See `make help` for the full list.
 
 The [200 MHz single-CU build](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
 passed both board probes and reached 5.399 FPS with the default untiled
-schedule. This measures prepared INT8 input through dense head readback.
+schedule. That run used the earlier INT8 weights and measured prepared
+INT8 input through dense head readback.
 
 Complete the [one-time setup](docs/workflow.md#one-time-setup).
 Trusted board administrators can optionally run
 [`make hls-deploy-setup`](docs/workflow.md#optional-passwordless-firmware-deployment)
 to enable passwordless firmware deployment.
 
-Build firmware and host software, then check two frames and print
-sample detections. **Deployment interrupts
+The commands below use the default 100 MHz clock. To reproduce the
+[200 MHz configuration](docs/npu-hardware.md#verified-kv260-configuration),
+replace the first line with its build command. **Deployment interrupts
 anyone using the FPGA.**
 
 ```sh

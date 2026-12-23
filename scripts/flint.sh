@@ -120,7 +120,7 @@ case "$action" in
       printf 'export %s=%q\n' "$name" "${!name:-}"
     done > "$tmp/vitis.env"
 
-    # Keep the link request separate so vitis.env also matches pre-retry builds.
+    # The implementation strategy can change without recompiling the kernel.
     printf '%s %s\n' "$action" "$strategy" > "$tmp/link.request"
     tar -czf "$tmp/sources.tar.gz" "${sources[@]}" -C "$tmp" vitis.env link.request
     # The detached process inherits the lock until the build exits.
