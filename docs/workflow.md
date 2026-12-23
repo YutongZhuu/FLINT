@@ -14,8 +14,9 @@ Set `VITIS_HOST` and `KV260_HOST` to SSH aliases or `user@host` in
 [.env](../.env.example). Keep SSH keys and jump hosts in `~/.ssh/config`.
 Values in `.env` take precedence over exported variables.
 
-- **Mac** — Install Make, Bash, Clang, LLD and Python 3.9–3.12 with venv and pip.
-  Follow the [MLIR compiler setup](compiler.md) and run `make sysroot-jammy`.
+- **Mac** — Install Make, Bash, Clang and Python 3.9–3.12 with venv and pip.
+  The [MLIR compiler setup](compiler.md) includes LLD. For a custom
+  linker set `LLD` to its path. Run `make sysroot-jammy` for deployment.
   Copy the board's XRT headers and Arm libraries
   to `toolchains/kv260-xrt-2.13.0/` or set `AARCH64_XRT_ROOT`. Include
   `include/xrt/xrt_bo.h` (or `include/xrt/xrt/xrt_bo.h`) and
@@ -276,5 +277,6 @@ deploy the image. For a short device trace use `VITIS_PROFILE=trace` and
 long run. Inspect `profile/` inside the result directory. Use an
 uninstrumented image for throughput measurements.
 
-`make clean` removes build outputs and preserves the sysroot, package
-cache and Python environment.
+`make clean` removes build outputs including the isolated `arm-check`
+sysroot. It preserves the deployment sysroot, its package cache and the
+Python environment.

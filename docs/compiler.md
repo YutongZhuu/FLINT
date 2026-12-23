@@ -16,7 +16,7 @@ make -j4 compiler
 build/flint-compile models/yolov5n-int8.onnx --out build/example --emit-mlir
 ```
 
-[Setup](../compiler/setup.sh) installs LLVM and MLIR 20.1.8 and libonnx
+[Setup](../compiler/setup.sh) installs LLVM, MLIR and LLD 20.1.8 and libonnx
 1.24.0 from conda-forge into `toolchains/mlir`. It extracts the official
 ONNX Runtime 1.19.2 release into `toolchains/onnxruntime`. Both directories
 are local to this checkout and survive `make clean`. The first setup needs

@@ -65,7 +65,7 @@ case "$action" in
     done
     exit 0
     ;;
-  sysroot-jammy) exec ./scripts/mac/fetch_sysroot.sh ;;
+  sysroot-jammy) exec python3 scripts/mac/fetch_sysroot.py ;;
   hls-deploy-setup)
     require KV260_HOST
     # Keep the terminal for sudo. Send trusted setup code from this checkout
