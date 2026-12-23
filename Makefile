@@ -10,7 +10,7 @@ compiler:
 
 workflow := hls-build hls-relink hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
 inference := run-local run probe benchmark profile
-.PHONY: help build test simulate sim-sweep profile-suite mac-profile hls-cosim $(inference) $(workflow)
+.PHONY: help build test simulate sim-sweep profile-suite tile-suite mac-profile hls-cosim $(inference) $(workflow)
 
 help:
 	@printf '%s\n' \
@@ -38,12 +38,13 @@ help:
 	  'make benchmark       Time warm frames (WARMUP=1 RUNS=10 ASYNC=0)' \
 	  'make profile         Benchmark with XRT profiling and fetch results' \
 	  'make profile-suite   Compare KV260 schedules and write build/profile-comment.md' \
+	  'make tile-suite      Time all 16 tile combinations on one KV260 CU' \
 	  'make clean           Remove local outputs and keep the sysroot'
 
 $(workflow):
 	@./scripts/flint.sh $@
 
-build run-local test simulate sim-sweep profile-suite mac-profile: compiler
+build run-local test simulate sim-sweep profile-suite tile-suite mac-profile: compiler
 ifneq ($(strip $(SIM_ARGS)),)
 run probe benchmark profile: compiler
 endif
@@ -76,6 +77,9 @@ mac-profile: build/bus-input.bin
 
 profile-suite: .venv/.requirements
 	@.venv/bin/python -m scripts.profile_suite
+
+tile-suite: build/bus-input.bin
+	@.venv/bin/python -m scripts.tile_suite
 
 kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h tests/npu/native/hls_stream.h
 native_flags := -Itests/npu/native -O3 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-label

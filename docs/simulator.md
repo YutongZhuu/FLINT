@@ -132,6 +132,26 @@ one or more `flint_isa.conv` instructions. Run
    Pinning follows tile selection. The search is heuristic and does not
    explore every possible placement or tile grouping.
 
+### Compare tile pairs
+
+`--tile-mask N` keeps a subset of the pairs in an unmasked `plan.json`.
+Bit 0 selects the first pair. For example,
+`make simulate SIM_ARGS='--rows 64 --tile-mask 5'` keeps pairs 1 and 3.
+DDR placement runs again with those intermediates removed. Disabled pairs
+cannot be replaced by overlapping candidates.
+
+After `make build`, run `make tile-suite` on a free KV260. One SSH session
+times all 16 masks at 256 KiB with row limits of 64 and 8, then repeats
+in reverse order. Each trial uses CU 1 and verifies all raw heads against
+the same ONNX-checked sample. `tiles.csv` records each trial’s p50/p95,
+halo MACs, parameter bytes and mean contiguous tile DMA length in words.
+Physical AXI bursts can be shorter.
+
+The suite selects pairs that lower mean p50 at 64 rows and evaluates that
+fixed mask at 8 rows. `gap_ms` compares it with the fastest measured mask.
+`beats_controls=1` requires its slower repeat to beat both repeats of the
+untiled and minimum-byte plans. The suite leaves compiler defaults unchanged.
+
 ## Binary format v1
 
 The [assembler](../compiler/Emit.cpp) and [decoder](../scripts/npu/isa.py) use little-endian

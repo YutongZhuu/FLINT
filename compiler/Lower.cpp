@@ -258,6 +258,7 @@ struct Planner {
   }
 
   void chooseTiles() {
+    uint64_t mask = opts.tileMask.value_or(0);
     for (unsigned i = 0; opts.rows && i + 1 < layers.size(); ++i) {
       auto *producer = layers[i], *consumer = layers[i + 1];
       auto x = producer->getResult(0);
@@ -273,10 +274,15 @@ struct Planner {
           best = gap;
       auto trial = tilePair(a, b, best, opts.rows);
       if (!trial.empty() && cost(trial) < cost({a, b})) {
-        pairs[i] = best;
+        // Consume both layers even if this pair is disabled. Otherwise
+        // the consumer could become a substitute producer in the next pair.
+        if (!opts.tileMask || (mask & 1))
+          pairs[i] = best;
+        mask >>= 1;
         ++i;
       }
     }
+    require(!mask, "tile mask selects an unavailable pair");
   }
 
   unsigned bindDDR() {

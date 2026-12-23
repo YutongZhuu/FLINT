@@ -33,6 +33,18 @@ compile_bundle() {
     sed '/^FLINT_OUTPUT stage=compile /d'
 }
 
+run_board() {
+  printf '%s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" > "$tmp/request"
+  tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
+    -C "$PWD/build/kv260" npu_runner "$@" -C "$tmp" request |
+    ssh -- "$KV260_HOST" 'set -e
+      work=$(mktemp -d)
+      trap "rm -rf \"$work\"" EXIT
+      cd "$work"
+      tar -xzf -
+      bash run.sh' | tar -xzf - -C "$result"
+}
+
 action=$1
 shift
 case "$action" in
@@ -89,7 +101,7 @@ FLINT_SETUP"
     [[ $strategy =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || fail 2 "Invalid Vivado implementation strategy."
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
-  hls-deploy|probe|run|benchmark|profile) require KV260_HOST ;;
+  hls-deploy|probe|run|benchmark|profile|tile-suite) require KV260_HOST ;;
   *) fail 2 "Unknown action. See make help." ;;
 esac
 
@@ -205,7 +217,7 @@ case "$action" in
     mv "$tmp/runtime" build/kv260
     echo "FLINT_OUTPUT stage=build path=build/kv260"
     ;;
-  run-local|probe|run|benchmark|profile)
+  run-local|probe|run|benchmark|profile|tile-suite)
     [[ ${CPU:-0} == 0 ]] || fail 2 "Use make run-local for native inference."
     warmup=${WARMUP:-1}
     runs=${RUNS:-10}
@@ -222,13 +234,17 @@ case "$action" in
     if [[ $action != run-local && ! -x $bundle/npu_runner ]]; then
       fail 2 "Run make build to compile the program and Arm runner."
     fi
+    result=$(mktemp -d "$PWD/build/run.XXXXXX")
+    printf 'FLINT_OUTPUT stage=%s path=%q\n' "$action" "$result"
+    if [[ $action == tile-suite ]]; then
+      run_board -C "$1" plans order images.i8 expected.i8
+      exit 0
+    fi
     # An explicit schedule overrides the compiled program just for this run.
     if [[ $action == run-local || $# -gt 0 ]]; then
       bundle="$tmp/program"
       compile_bundle "$bundle" "$@"
     fi
-    result=$(mktemp -d "$PWD/build/run.XXXXXX")
-    printf 'FLINT_OUTPUT stage=%s path=%q\n' "$action" "$result"
     cp "$bundle"/{program.flint,commands.txt,plan.json,traffic.csv} "$result/"
     image=${IMAGE:-samples/bus.jpg}
     .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$result/input.bin"
@@ -239,15 +255,7 @@ case "$action" in
       runner=$PWD/build/npu/runner
       (cd "$result" && "$runner" native program.flint images.i8 512 1 run) 2>&1 | tee "$result/run.log" >&2
     else
-      printf '%s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" > "$tmp/request"
-      tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
-        -C "$PWD/build/kv260" npu_runner -C "$result" program.flint images.i8 -C "$tmp" request |
-        ssh -- "$KV260_HOST" 'set -e
-          work=$(mktemp -d)
-          trap "rm -rf \"$work\"" EXIT
-          cd "$work"
-          tar -xzf -
-          bash run.sh' | tar -xzf - -C "$result"
+      run_board -C "$result" program.flint images.i8
     fi
     if [[ $action == benchmark || $action == profile ]]; then
       batches=$(( (runs + workers - 1) / workers ))

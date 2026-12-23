@@ -72,8 +72,9 @@ def load_model(path):
 
 
 def print_plan(args, stats):
+    mask = "" if args.tile_mask is None else f" tile_mask={args.tile_mask}"
     print(f"FLINT_PLAN sram_kib={args.kib} pin_kib={args.pin} order={args.order} policy={args.policy} "
-          f"rows={args.rows} copy={int(args.copy)} commands={stats['commands']} "
+          f"rows={args.rows}{mask} copy={int(args.copy)} commands={stats['commands']} "
           f"pairs={stats['pairs']} tiles={stats['tiles']}")
     print(f"FLINT_COMPUTE macs={stats['macs']} extra_macs={stats['extra_macs']} "
           f"useful_mac_per_byte={stats['useful_mac_per_byte']:.3f}")
@@ -92,7 +93,7 @@ def compile_program(args):
     from .reference import Reference
     model, graph = load_model(args.model)
     plan = compile_graph(graph, args.kib, args.rows, args.order, not args.copy, args.policy,
-                         pin=args.pin, emit_dir=args.out if args.emit_mlir else None)
+                         pin=args.pin, emit_dir=args.out if args.emit_mlir else None, tile_mask=args.tile_mask)
     data, stats = save(plan, args.out)
     print_plan(args, stats)
     if args.host:
@@ -171,6 +172,7 @@ def main():
     build.add_argument("--kib", type=nonnegative, default=256, help="shared SRAM per worker in KiB")
     build.add_argument("--pin", type=nonnegative, default=0, help="KiB reserved for convolution constants")
     build.add_argument("--rows", type=nonnegative, default=64, help="maximum tile height, 0 disables tiling")
+    build.add_argument("--tile-mask", type=nonnegative, help="keep selected tile pairs, bit 0 for the first")
     build.add_argument("--order", choices=["graph", "chain"], default="graph")
     build.add_argument("--policy", choices=["first", "reuse"], default="first")
     build.add_argument("--emit-mlir", action="store_true", help="write logical and ISA MLIR modules")
