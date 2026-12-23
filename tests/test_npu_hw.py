@@ -4,11 +4,13 @@ from itertools import product
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
 import onnx
+from PIL import Image
 
 from native_engine import BUILD, Engine
 from scripts.npu import host, machine
@@ -16,6 +18,8 @@ from scripts.npu.isa import CONV_PARAMS, SRAM, Buffer, Command, Op, Program
 from scripts.npu.lower import lower
 from scripts.npu.reference import Reference
 from scripts.npu.schedule import schedule
+from scripts.yolo.postprocess_yolo import detections
+from scripts.yolo.preprocess_yolo import geometry, letterbox
 
 
 class TestHardware(unittest.TestCase):
@@ -191,6 +195,44 @@ class TestHardware(unittest.TestCase):
             self.assertEqual(status[:3], (6, 0, p.resident))
             e.check(p, image, result, tag=40)
 
+    def test_detector(self):
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            host.export(self.model, self.graph, folder)
+            decoder = host.load(folder / "decode.onnx")
+            quantizer = host.load(folder / "quantize.onnx")
+            # All objectness codes, equal scores around the threshold,
+            # overlapping candidates and ties for the best class.
+            synthetic = [np.full_like(head, -128) for head in self.heads]
+            for head in synthetic:
+                planes = head.reshape(3, 85, -1)
+                planes[:, :4] = 48
+                planes[:, 4, :256] = np.arange(-128, 128, dtype=np.int8)
+                planes[:, 5:7, :256] = 127
+            synthetic[0].reshape(255, -1)[4:6, 300:325] = 71
+            for w, h, heads, threshold in [
+                    (810, 1080, self.heads, .25), (321, 123, synthetic, .25),
+                    (987, 645, synthetic, np.nextafter(np.float32(.25), np.float32(1))),
+                    (640, 640, self.heads, 1)]:
+                with self.subTest(width=w, height=h, threshold=threshold):
+                    rgb = np.random.default_rng(w).integers(0, 256, (h, w, 3), np.uint8)
+                    path = folder / "frame.ppm"
+                    image = Image.fromarray(rgb)
+                    image.save(path)
+                    codes, = quantizer.run(None, {quantizer.get_inputs()[0].name: letterbox(image)})
+                    data = subprocess.check_output([BUILD / "detector", folder / "detector.bin",
+                                                    path, str(threshold)],
+                                                   input=b"".join(x.tobytes() for x in heads))
+                    np.testing.assert_array_equal(np.frombuffer(data, np.int8, codes.size), codes.ravel())
+                    feeds = {i.name: x[None] for i, x in zip(decoder.get_inputs(), heads)}
+                    prediction, = decoder.run(None, feeds)
+                    labels, scores, boxes = detections(prediction, threshold)
+                    _, _, left, top, scale = geometry(w, h)
+                    boxes[:, ::2] = np.clip((boxes[:, ::2] - left) / scale, 0, w)
+                    boxes[:, 1::2] = np.clip((boxes[:, 1::2] - top) / scale, 0, h)
+                    actual = np.frombuffer(data[self.image.size:], np.float32).reshape(-1, 6)
+                    np.testing.assert_array_equal(actual, np.column_stack((labels, scores, boxes)))
+
     def test_runner(self):
         with TemporaryDirectory() as d:
             folder = Path(d)
@@ -214,27 +256,37 @@ class TestHardware(unittest.TestCase):
             self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
             self.assertEqual((folder / "heads.i8").read_bytes(),
                              b"".join(y.tobytes() for y in (*self.heads, *self.expected)))
-            # Normal inference only uses the saved input and output subgraphs.
+            # Inference consumes original RGB, then reads mapped INT8 heads in place.
+            reference = subprocess.check_output([sys.executable, "scripts/yolo/postprocess_yolo.py",
+                                                  "samples/bus.jpg", folder / "output.bin"], text=True)
+            (folder / "heads.i8").unlink()
+            with Image.open("samples/bus.jpg") as image:
+                image.save(folder / "input.ppm")
+            detect = args[:3] + ["input.ppm", "512", "1", "run", "detector.bin"]
+            result = subprocess.run(detect, cwd=d, check=True, capture_output=True, text=True)
+            self.assertIn(reference, result.stderr)
+            self.assertIn("FLINT_FRAME width=810 height=1080", result.stderr)
+            self.assertFalse((folder / "heads.i8").exists())
+            (folder / "input.ppm").write_bytes(b"P6\n640 640\n255\n")
+            self.assertIn(b"truncated PPM", subprocess.run(detect, cwd=d, capture_output=True).stderr)
+            # The benchmark retains full head readback for comparison with the probe.
             (folder / "reference.onnx").unlink()
             host.prepare(folder, folder, probe=False)
-            for tail in (["run"], ["benchmark", "0", "3", "2"], ["benchmark", "1", "1", "1"]):
+            for tail in (["benchmark", "0", "3", "2"], ["benchmark", "1", "1", "1"]):
                 result = subprocess.run(args[:-1] + tail, cwd=d, check=True, capture_output=True, text=True)
                 self.assertEqual(result.stdout, "")
                 lines = result.stderr.splitlines()
                 self.assertTrue(all(line.startswith("FLINT_") for line in lines))
                 bench = [line for line in lines if line.startswith("FLINT_BENCHMARK ")]
-                if tail[0] == "benchmark":
-                    warmup, runs, workers = map(int, tail[1:])
-                    batches = (runs + workers - 1) // workers
-                    self.assertEqual(len(bench), 1)
-                    self.assertTrue(bench[0].startswith(f"FLINT_BENCHMARK runs={runs} warmup={warmup} "
-                                                       f"inflight={workers} batches={batches} "))
-                    stats = dict(field.split("=") for field in bench[0].split()[1:])
-                    self.assertGreater(float(stats["batch_p50_ms"]), 0)
-                    self.assertGreaterEqual(float(stats["batch_p95_ms"]), float(stats["batch_p50_ms"]))
-                    self.assertAlmostEqual(float(stats["fps"]), 1000 * runs / float(stats["total_ms"]), delta=.001)
-                else:
-                    self.assertFalse(bench)
+                warmup, runs, workers = map(int, tail[1:])
+                batches = (runs + workers - 1) // workers
+                self.assertEqual(len(bench), 1)
+                self.assertTrue(bench[0].startswith(f"FLINT_BENCHMARK runs={runs} warmup={warmup} "
+                                                   f"inflight={workers} batches={batches} "))
+                stats = dict(field.split("=") for field in bench[0].split()[1:])
+                self.assertGreater(float(stats["batch_p50_ms"]), 0)
+                self.assertGreaterEqual(float(stats["batch_p95_ms"]), float(stats["batch_p50_ms"]))
+                self.assertAlmostEqual(float(stats["fps"]), 1000 * runs / float(stats["total_ms"]), delta=.001)
                 host.finish(folder, folder, probe=False)
                 self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
             for tail in (["probe"], ["benchmark", "0", "0", "1"], ["benchmark", "1", "1", "2"]):

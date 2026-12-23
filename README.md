@@ -3,8 +3,9 @@
 FLINT compiles quantized YOLOv5n into a program for the Kria KV260.
 Each FPGA compute unit runs one frame per launch, from an INT8 image to
 three raw detection heads. The compiler plans activation lifetimes, SRAM
-placement, tiling and optional weight residency. The Mac quantizes the
-input, decodes the heads and prints detections.
+placement, tiling and optional weight residency. The KV260 Arm CPU
+resizes and quantizes RGB images, then decodes and filters detections
+directly from the FPGA's output buffers.
 
 ## Run locally
 
@@ -38,8 +39,8 @@ make hls-deploy health probe run
 make benchmark ASYNC=1
 ```
 
-The HLS source has native coverage. Synthesis, fit, timing and board
-execution still need verification.
+The [single-CU kernel](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
+has run on a KV260. The on-board detector still needs hardware verification.
 
 - [Build and run](docs/workflow.md) explains deployment, benchmarking and profiling.
 - [Compilation and inference](docs/build.md) describes the program and host artifacts.

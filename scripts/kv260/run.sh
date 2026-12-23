@@ -8,9 +8,12 @@ read -r mode abi kib cus < "$fw/build-info"
   { echo "FLINT_ERROR stage=runner Expected FLNT v1 firmware. Build and deploy it first." >&2; exit 2; }
 unset XCL_EMULATION_MODE XRT_INI_PATH
 read -r action warmup runs workers < request
-command=("$runtime/npu_runner" "$fw/flint.xclbin" "$runtime/program.flint" "$runtime/images.i8" "$kib" "$cus")
+input=images.i8
+if [[ $action == run ]]; then input=input.ppm; fi
+command=("$runtime/npu_runner" "$fw/flint.xclbin" "$runtime/program.flint" "$runtime/$input" "$kib" "$cus")
 case "$action" in
-  run|probe) command+=("$action") ;;
+  run) command+=(run "$runtime/detector.bin") ;;
+  probe) command+=(probe) ;;
   benchmark|profile)
     [[ $workers -le $cus ]] || { echo "FLINT_ERROR stage=runner ASYNC=1 requires two CUs." >&2; exit 2; }
     command+=(benchmark "$warmup" "$runs" "$workers")
@@ -34,7 +37,7 @@ if [[ $action == profile ]]; then
   mkdir profile
   cd profile
 fi
-"${command[@]}" 2>&1 | tee "$runtime/results/run.log" >&2
+"${command[@]}" 2>&1 | tee "$runtime/results/run.log" | sed '/^FLINT_DETECTION/d' >&2
 if [[ $action == profile ]]; then
   mv heads.i8 ..
   [[ -s xrt.run_summary && ( -s summary.csv || -s profile_summary.csv ) ]] ||

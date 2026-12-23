@@ -36,7 +36,7 @@ run-local: build/npu/runner
 build $(inference): .venv/.onnxruntime
 	@./scripts/flint.sh $@ $(SIM_ARGS)
 
-test: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so build/npu/runner
+test: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so build/npu/runner build/npu/detector
 	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 
 simulate: build/bus-input.bin .venv/.onnxruntime
@@ -61,9 +61,14 @@ build/npu/second.o: $(kernel) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -std=c++14 $(native_flags) -DFLINT_NPU_KIB=512 -Dflint_npu=fake_npu_2 -c $< -o $@
 
-build/npu/runner: driver/npu_runner.cpp $(kernel) build/npu/second.o $(wildcard tests/npu/native/xrt/*.h)
-	$(CXX) -std=c++17 $(native_flags) -DFLINT_NPU_KIB=512 -Ihw/hls -Itests/npu/native \
-		$< hw/hls/Npu.cpp build/npu/second.o -o $@
+host_flags := -std=c++17 $(native_flags) -ffp-contract=off -Ihw/hls -Idriver
+build/npu/detector: tests/npu/detector.cpp driver/Detector.cpp driver/Detector.h hw/hls/Npu.h
+	@mkdir -p $(@D)
+	$(CXX) $(host_flags) $< driver/Detector.cpp -o $@
+
+build/npu/runner: driver/npu_runner.cpp driver/Detector.cpp driver/Detector.h $(kernel) build/npu/second.o $(wildcard tests/npu/native/xrt/*.h)
+	$(CXX) $(host_flags) -DFLINT_NPU_KIB=512 -Itests/npu/native \
+		$< driver/Detector.cpp hw/hls/Npu.cpp build/npu/second.o -o $@
 
 .venv/.onnxruntime: .venv/.requirements
 	.venv/bin/python -m pip install --quiet onnxruntime

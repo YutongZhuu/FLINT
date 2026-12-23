@@ -6,9 +6,8 @@ compute unit (CU) executes its stream in order and has its own activation
 arena in DDR and its own on-chip SRAM. Two CUs can run independent frames
 from the same immutable program buffer.
 
-**Validation status** — The HLS C++ source and runner have been exercised
-natively. Synthesis, timing, resource fit, the real XRT build and board
-execution still need verification.
+The [one-CU build at 200 MHz](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
+passed the dense probe. The new Arm detector has native coverage.
 
 ## Run without Xilinx tools
 
@@ -91,7 +90,9 @@ following XRT buffer ranges, even on a cold SRAM fill.
 | Device to host | Three raw INT8 detection heads | 2,142,000 |
 | Device to host | Completion record | 16 |
 
-The host requests 3,370,816 bytes per frame including status. The default
+The host synchronizes 3,370,816 bytes per frame including status.
+The detector reads mapped output buffers after synchronization. Probe and
+benchmark runs copy all three heads into host memory. The default
 200 commands include 118 tiled or whole convolution calls for 60 logical
 layers. The native kernel requested 14,673,920 activation bytes from DDR,
 wrote 10,692,400 and read 2,208,548 constant bytes. Adding 12,800 command
@@ -140,7 +141,7 @@ reads before writes and incomplete outputs. This is a trusted compiler
 interface. Other launchers must also check dataflow before submission.
 The current executor supports up to 16 outputs, word-aligned planes,
 the existing MAC shape limits, and widths divisible by four up to 1024
-for pooling and resize. The runner caps each input file and the DDR
+for pooling and resize. The runner caps each FLNT or INT8 file and the DDR
 arena at 256 MiB.
 
 | Status word | Meaning |

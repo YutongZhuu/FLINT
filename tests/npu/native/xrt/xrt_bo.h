@@ -13,6 +13,7 @@ struct bo {
   bo(device &, size_t bytes, int) : host(bytes / 4), fpga(bytes / 4) {
     assert(bytes % 4 == 0);
   }
+  template<class T> T map() { return reinterpret_cast<T>(host.data()); }
   void write(const void *src, size_t n, size_t off) {
     assert(off + n <= host.size() * 4);
     std::memcpy(reinterpret_cast<uint8_t *>(host.data()) + off, src, n);
