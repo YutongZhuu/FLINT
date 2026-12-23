@@ -1,6 +1,7 @@
 #pragma once
 #include "Npu.h"
 #include "xrt/xrt_bo.h"
+#include <stdexcept>
 #include <string>
 
 #ifdef FLINT_MOCK_DUAL
@@ -30,6 +31,8 @@ struct kernel {
   int group_id(int i) const { return i; }
   run operator()(bo &program, bo &arena, bo &status, uint32_t bytes,
       uint32_t capacity, uint64_t tag) {
+    if (std::getenv("FLINT_MOCK_NO_LAUNCH"))
+      throw std::runtime_error("unexpected mock XRT launch");
     assert((bytes + 31) / 32 * 32 == 4 * program.fpga.size() && capacity == 4 * arena.fpga.size());
     for (size_t i = bytes / 4; i < program.fpga.size(); ++i)
       assert(program.fpga[i] == 0);

@@ -118,14 +118,40 @@ class TestWorkflow(unittest.TestCase):
             b"FLINT_DETECTIONS count=1\n"
             b"FLINT_DETECTION class_id=9 label='traffic light' score=0.92 box_xyxy=1.1,2.7,5.0,8.1\n"
             b"FLINT_DETECTIONS count=0\nFLINT_DETECTIONS count=1\n"))
-        self.assertIs(camera.detect(cv, runner, frame), frame)
+        self.assertIs(camera.detect(cv, runner, frame, b"F")[0], frame)
         cv.imencode.assert_called_once_with(".ppm", frame)
-        self.assertEqual(runner.stdin.getvalue(), cv.imencode.return_value[1])
-        camera.detect(cv, runner, object())
+        camera.detect(cv, runner, object(), b"C")
+        ppm = cv.imencode.return_value[1]
+        self.assertEqual(runner.stdin.getvalue(), b"F" + ppm + b"C" + ppm)
         self.assertEqual(cv.rectangle.call_count, 1)
         self.assertEqual(cv.rectangle.call_args.args[:3], (frame, (1, 3), (5, 8)))
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
-            camera.detect(cv, runner, object())
+            camera.detect(cv, runner, object(), b"F")
+
+    @patch.object(camera, "present")
+    @patch.object(camera, "ThreadPoolExecutor")
+    @patch.object(camera.subprocess, "Popen")
+    def test_camera_switch(self, popen, pool, present):
+        cv, worker = Mock(), pool.return_value.__enter__.return_value
+        cv.VideoCapture.return_value.retrieve.return_value = True, Mock()
+        cv.getWindowProperty.return_value = 1
+        # Switch twice before the first reply, then show two FPGA frames and one CPU frame.
+        cv.waitKey.side_effect = [-1, ord("c"), ord("F"), -1, -1, ord("C"), ord("q")]
+        replies = [Mock() for _ in range(4)]
+        for i, reply in enumerate(replies):
+            reply.result.return_value = i, 80
+        replies[0].done.side_effect = [False, False, True]
+        worker.submit.side_effect = replies
+        with patch.object(camera, "monotonic", side_effect=[1., 1.25, 3.]):
+            camera.show(cv, 0, ["runner"])
+        popen.assert_called_once()
+        self.assertEqual([c.args[-1] for c in worker.submit.call_args_list], [b"F", b"F", b"F", b"C"])
+        results = [(c.args[1], c.args[2].split()) for c in present.call_args_list if " FPS" in c.args[2]]
+        self.assertEqual(results, [(1, "CPU + FPGA -- FPS 80 ms".split()),
+                                   (2, "CPU + FPGA 4.0 FPS 80 ms".split()),
+                                   (3, "CPU -- FPS 80 ms".split())])
+        cv.VideoCapture.return_value.release.assert_called_once()
+        cv.destroyAllWindows.assert_called_once()
 
     def test_detector_bundle_survives_concurrent_build(self):
         with TemporaryDirectory() as tmp:

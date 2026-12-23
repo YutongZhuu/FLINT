@@ -574,23 +574,34 @@ class TestHardware(unittest.TestCase):
             args = [BUILD / "runner", "mock.xclbin", "program.flint", "-", "512", "1",
                     "camera", "detector.bin"]
             blank = b"P6\n1 1\n255\n\n\x00 "
+            bus = (folder / "frame.ppm").read_bytes()
             with subprocess.Popen(args, cwd=d, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as runner:
-                runner.stdin.write(blank)
+                runner.stdin.write(b"F" + blank)
                 runner.stdin.flush()
                 # A camera client waits for the response before sending another frame.
                 self.assertTrue(select.select([runner.stdout], [], [], 30)[0])
                 self.assertEqual(runner.stdout.readline(), b"FLINT_DETECTIONS count=0\n")
-                output, log = runner.communicate((folder / "frame.ppm").read_bytes(), timeout=30)
+                output, log = runner.communicate(b"C" + bus + b"F" + bus, timeout=30)
                 self.assertEqual(runner.returncode, 0, log)
-            header, *boxes = output.splitlines()
-            self.assertEqual(header, f"FLINT_DETECTIONS count={len(boxes)}".encode())
+            prefix, cpu, fpga = output.split(b"FLINT_DETECTIONS count=")
+            self.assertEqual(prefix, b"")
+            self.assertEqual(cpu, fpga)
+            header, *boxes = cpu.splitlines()
+            self.assertEqual(int(header), len(boxes))
             self.assertIn(b" label=bus ", output)
             self.assertEqual(log.count(b"FLINT_PROGRAM "), 1)
             self.assertNotIn(b"FLINT_DETECTION", log)
             self.assertFalse((folder / "heads.i8").exists())
-            for partial in [blank[:3], blank[:-1]]:
-                failed = subprocess.run(args, cwd=d, input=partial, capture_output=True, timeout=30)
+            # With mock launches disabled only the CPU request can complete.
+            blocked = subprocess.run(args, cwd=d, input=b"C" + blank + b"F" + blank,
+                                     env=dict(os.environ, FLINT_MOCK_NO_LAUNCH="1"),
+                                     capture_output=True, timeout=30)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertEqual(blocked.stdout, b"FLINT_DETECTIONS count=0\n")
+            self.assertIn(b"unexpected mock XRT launch", blocked.stderr)
+            for invalid in [blank, b"f" + blank, b"C", b"F" + blank[:3], b"C" + blank[:-1]]:
+                failed = subprocess.run(args, cwd=d, input=invalid, capture_output=True, timeout=30)
                 self.assertNotEqual(failed.returncode, 0)
                 self.assertIn(b"FLINT_ERROR stage=runner", failed.stderr)
                 self.assertEqual(failed.stdout, b"")
