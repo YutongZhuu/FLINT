@@ -33,6 +33,7 @@ class Engine:
         self.bubbles = ct.c_uint64.in_dll(lib, "mac_bubbles")
         self.batches = ct.c_uint64.in_dll(lib, "mac_batches")
         self.point_reads = ct.c_uint64.in_dll(lib, "mac_point_reads")
+        self.spatial_reads = ct.c_uint64.in_dll(lib, "mac_spatial_reads")
         self.write_runs = ct.c_uint64.in_dll(lib, "mac_write_runs")
         self.stages = (ct.c_uint64 * 5).in_dll(lib, "mac_stages")
         self.kernel = lib.flint_npu
@@ -55,7 +56,7 @@ class Engine:
         self.words[:] = [0] * 4
         self.beats[:] = [0, 0]
         self.iterations.value = self.stripes.value = self.bubbles.value = 0
-        self.batches.value = self.point_reads.value = self.write_runs.value = 0
+        self.batches.value = self.point_reads.value = self.spatial_reads.value = self.write_runs.value = 0
         self.stages[:] = [0] * 5
         self.kernel(code.ctypes.data, arena.ctypes.data, status.ctypes.data,
                     size, arena.nbytes, tag)

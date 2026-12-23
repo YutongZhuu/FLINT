@@ -113,6 +113,11 @@ class Command:
         return self.c * self.m * self.k * self.k
 
     @property
+    def prefetch_rows(self):
+        pitch = (self.w + 7) // 8
+        return 3 if self.k == 3 and not self.a & SRAM and 6 * (self.c // 4) * pitch <= LINE_DEPTH else 1
+
+    @property
     def block_channels(self):
         depth = self.c * self.k * self.k // 4
         return 256 if depth <= 128 else 128 if depth <= 256 else 64

@@ -87,13 +87,12 @@ totals exclude CPU processing, the program upload, padding to bus bursts,
 controller latency and contention. They cannot predict clock rate, FPS,
 or whether a configuration fits after routing.
 
-`gmem1_reads` estimates DDR activation read requests per frame on the
-16-channel kernel. It splits contiguous runs at 64 words and 4 KiB page
-boundaries and accounts for the conditional single-word pool reads.
+`gmem1_reads` estimates DDR activation read requests per frame for the
+kernel in this checkout. It splits runs at 64 words and 4 KiB boundaries
+and accounts for the conditional single-word pool reads.
 `make profile-suite` scales the estimate to the number of launches per CU
-for comparison with XRT. It matches the three [measured schedules](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
-with their original addresses. Moving buffers can change the count while
-leaving logical bytes unchanged.
+for comparison with XRT. Match the firmware and program when comparing
+counts. Both buffer addresses and spatial read grouping affect the result.
 
 ## Lowering and scheduling
 

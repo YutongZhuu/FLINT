@@ -103,6 +103,7 @@ class TestHardware(unittest.TestCase):
                                                          model["sram_commits"]])
                     self.assertEqual(engine.batches.value, model["batches"])
                     self.assertEqual(engine.point_reads.value, model["point_reads"])
+                    self.assertEqual(engine.spatial_reads.value, model["spatial_reads"])
                     self.assertEqual(engine.write_runs.value, model["write_runs"])
                     self.assertEqual(engine.stages[:], narrow.stages[:])
                     self.assertEqual(engine.words[:], narrow.words[:])
@@ -110,6 +111,7 @@ class TestHardware(unittest.TestCase):
                     if rows == 0:
                         self.assertEqual(engine.stages[:2], [4761600, 3027200])
                         self.assertEqual(engine.point_reads.value, 56608)
+                        self.assertEqual(engine.spatial_reads.value, 13200)
             self.assertEqual(self.widths[16].iterations.value * 2, narrow.iterations.value)
 
     def test_pipeline_model(self):
@@ -190,6 +192,7 @@ class TestHardware(unittest.TestCase):
                         counts = work([op], channels)
                         self.assertEqual(engine.batches.value, counts["batches"])
                         self.assertEqual(engine.point_reads.value, counts["point_reads"])
+                        self.assertEqual(engine.spatial_reads.value, counts["spatial_reads"])
                         self.assertEqual(engine.write_runs.value, counts["write_runs"])
 
     def test_pin_lifetime(self):
@@ -280,6 +283,10 @@ class TestHardware(unittest.TestCase):
                                          (1, 1, (8, 4, 17), 33, 0),
                                          (1, 1, (512, 4, 17), 129, 0),
                                          (1, 1, (12, 4, 17), 9, 0),
+                                         # Six rows use 1020 of 1024 bank entries at
+                                         # width 80. Width 84 needs single-row reads.
+                                         (3, 1, (68, 8, 80), 13, 1),
+                                         (3, 1, (68, 7, 84), 13, 1),
                                          (3, 1, (112, 5, 36), 127, 1),
                                          (3, 2, (128, 9, 16), 67, 1),
                                          (6, 1, (4, 8, 12), 13, 2),
@@ -304,6 +311,7 @@ class TestHardware(unittest.TestCase):
                     engine.check_conv(cmd, x, params, expected)
                     model = work([cmd], channels)
                     self.assertEqual(engine.stripes.value, model["stripes"])
+                    self.assertEqual(engine.spatial_reads.value, model["spatial_reads"])
                     self.assertEqual(engine.bubbles.value, model["bubbles"])
                     if m == 1:
                         self.assertEqual(engine.iterations.value, 2)

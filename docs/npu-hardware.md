@@ -85,7 +85,7 @@ memory path without convolution. If the minimal case passes, run
 | 6 | `local` | Small 1×1 with SRAM load, commit and store |
 | 7 | `stem-ddr` | Cropped 6×6 stem with 640-pixel input rows, 80-word DDR writes |
 | 8 | `stem-sram` | Same stem with packed SRAM writeback |
-| 9 | `rows` | Four staged 3×3 output rows in one DDR commit, then a single-row tail |
+| 9 | `rows` | 10×60 input wraps the six-row buffer and drains 4, 4 and 2 output rows (4,950 words) |
 | 10 | `original` | First transaction of the original test, three full DDR batches and a short tail |
 
 Total traffic can exceed FIFO capacity as the consumer drains it. Check
