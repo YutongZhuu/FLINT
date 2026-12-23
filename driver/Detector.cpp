@@ -103,7 +103,7 @@ int Detector::Projection::minSum(unsigned row, int cutoff) const {
 }
 
 std::vector<int32_t> Detector::Projection::objectness(const int8_t *input, unsigned plane) const {
-  // All three planes (80², 40², 20²) split evenly into 16-pixel groups.
+  // At the largest stride (32), each dimension is still a multiple of four.
   // Keep their three accumulators in NEON registers across input channels.
   constexpr unsigned width = 16;
   std::vector<int32_t> sums(3 * plane);
