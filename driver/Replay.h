@@ -92,11 +92,7 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
         auto &gold = reference[source];
         if (!overlap && frame.id < sources)
           gold = boxes;
-        else if (!std::equal(boxes.begin(), boxes.end(), gold.begin(), gold.end(),
-            [](const Detection &a, const Detection &b) {
-              return a.label == b.label && a.score == b.score && a.x0 == b.x0 &&
-                  a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
-            }))
+        else if (boxes != gold)
           throw std::runtime_error("serial mismatch at frame " + std::to_string(frame.id));
         for (unsigned i = frame.first; i < frame.id; ++i)
           std::fprintf(stderr, "FLINT_DROP mode=latest id=%u arrival_ms=%.3f\n", i, double(i) * period);

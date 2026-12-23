@@ -1,4 +1,5 @@
 #pragma once
+#define FLINT_MOCK_XRT 1
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
