@@ -104,6 +104,7 @@ class TestHardware(unittest.TestCase):
                                                          model["sram_commits"]])
                     self.assertEqual(engine.batches.value, model["batches"])
                     self.assertEqual(engine.point_reads.value, model["point_reads"])
+                    self.assertEqual(engine.write_runs.value, model["write_runs"])
                     self.assertEqual(engine.stages[:], narrow.stages[:])
                     self.assertEqual(engine.words[:], narrow.words[:])
                     self.assertEqual(engine.beats[:], narrow.beats[:])
@@ -139,13 +140,13 @@ class TestHardware(unittest.TestCase):
 
         # The first batch is drain-limited. The last word reuses the same
         # input row and needs four issue slots per tap for MAC feedback.
-        tail = replace(spatial, c=4, w=260, ow=260, dst=1040)
+        tail = replace(spatial, c=4, w=1028, ow=1028, dst=4112)
         for dst in (tail.dst, SRAM):
             counts = work([replace(tail, dst=dst)], 16)
             self.assertEqual(counts["batches"], 2)
-            self.assertEqual(counts["loads"], 260)
+            self.assertEqual(counts["loads"], 1028)
             # Each batch needs eight reductions before it can drain.
-            self.assertEqual(counts["floor"], 260 + 8 * (16 + 4) + 65 * (17 + 16))
+            self.assertEqual(counts["floor"], 1028 + 8 * (16 + 4) + 257 * (17 + 16))
 
     def test_output_batches(self):
         # Fill every staging pitch, then force a one-word tail. Check the
@@ -155,6 +156,11 @@ class TestHardware(unittest.TestCase):
                                            (1, 1, 128, 1, 500, 64, 0),
                                            (1, 1, 256, 1, 388, 64, 0),
                                            (1, 1, 512, 1, 124, 255, 0),
+                                           (1, 1, 16, 1, 1028, 16, 0),
+                                           (3, 1, 4, 7, 160, 32, 1),
+                                           (3, 1, 4, 5, 64, 64, 1),
+                                           (3, 1, 4, 7, 40, 128, 1),
+                                           (3, 1, 4, 5, 24, 256, 1),
                                            (3, 1, 4, 3, 68, 257, 1),
                                            (3, 1, 4, 3, 132, 128, 1),
                                            (3, 1, 4, 3, 260, 64, 1),
@@ -180,12 +186,12 @@ class TestHardware(unittest.TestCase):
                 for channels, engine in self.widths.items():
                     with self.subTest(k=k, m=m, src=src, dst=dst, channels=channels):
                         engine.check(p, image, [expected])
-                        self.assertEqual(engine.batches.value, (3 if m == 257 else 2) * oh)
                         self.assertEqual(engine.stages[0], image.nbytes * conv.passes // 4)
                         self.assertEqual(engine.stages[2:], [words, 0, words] if dst else [words, words, 0])
                         counts = work([op], channels)
                         self.assertEqual(engine.batches.value, counts["batches"])
                         self.assertEqual(engine.point_reads.value, counts["point_reads"])
+                        self.assertEqual(engine.write_runs.value, counts["write_runs"])
 
     def test_pin_lifetime(self):
         e, p = self.engines[256], self.pinned

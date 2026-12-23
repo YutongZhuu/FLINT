@@ -20,8 +20,8 @@ static const Case full[] = {
     {"local-spatial", 8, 33, 3, 260, 3, 1, 1, 3, 260, true},
 };
 
-// At width 16, results spans three groups. Codes fills all four stripes
-// in a DDR batch. The stem cases reuse a loaded row across two batches.
+// At width 16, results spans three groups. Rows requires four pipeline
+// calls to share one DDR commit, followed by a single-row tail.
 static const Case diagnose[] = {
     {"copy", 1, 1, 1, 4, 0, 0, 0, 1, 4, false},
     {"minimal", 8, 16, 1, 16, 1, 1, 0, 1, 16, false},
@@ -31,6 +31,7 @@ static const Case diagnose[] = {
     {"local", 8, 16, 1, 16, 1, 1, 0, 1, 16, true},
     {"stem-ddr", 3, 16, 4, 640, 6, 2, 2, 1, 320, false},
     {"stem-sram", 3, 16, 4, 640, 6, 2, 2, 1, 320, true},
+    {"rows", 8, 33, 5, 64, 3, 1, 1, 5, 64, false},
     full[0],
 };
 

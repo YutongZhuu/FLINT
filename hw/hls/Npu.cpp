@@ -9,7 +9,7 @@ extern "C" {
 uint64_t mac_words[4] = {};
 uint64_t mac_iterations = 0, mac_stripes = 0, mac_bubbles = 0;
 // Input words, windows, staged words, DDR commits and SRAM commits.
-uint64_t mac_stages[5] = {}, mac_batches = 0, mac_point_reads = 0;
+uint64_t mac_stages[5] = {}, mac_batches = 0, mac_point_reads = 0, mac_write_runs = 0;
 // Total wide reads and the exclusive upper bound of their beat indices.
 uint64_t program_beats[2] = {};
 }

@@ -19,7 +19,7 @@ class TestCosim(unittest.TestCase):
         self.assertEqual(run("full"), ["original", "spatial", "local-point", "local-spatial"])
         cases = run("diagnose")
         self.assertEqual(cases, ["copy", "minimal", "partial", "results", "codes",
-                                 "local", "stem-ddr", "stem-sram", "original"])
+                                 "local", "stem-ddr", "stem-sram", "rows", "original"])
         for name in cases:
             self.assertEqual(run(name), [name])
         self.assertNotEqual(subprocess.run([bench, "missing"]).returncode, 0)
@@ -49,7 +49,7 @@ proc csim_design {args} {puts "csim $args"}
 proc cosim_design {args} {puts "cosim $args"}
 source [file join [file dirname [info script]] scripts vitis cosim.tcl]
 """)
-            for case in ("minimal", "diagnose", "full", "copy"):
+            for case in ("minimal", "diagnose", "full", "copy", "rows"):
                 env = dict(os.environ, MAC_CHANNELS="16", COSIM_CASE=case, COSIM_TRACE="port")
                 result = subprocess.run(["tclsh", str(script)], cwd=root, env=env, check=True,
                                         capture_output=True, text=True)
