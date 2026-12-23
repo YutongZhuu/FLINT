@@ -61,17 +61,18 @@ The existing MAC weight, line and accumulator buffers are separate.
 | 0 | 40.558 | 40.558 | graph | first | 0 |
 | 64 | 40.148 | 32.920 | chain | reuse | 32 |
 | 128 | 37.588 | 30.565 | graph | first | 64 |
-| 256 | 32.520 | 26.991 | chain | reuse | 64 |
-| 512 | 24.635 | 19.868 | chain | first | 64 |
+| 256 | 32.264 | 26.358 | chain | first | 64 |
+| 512 | 24.635 | 19.077 | chain | first | 64 |
 | 1,024 | 15.931 | 12.785 | chain | first | 32 |
 | 2,048 | 7.739 | 5.319 | chain | reuse | 64 |
 | 4,096 | 5.281 | 5.281 | graph | first | 0 |
 
-At 256 KiB, `--order chain --policy reuse` keeps the three max pools and
-the input to a four-pass convolution in SRAM. Untiled, the model uses
-76 commands. A 64-row cap cuts logical traffic by 17.0% but raises the
-count to 98 commands and adds 3,973,120 halo MACs. Reserving 16 KiB
-for constants lowers traffic to 26.873 MB with 110 commands. Compare
+At 256 KiB, `--order chain --policy first` uses 76 commands untiled.
+A 64-row cap cuts traffic by 18.3% but needs 104 commands and adds
+4,464,640 halo MACs. With the same cap, `--policy reuse` keeps the
+three max pools and the input to a four-pass convolution in SRAM.
+It moves 26.991 MB in 98 commands, with 82,772 estimated reads
+versus 121,970. Compare
 [board timings](npu-hardware.md#verified-kv260-configuration) only for
 the same order, placement and tile settings.
 
@@ -114,10 +115,12 @@ one or more `flint_isa.conv` instructions. Run
 3. `--policy first` allocates whole values by first use. `reuse` ranks
    values by estimated DDR read requests saved per SRAM byte per live
    layer. It counts input passes, up to 256 bytes per burst, row limits
-   on spatial reads and single-word pool reads. Both policies use first
-   fit over closed live intervals. When all 256 lookup entries preserve
-   their input, the planner shares eligible DDR storage or emits a transfer.
-   This keeps the four-pass convolution's input in SRAM at 256 KiB.
+   on spatial reads and single-word pool reads. Both policies try first
+   fit over closed live intervals, then try placing longer-lived tensors
+   at the upper edge to leave contiguous space below. The second layout
+   must reduce estimated DDR reads without increasing activation bytes
+   before tiling. When all 256 lookup entries preserve their input, the
+   planner shares eligible DDR storage or emits a transfer.
 4. `--rows N` caps the final output height of each tile. The default is
    zero because [untiled inference was faster on the KV260](npu-hardware.md#verified-kv260-configuration).
    For adjacent convolutions with a single-use DDR intermediate,

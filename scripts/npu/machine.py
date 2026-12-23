@@ -85,14 +85,19 @@ def conv(cmd, x, constants):
     weight = np.frombuffer(constants, np.int8, cmd.weights, pos).reshape(cmd.m, -1)
     pos += cmd.weights
     bias = np.frombuffer(constants, "<i4", cmd.m, pos)
+    # Bound every partial dot product, independent of the reduction order.
+    # BLAS can use FP32 while each integer is exactly representable.
+    filters = weight.astype(np.int32) - wz
+    bound = np.abs(filters).sum(axis=1).max() * max(128 + xz, 127 - xz)
+    dtype = np.float32 if bound <= 1 << 24 else np.int32
     # After cropping a halo the last output can need additional zero padding.
     bottom = max(0, (cmd.oh - 1) * cmd.stride + cmd.k - cmd.top - cmd.h)
     right = max(0, (cmd.ow - 1) * cmd.stride + cmd.k - cmd.left - cmd.w)
-    a = np.pad(x.astype(np.int32) - xz, ((0, 0), (cmd.top, bottom), (cmd.left, right)))
+    a = np.pad(x.astype(dtype) - xz, ((0, 0), (cmd.top, bottom), (cmd.left, right)))
     windows = np.lib.stride_tricks.sliding_window_view(a, (cmd.k, cmd.k), axis=(1, 2))
     windows = windows[:, :cmd.oh * cmd.stride:cmd.stride, :cmd.ow * cmd.stride:cmd.stride]
     pixels = windows.transpose(1, 2, 0, 3, 4).reshape(cmd.oh * cmd.ow, -1)
-    acc = (weight.astype(np.int32) - wz) @ np.ascontiguousarray(pixels).T
+    acc = np.dot(filters.astype(dtype, copy=False), pixels.T)
     biased = acc.astype(np.int64) + bias[:, None]
     rounded = np.rint(biased.astype(np.float32) * np.float32(scale))
     q = (rounded + yz).clip(-128, 127).astype(np.int8).reshape(cmd.output.shape)

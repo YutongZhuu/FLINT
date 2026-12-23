@@ -121,6 +121,30 @@ class TestMachine(unittest.TestCase):
             with self.subTest(cmd=cmd), self.assertRaises(ValueError):
                 cmd.check(0, 2 * dst, params)
 
+    def test_sram_fragmentation(self):
+        # The second 200-byte tensor stays live across an 800-byte resize.
+        # Against the high edge they fit in 1 KiB. With 2 KiB first fit ties.
+        small, large = "tensor<1x10x20xi8>", "tensor<1x20x40xi8>"
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "fork.mlir"
+            path.write_text(f"""
+module {{
+  %0 = "flint.input"() <{{tensor = "x"}}> : () -> {small}
+  %1 = "flint.maxpool"(%0) <{{tensor = "a"}}> : ({small}) -> {small}
+  %2 = "flint.maxpool"(%1) <{{tensor = "b"}}> : ({small}) -> {small}
+  %3 = "flint.resize"(%2) <{{tensor = "c"}}> : ({small}) -> {large}
+  %4 = "flint.maxpool"(%2) <{{tensor = "d"}}> : ({small}) -> {small}
+  %5 = "flint.maxpool"(%3) <{{tensor = "e"}}> : ({large}) -> {large}
+  "flint.output"(%4, %5) : ({small}, {large}) -> ()
+}}
+""")
+            for kib, offset in [(1, 824), (2, 200)]:
+                subprocess.check_output([COMPILER, path, "--kib", str(kib), "--out", folder])
+                program = Program.decode((path.parent / "program.flint").read_bytes())
+                self.assertEqual(program.commands[1].dst, SRAM + offset)
+                stats = machine.measure(program)
+                self.assertEqual(stats["spill_read"] + stats["spill_write"], 0)
+
     def test_identity_chain(self):
         # Keep the input and output distinct. Two middle identities may share
         # storage even when an earlier value feeds another branch.
@@ -146,6 +170,20 @@ class TestMachine(unittest.TestCase):
                 out = machine.run(data, image)
                 np.testing.assert_array_equal(np.array(out).reshape(2, 256), [values, mapped])
                 Engine(256).check(program, image, out)
+
+    def test_exact_conv_before_bias(self):
+        # Cancel an odd dot product on either side of the FP32 integer limit.
+        # Rounding before the bias changes the final answer by one.
+        cmd = Command(Op.CONV, 0, 2048, 512, 1, 4, m=1, oh=1, ow=4, k=1, stride=1)
+        x = np.full((512, 1, 4), 127, np.int8)
+        for count in (257, 259):
+            weights = np.full(512, -128, np.int8)
+            weights[:count] = 127
+            bias = np.array([1 - count * 255 * 255], "<i4")
+            params = CONV_PARAMS.pack(-128, -128, 0, 0, 1.) + weights.tobytes() + bias.tobytes()
+            expected = np.ones((1, 1, 4), np.int8)
+            np.testing.assert_array_equal(machine.conv(cmd, x, params), expected)
+            Engine(256).check_conv(cmd, x, params, expected)
 
     def test_add_codes(self):
         x, y = np.meshgrid(np.arange(-128, 128, dtype=np.int8),
