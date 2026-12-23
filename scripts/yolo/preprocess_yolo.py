@@ -15,9 +15,14 @@ def geometry(w, h, size=(640, 640)):
 
 def letterbox(image, size=(640, 640)):
     nw, nh, left, top, _ = geometry(*image.size, size)
-    resized = image.resize((nw, nh), Image.Resampling.BILINEAR)
+    # Match the Arm runner's horizontal-first RGB rounding. Some Pillow
+    # versions reverse the passes when shrinking very tall images.
+    if image.width != nw:
+        image = image.resize((nw, image.height), Image.Resampling.BILINEAR)
+    if image.height != nh:
+        image = image.resize((nw, nh), Image.Resampling.BILINEAR)
     canvas = Image.new("RGB", size, (114, 114, 114))
-    canvas.paste(resized, (left, top))
+    canvas.paste(image, (left, top))
     return (np.asarray(canvas, dtype=np.float32) / 255).transpose(2, 0, 1)[None]
 
 

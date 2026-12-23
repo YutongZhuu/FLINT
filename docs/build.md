@@ -66,6 +66,11 @@ and keep its program and detector tables together. No firmware change is needed.
 `make profile-suite` keeps the compiled projection mode when varying tile height.
 Its timings end at FPGA readback. Use `make stream` to include CPU detection.
 
+The CPU reads the whole feature tensor. In a [30-frame KV260 replay](https://github.com/YutongZhuu/FLINT/pull/36#issuecomment-8002630245)
+with `--order chain --policy reuse`, ordered throughput rose from 5.981 to
+6.267 FPS and CPU decode grew from 3.879 to 9.621 ms. That run used the
+earlier model at `2569961` and the 200 MHz firmware. Dense heads remain the default.
+
 ## Replay RGB frames
 
 ```sh
