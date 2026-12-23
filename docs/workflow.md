@@ -28,7 +28,8 @@ Values in `.env` take precedence over exported variables.
   `flock` and GNU coreutils.
 - **KV260** — Install the matching XRT runtime, `xmutil` and `xbutil`.
   Firmware deployment needs sudo. Health checks use Python 3, GNU
-  `timeout` and read access to `xmutil listapps`. Profiling needs GNU time.
+  `timeout` and read access to either `xmutil listapps` or the active
+  overlay in configfs. Profiling needs GNU time.
 
 ### Optional passwordless firmware deployment
 
