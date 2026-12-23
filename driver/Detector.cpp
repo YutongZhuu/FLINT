@@ -113,7 +113,7 @@ Detector::Detector(const char *path, Region input, const std::vector<Region> &ou
       throw std::runtime_error("missing detector label");
 }
 
-static Image letterbox(const char *path) {
+Image Detector::prepare(const char *path) const {
   std::ifstream file(path, std::ios::binary);
   std::string magic;
   int w, h, maximum;
@@ -124,9 +124,23 @@ static Image letterbox(const char *path) {
   const int nw = std::max(1, int(std::nearbyint(w * scale)));
   const int nh = std::max(1, int(std::nearbyint(h * scale)));
   Image image{w, h, (Side - nw) / 2, (Side - nh) / 2, float(scale), {}};
-  image.pixels.assign(3 * Side * Side, 114 - 128);
-  auto output = [&](int c, int y) {
-    return image.pixels.data() + (c * Side + y + image.top) * Side + image.left;
+  image.pixels.assign(3 * Side * Side, quantize[114]);
+  // The bundled table subtracts 128. Selecting that path outside the
+  // pixel loop lets the Arm compiler vectorize all three channels.
+  bool centered = true;
+  for (int i = 0; i < 256; ++i)
+    centered &= quantize[i] == i - 128;
+  auto output = [&](int y, auto sample) {
+    auto *dst = image.pixels.data() + (y + image.top) * Side + image.left;
+    auto store = [&](auto encode) {
+      for (int x = 0; x < nw; ++x)
+        for (int c = 0; c < 3; ++c)
+          dst[c * Side * Side + x] = encode(sample(c, x));
+    };
+    if (centered)
+      store([](int v) { return v - 128; });
+    else
+      store([&](int v) { return quantize[v]; });
   };
   std::vector<uint8_t> row(w * 3);
   auto readRow = [&] {
@@ -136,10 +150,7 @@ static Image letterbox(const char *path) {
   if (w == nw && h == nh) {
     for (int y = 0; y < h; ++y) {
       readRow();
-      auto *dst = output(0, y);
-      for (int x = 0; x < w; ++x)
-        for (int c = 0; c < 3; ++c)
-          dst[c * Side * Side + x] = row[3 * x + c] - 128;
+      output(y, [&](int c, int x) { return row[3 * x + c]; });
     }
     return image;
   }
@@ -190,25 +201,7 @@ static Image letterbox(const char *path) {
       for (int i = 0; i < 3 * nw; ++i)
         sums[i] += src[i] * tap;
     }
-    for (int c = 0; c < 3; ++c) {
-      auto *dst = output(c, y);
-      for (int x = 0; x < nw; ++x)
-        dst[x] = int(sums[c * nw + x] / Unit) - 128;
-    }
-  }
-  return image;
-}
-
-Image Detector::prepare(const char *path) const {
-  // The bundled quantizer subtracts 128. Keep the RGB loops vectorizable
-  // and remap once, including padding, for other calibration tables.
-  auto image = letterbox(path);
-  for (int i = 0; i < 256; ++i) {
-    if (quantize[i] == i - 128)
-      continue;
-    for (auto &v : image.pixels)
-      v = quantize[v + 128];
-    break;
+    output(y, [&](int c, int x) { return int(sums[c * nw + x] / Unit); });
   }
   return image;
 }
