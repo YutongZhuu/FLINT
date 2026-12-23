@@ -26,6 +26,7 @@ struct Detection {
 
 class Detector {
   int width, height;
+  bool compact;
   uint32_t inputOffset, offsets[3];
   int8_t quantize[256];
   struct Head {
@@ -47,10 +48,13 @@ class Detector {
   std::vector<Projection> projections;
 
 public:
-  Detector(const char *path, Region input, const std::vector<Region> &outputs);
+  static constexpr float Confidence = .25f;
+  Detector(const char *path, Region input, const std::vector<Region> &outputs, bool compact = false);
+  unsigned cutoff(unsigned level, float threshold = Confidence) const;
+  static unsigned candidateCount(const int8_t *src, unsigned plane);
   Image prepare(const char *path, int8_t *arena) const;
   Image prepare(std::istream &file, int8_t *arena) const;
-  std::vector<Detection> decode(const Image &image, const int8_t *arena, float threshold = .25f) const;
+  std::vector<Detection> decode(const Image &image, const int8_t *arena, float threshold = Confidence) const;
   void report(const std::vector<Detection> &boxes, std::FILE *out = stderr) const;
 };
 } // namespace flint

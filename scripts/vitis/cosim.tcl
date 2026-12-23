@@ -11,7 +11,7 @@ if {[info exists ::env(MAC_CHANNELS)]} {set width $::env(MAC_CHANNELS)}
 if {$width ni {8 16 32}} {error "MAC_CHANNELS must be 8, 16 or 32"}
 set test full
 if {[info exists ::env(COSIM_CASE)]} {set test $::env(COSIM_CASE)}
-if {$test ni {full diagnose copy minimal partial results codes local stem-ddr stem-sram original}} {
+if {$test ni {full diagnose copy minimal partial results codes local stem-ddr stem-sram compact original}} {
     error "Unknown COSIM_CASE $test"
 }
 set trace port

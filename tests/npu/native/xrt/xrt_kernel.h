@@ -39,11 +39,20 @@ struct kernel {
     const auto header = flint::decodeHeader(p);
     const auto image = flint::decodeRegion(p + 8);
     size_t outputBytes = 0;
-    for (unsigned i = 0; i < header.outputs; ++i)
-      outputBytes += flint::decodeRegion(p + 12 + i * 4).size();
+    for (unsigned i = 0; i < header.outputs; ++i) {
+      auto r = flint::decodeRegion(p + 12 + i * 4);
+      unsigned n = r.size();
+      for (unsigned pc = 0; pc < header.commands; ++pc) {
+        auto cmd = flint::decodeCommand(p + header.code() + pc * 16);
+        if (cmd.op == flint::Detect && cmd.dst == r.address)
+          n = 4 + arena.fpga[r.word()] * 12;
+      }
+      outputBytes += n;
+    }
     assert(program.to_device == 4 * program.fpga.size() && !program.from_device);
     assert(arena.to_device == (arena.launches + 1) * image.size());
-    assert(arena.from_device == arena.launches * outputBytes);
+    assert(arena.from_device == (arena.launches ? outputBytes : 0));
+    arena.from_device = 0;
     ++arena.launches;
     assert(!status.to_device && status.from_device == launches * 16);
     assert(bool(tag & flint::Reload) == (launches == 0));

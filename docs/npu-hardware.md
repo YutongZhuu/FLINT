@@ -85,7 +85,8 @@ memory path without convolution. If the minimal case passes, run
 | 6 | `local` | Small 1×1 with SRAM load, commit and store |
 | 7 | `stem-ddr` | Cropped 6×6 stem with 640-pixel input rows in DDR, two commits |
 | 8 | `stem-sram` | Same stem in SRAM, second batch reuses the line buffer |
-| 9 | `original` | First transaction of the original test, three full DDR batches and a short tail |
+| 9 | `compact` | Detection threshold ties, saturated classes and a short tail |
+| 10 | `original` | First transaction of the original test, three full DDR batches and a short tail |
 
 Total traffic can exceed FIFO capacity as the consumer drains it. Check
 actual occupancy and blocked reads or writes. Use the simulator's completed
@@ -203,6 +204,21 @@ Physical AXI traffic depends on burst packing and the memory controller.
 - [Npu.cpp](../hw/hls/Npu.cpp) fetches commands and executes them in order.
   A reserved suffix of SRAM holds the packed constant prefix across frames.
   All other SRAM words belong to the current activation schedule.
+
+## Compact RGB output
+
+Try `make run-local COMPACT=1` or `make stream-local COMPACT=1`. Board
+runs need matching firmware. The verified #31 image rejects this option.
+Use the default FPGA heads. `--arm-heads` removes the layers that perform
+compaction. Probe and benchmark return the original program outputs.
+
+The runner changes only the uploaded copy of the three terminal 1×1
+commands to `Detect` (opcode 9). All 60 convolutions stay on the FPGA.
+Before DDR writeback the FPGA filters by objectness and finds the best
+class. The Arm synchronizes a four-byte count per head, then 12 bytes per
+survivor. It applies the final score cutoff and suppression. At 640×640
+even 25,200 survivors fit in 302,412 bytes of the existing head space.
+`FLINT_COMPACT` reports output bytes per launch. KV260 latency is unmeasured.
 
 ## Launch contract and diagnostics
 

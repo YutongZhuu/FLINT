@@ -124,12 +124,14 @@ std::vector<int32_t> Detector::Projection::objectness(const int8_t *input, unsig
   return sums;
 }
 
-Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs)
-    : width(input.w), height(input.h), inputOffset(input.offset()) {
+Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs, bool compact)
+    : width(input.w), height(input.h), compact(compact), inputOffset(input.offset()) {
   if (input.c != 3 || std::max(width, height) != MaxSide || std::min(width, height) < 384 ||
       width % 128 || height % 128 || outputs.size() != 3)
     throw std::runtime_error("unexpected detector I/O");
   const bool project = outputs[0].c != 255;
+  if (project && compact)
+    throw std::runtime_error("compact output requires FPGA detection layers");
   for (unsigned level = 0; level < 3; ++level) {
     const auto &out = outputs[level];
     if (out.c != (project ? 64U << level : 255U) ||
@@ -289,21 +291,74 @@ Image Detector::prepare(std::istream &file, int8_t *arena) const {
   return image;
 }
 
+// ORT can round the sigmoid slightly below zero. Include threshold ties.
+static void gates(const float *p, float threshold, bool *accept) {
+  auto [low, high] = std::minmax_element(p, p + 256);
+  for (unsigned j = 0; j < 256; ++j)
+    accept[j] = std::max(p[j] * *low, p[j] * *high) >= threshold;
+}
+
+unsigned Detector::cutoff(unsigned level, float threshold) const {
+  const float *p = heads[level].probability;
+  bool accept[256];
+  gates(p, threshold, accept);
+  const unsigned first = std::find(accept, accept + 256, true) - accept;
+  // Any class or objectness value in a surviving product must be in
+  // this suffix. Only there must the INT8 class ordering be exact.
+  float peak = -1;
+  for (unsigned i = 0; i < 256; ++i) {
+    if (i >= first && (!accept[i] || p[i] <= peak))
+      throw std::runtime_error("unsupported compact detector calibration");
+    peak = std::max(peak, p[i]);
+  }
+  return first;
+}
+
+unsigned Detector::candidateCount(const int8_t *src, unsigned plane) {
+  uint32_t n;
+  std::memcpy(&n, src, sizeof(n));
+  if (n > 3 * plane)
+    throw std::runtime_error("invalid detector count");
+  return n;
+}
+
 std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena, float threshold) const {
   std::array<std::vector<Detection>, 80> candidates;
-  unsigned rank = 0;
+  unsigned next = 0;
   for (unsigned level = 0; level < 3; ++level) {
     const auto &head = heads[level];
     const unsigned stride = 8U << level;
     const unsigned n = width / stride, plane = n * (height / stride);
-    // ORT's sigmoid can round just below zero. Bound the final FP32
-    // product using both calibrated extrema, including threshold ties.
-    auto [low, high] = std::minmax_element(head.probability, head.probability + 256);
-    bool accept[256];
-    for (int j = 0; j < 256; ++j) {
-      float p = head.probability[j];
-      accept[j] = std::max(p * *low, p * *high) >= threshold;
+    // A compact batch visits all three anchors before advancing to the
+    // next pixels. Keep dense anchor order for suppression ties.
+    const unsigned rank = next;
+    next += 3 * plane;
+    auto append = [&](unsigned anchor, unsigned i, int object, unsigned best, float probability, auto code) {
+      const float score = probability * head.probability[object];
+      if (score < threshold)
+        return;
+      const float x = (head.probability[code(0)] * 2 + (i % n - .5f)) * stride;
+      const float y = (head.probability[code(1)] * 2 + (i / n - .5f)) * stride;
+      const float w = head.size[anchor][0][code(2)] / 2;
+      const float h = head.size[anchor][1][code(3)] / 2;
+      candidates[best].push_back({best, score, x - w, y - h, x + w, y + h, rank + anchor * plane + i});
+    };
+    if (compact) {
+      const auto *src = arena + offsets[level];
+      const unsigned nrows = candidateCount(src, plane);
+      for (unsigned j = 0; j < nrows; ++j) {
+        const auto *r = src + 4 + CandidateBytes * j;
+        const unsigned index = uint8_t(r[0]) | (uint8_t(r[1]) << 8);
+        const unsigned label = uint8_t(r[2]);
+        if (index >= 3 * plane || label >= 80)
+          throw std::runtime_error("invalid detector record");
+        append(index / plane, index % plane, r[3] + 128, label, head.probability[r[8] + 128],
+               [&](unsigned c) { return r[c + 4] + 128; });
+      }
+      continue;
     }
+    bool accept[256];
+    gates(head.probability, threshold, accept);
     const int cutoff = std::find(accept, accept + 256, true) - accept;
     if (cutoff == 256)
       continue;
@@ -346,14 +401,7 @@ std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena,
             best = cls;
           }
         }
-        const float score = probability * head.probability[object];
-        if (score < threshold)
-          continue;
-        const float x = (head.probability[code(0)] * 2 + (i % n - .5f)) * stride;
-        const float y = (head.probability[code(1)] * 2 + (i / n - .5f)) * stride;
-        const float w = head.size[anchor][0][code(2)] / 2;
-        const float h = head.size[anchor][1][code(3)] / 2;
-        candidates[best].push_back({best, score, x - w, y - h, x + w, y + h, rank++});
+        append(anchor, i, object, best, probability, code);
       }
     }
   }

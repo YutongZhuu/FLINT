@@ -346,6 +346,28 @@ class TestHardware(unittest.TestCase):
             self.assertEqual(status[:3], (6, 0, p.resident))
             e.check(p, image, result, tag=40)
 
+    def test_compact_limits(self):
+        # Two batches, all classes tied. Exercise no accepted anchors,
+        # every anchor exactly on the cutoff, and an invalid cutoff.
+        image = np.zeros((4, 1, 68), np.int8)
+        cmd = Command(Op.CONV, 0, image.size, *image.shape, m=255, oh=1, ow=68, k=1, stride=1)
+        params = CONV_PARAMS.pack(0, 0, 0, 0, 1.) + bytes((4 + 4) * 255)
+        p = Program(0, image.size + cmd.output.size, Buffer(0, *image.shape), (cmd.output,), (cmd,), params)
+        for engine in self.widths.values():
+            for cutoff, n in [(129, 0), (128, 204), (257, None)]:
+                status, arena = engine.launch(p, image, patch={16: 9, 22: cutoff})
+                if n is None:
+                    self.assertEqual(status[:2], (4, 0))
+                    continue
+                self.assertEqual(status[0], 0)
+                data = arena[image.size:].view("<u4")
+                self.assertEqual(data[0], n)
+                self.assertEqual(engine.words[3], 1 + 3 * n)
+                records = data[1:1 + 3 * n].reshape(-1, 3)
+                np.testing.assert_array_equal(np.sort(records[:, 0]), np.arange(n))
+                np.testing.assert_array_equal(records[:, 1:], 0)
+                np.testing.assert_array_equal(data[1 + 3 * n:].view(np.int8), -31)
+
     def test_rectangular_detector(self):
         from contextlib import redirect_stdout
         from io import StringIO
@@ -496,11 +518,13 @@ class TestHardware(unittest.TestCase):
             self.assertGreater(len(compare(heads, inputs, ".25")), self.image.size)
 
             program = folder / "program.flint"
-            for data, bundle, error in [(plan.data, dense, "truncated detection projection"),
-                                        (self.normal_bytes, tables, "disagree with program outputs")]:
+            for data, args, error in [
+                    (plan.data, [dense], "truncated detection projection"),
+                    (self.normal_bytes, [tables], "disagree with program outputs"),
+                    (plan.data, [tables, "--compact"], "compact output requires FPGA")]:
                 program.write_bytes(data)
                 failed = subprocess.run([BUILD / "runner", "mock.xclbin", program, frame, "256", "1",
-                                         "run", bundle], capture_output=True, text=True)
+                                         "run", *args], capture_output=True, text=True)
                 self.assertNotEqual(failed.returncode, 0)
                 self.assertIn(error, failed.stderr)
 
@@ -536,6 +560,8 @@ class TestHardware(unittest.TestCase):
                 # The mock kernel takes longer than the entire 30 ms arrival
                 # window. The next resize should go straight to the last frame.
                 self.assertIn(f" resizes={len(ids)} ", summary)
+            packed = subprocess.run([*command, "--compact"], cwd=d, check=True, capture_output=True, text=True)
+            self.assertIn("FLINT_VERIFY stage=stream status=pass frames=4 sources=3", packed.stderr)
             (folder / "frames/1.ppm").unlink()
             failed = subprocess.run(command, cwd=d, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0)
@@ -670,6 +696,9 @@ class TestHardware(unittest.TestCase):
             result = invoke(*detect, input_path="input.ppm")
             self.assertIn(reference, result.stderr)
             self.assertIn("FLINT_FRAME width=810 height=1080", result.stderr)
+            compact = invoke(*detect, "--compact", input_path="input.ppm")
+            self.assertIn(reference, compact.stderr)
+            self.assertIn("FLINT_COMPACT candidates=50 head_bytes=612", compact.stderr)
             self.assertFalse((folder / "heads.i8").exists())
             (folder / "input.ppm").write_bytes(b"P6\n640 640\n255\n")
             self.assertIn("truncated PPM", invoke(*detect, input_path="input.ppm", check=False).stderr)

@@ -33,7 +33,12 @@ constexpr uint32_t MaxWidth = 1024;
 constexpr uint32_t NoCommand = 0xffffffffU;
 constexpr uint64_t Reload = 1ULL << 63;
 
-enum Opcode { Load = 1, Store, Copy, Conv, Map, Add, MaxPool, Resize };
+enum Opcode { Load = 1, Store, Copy, Conv, Map, Add, MaxPool, Resize, Detect };
+// Detect is a launcher-only terminal 1x1. b is the first accepted code
+// (raw INT8 + 128). A 32-bit candidate count precedes the records.
+// Each record holds a 16-bit anchor index, class ID, objectness,
+// x, y, w, h and winning class logit, followed by three zero bytes.
+constexpr unsigned CandidateBytes = 12;
 enum Error { Success, BadHeader, BadIO, BadOpcode, BadGeometry, BadAddress,
              BadParameters, BadOverlap };
 
@@ -84,7 +89,7 @@ struct Command {
   Region second() const { return {b, c, h, w}; }
   uint32_t dstPitch() const { return op == Copy || op == Store ? b : 0; }
   Region output() const {
-    if (op == Conv)
+    if (op == Conv || op == Detect)
       return {dst, m, oh, ow};
     if (op == Resize)
       return {dst, c, 2 * h, 2 * w};
@@ -113,12 +118,13 @@ struct Command {
     return c <= 4 && 3 * c * pitch <= FLINT_LINE_DEPTH;
   }
   Error validate(const Header &header) const {
-    if (op < Load || op > Resize)
+    if (op < Load || op > Detect)
       return BadOpcode;
-    if ((op != Add && op != Copy && op != Store && b) ||
+    const bool conv = op == Conv || op == Detect;
+    if ((op != Detect && op != Add && op != Copy && op != Store && b) ||
         (op != Load && op != Copy && pitch) ||
-        (op != Conv && op != Add && op != Map && params) ||
-        (op != Conv && (m | oh | ow | k | stride | left | top)))
+        (!conv && op != Add && op != Map && params) ||
+        (!conv && (m | oh | ow | k | stride | left | top)))
       return BadGeometry;
     const Region x = input(), y = output();
     if (!x.fits(header, pitch) || !y.fits(header, dstPitch()) ||
@@ -132,7 +138,11 @@ struct Command {
       return BadAddress;
     if ((op == MaxPool || op == Resize) && (w > MaxWidth || w % 4))
       return BadGeometry;
-    if (op == Conv) {
+    if (conv) {
+      // All 255 channels fit one weight block. Each anchor index must
+      // fit 16 bits even when all three anchors at every pixel pass.
+      if (op == Detect && (y.local() || m != 255 || k != 1 || b > 256 || y.plane() > 65535 / 3))
+        return BadGeometry;
       if (!macShape())
         return BadGeometry;
       if (!parametersFit(header, 20))

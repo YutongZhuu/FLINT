@@ -39,7 +39,7 @@ lock_bundle() {
 }
 
 run_board() {
-  printf '%s %s %s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" "$source_count" "$period" > "$tmp/request"
+  printf '%s %s %s %s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" "$source_count" "$period" "$compact" > "$tmp/request"
   tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
     -C "$tmp" npu_runner "$@" -C "$tmp" request |
     ssh -- "$KV260_HOST" 'set -e
@@ -244,6 +244,9 @@ case "$action" in
       [[ $warmup =~ ^[0-9]{1,6}$ && $runs =~ ^[1-9][0-9]{0,5}$ && ${ASYNC:-0} == 0 ]] ||
         fail 2 "Use WARMUP=0..999999, RUNS=1..999999 and ASYNC=0 for serial comparisons."
     fi
+    compact=${COMPACT:-0}
+    [[ $compact == 0 || ( $compact == 1 && ( $mode == run || $mode == stream ) ) ]] ||
+      fail 2 "Use COMPACT=1 only for run or stream with compatible firmware."
     if [[ $mode == stream || $mode == video ]]; then
       period=${PERIOD_MS:-200}
       if [[ $mode == video ]]; then
@@ -318,6 +321,7 @@ case "$action" in
       inputs=(images.i8)
     fi
     if [[ $action == *-local ]]; then
+      if [[ $compact == 1 ]]; then options+=(--compact); fi
       runner=$PWD/build/npu/runner
       "$runner" native "$result/program.flint" "$tmp/$input" 512 1 "$mode" "$bundle/detector.bin" \
         ${options[@]+"${options[@]}"} 2>&1 |
