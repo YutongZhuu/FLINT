@@ -1,4 +1,5 @@
 // One program upload per process, one invocation per frame on each active CU.
+#include "Cpu.h"
 #include "Replay.h"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
@@ -128,7 +129,60 @@ struct Options {
   bool probe, benchmark;
   unsigned warmup, runs, workers;
   unsigned sources = 0, period = 0;
+  bool compare = false;
 };
+
+template<class Infer>
+void compare(const Options &options, const Detector &detector, const char *input, const Plan &plan,
+             const Words &program, int8_t *device, Infer infer) {
+  using Ms = std::chrono::duration<double, std::milli>;
+  struct Times { double prepare = 0, inference = 0, post = 0; } times[2];
+  std::vector<int8_t> cpu(plan.header.ddr + plan.header.available());
+  std::vector<Detection> boxes[2];
+  for (unsigned i = 0; i < options.warmup + options.runs; ++i) {
+    // Alternate first use of the same PPM. Neither path overlaps frames.
+    for (unsigned turn = 0; turn < 2; ++turn) {
+      const unsigned id = (turn + i) % 2;
+      auto *arena = id ? device : cpu.data();
+      const auto start = Clock::now();
+      auto image = detector.prepare(input, arena);
+      const auto ready = Clock::now();
+      if (id) infer();
+      else runCpu(program.data(), arena);
+      const auto done = Clock::now();
+      boxes[id] = detector.decode(image, arena);
+      const auto end = Clock::now();
+      if (i >= options.warmup) {
+        times[id].prepare += Ms(ready - start).count();
+        times[id].inference += Ms(done - ready).count();
+        times[id].post += Ms(end - done).count();
+      }
+    }
+    // Read the already synchronized buffer outside both timers.
+    for (const auto &out : plan.outputs)
+      require(!std::memcmp(cpu.data() + out.offset(), device + out.offset(), out.size()),
+              "CPU output mismatch at pair " + std::to_string(i));
+    require(boxes[0] == boxes[1], "CPU detection mismatch at pair " + std::to_string(i));
+  }
+  auto report = [&](const char *name, Times t) {
+    const double total = t.prepare + t.inference + t.post;
+    const auto n = options.runs;
+    std::fprintf(stderr, "FLINT_COMPARE engine=%s runs=%u warmup=%u prepare_ms=%.6f "
+        "inference_ms=%.6f post_ms=%.6f frame_ms=%.6f fps=%.6f\n", name, n, options.warmup,
+        t.prepare / n, t.inference / n, t.post / n, total / n, 1000 * n / total);
+    return total;
+  };
+#ifdef FLINT_MOCK_XRT
+  report("cpu", times[0]);
+  report("simulation", times[1]);
+#else
+  const auto baseline = report("cpu", times[0]);
+  const auto accelerated = report("fpga", times[1]);
+  std::fprintf(stderr, "FLINT_SPEEDUP scope=rgb_to_boxes ratio=%.4f\n", baseline / accelerated);
+#endif
+  std::fprintf(stderr, "FLINT_VERIFY stage=compare status=pass pairs=%u\n", options.runs + options.warmup);
+  detector.report(boxes[1]);
+}
 
 unsigned number(const char *value, unsigned min, unsigned max) {
   const std::string text(value);
@@ -227,6 +281,11 @@ void execute(const char *xclbin, Words program, const char *input,
     return ms;
   };
 
+  if (options.compare) {
+    compare(options, *detector, input, plan, program,
+        units.front().arena.map<int8_t *>(), [&] { batch(1, 0); });
+    return;
+  }
   if (options.sources) {
     auto &unit = units.front();
     xrt::bo spare(device, plan.header.ddr, unit.kernel.group_id(1));
@@ -292,15 +351,20 @@ void execute(const char *xclbin, Words program, const char *input,
 int main(int argc, char **argv) try {
   require(argc >= 7,
       "usage: npu_runner xclbin program input 256|512 1|2 run tables|probe|"
-      "benchmark warmup runs workers|stream tables sources runs period_ms");
+      "compare tables warmup runs|benchmark warmup runs workers|stream tables sources runs period_ms");
   const std::string kib = argv[4], mode = argv[6];
   require(kib == "256" || kib == "512", "bad firmware SRAM capacity");
   const unsigned available = number(argv[5], 1, 2);
   Options options{mode == "probe", mode == "benchmark", 0, 1, mode == "probe" ? available : 1};
+  options.compare = mode == "compare";
   require((options.benchmark && argc == 10) || (options.probe && argc == 7) ||
+          (options.compare && argc == 10) ||
           (mode == "run" && argc == 8) || (mode == "stream" && argc == 11),
           "bad runner mode or argument count");
-  if (options.benchmark) {
+  if (options.compare) {
+    options.warmup = number(argv[8], 0, 999999);
+    options.runs = number(argv[9], 1, 999999);
+  } else if (options.benchmark) {
     options.warmup = number(argv[7], 0, 999999);
     options.runs = number(argv[8], 1, 999999);
     options.workers = number(argv[9], 1, available);
@@ -311,7 +375,7 @@ int main(int argc, char **argv) try {
     options.period = number(argv[10], 0, 9999);
   }
   execute(argv[1], load(argv[2]), argv[3], kib == "256" ? 262144 : 524288,
-          options, mode == "run" || options.sources ? argv[7] : nullptr);
+          options, mode == "run" || options.sources || options.compare ? argv[7] : nullptr);
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "FLINT_ERROR stage=runner %s\n", e.what());

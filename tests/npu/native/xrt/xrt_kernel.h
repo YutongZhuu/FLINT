@@ -51,6 +51,8 @@ struct kernel {
     std::vector<flint::ProgramBeat> beats(program.fpga.size() / flint::ProgramLanes);
     std::memcpy(beats.data(), program.fpga.data(), program.to_device);
     launch(beats.data(), arena.fpga.data(), status.fpga.data(), bytes, capacity, tag);
+    if (std::getenv("FLINT_MOCK_CORRUPT"))
+      arena.fpga[flint::decodeRegion(p + 12).word()] ^= 1;
     return {};
   }
 };

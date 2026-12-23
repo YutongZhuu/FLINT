@@ -16,6 +16,11 @@ struct Detection {
   float score;
   float x0, y0, x1, y1;
   unsigned rank = 0;
+
+  bool operator==(const Detection &b) const {
+    return label == b.label && score == b.score && x0 == b.x0 && y0 == b.y0 &&
+           x1 == b.x1 && y1 == b.y1;
+  }
 };
 
 class Detector {

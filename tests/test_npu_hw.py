@@ -540,6 +540,43 @@ class TestHardware(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertNotIn("FLINT_VERIFY", failed.stderr)
 
+    def test_compare(self):
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            host.export(self.model, self.graph, folder)
+            (folder / "program.flint").write_bytes(self.pinned_bytes)
+            with Image.open("samples/bus.jpg") as image:
+                image.save(folder / "frame.ppm")
+            args = [BUILD / "runner", "mock.xclbin", "program.flint", "frame.ppm",
+                    "512", "1", "compare", "detector.bin"]
+            result = subprocess.run([*args, "1", "2"], cwd=d, check=True, capture_output=True, text=True)
+            self.assertIn("FLINT_VERIFY stage=compare status=pass pairs=3", result.stderr)
+            self.assertNotIn("FLINT_SPEEDUP", result.stderr)
+            rows = [dict(f.split("=") for f in line.split()[1:]) for line in result.stderr.splitlines()
+                    if line.startswith("FLINT_COMPARE ")]
+            self.assertEqual([r["engine"] for r in rows], ["cpu", "simulation"])
+            for row in rows:
+                self.assertEqual((row["warmup"], row["runs"]), ("1", "2"))
+                total = sum(float(row[k]) for k in ("prepare_ms", "inference_ms", "post_ms"))
+                self.assertAlmostEqual(total, float(row["frame_ms"]), delta=.000003)
+                self.assertAlmostEqual(1000 / total, float(row["fps"]), delta=.00001)
+            # Even a single changed byte that leaves the final boxes intact must fail.
+            failed = subprocess.run([*args, "0", "1"], cwd=d, capture_output=True, text=True,
+                                    env=dict(os.environ, FLINT_MOCK_CORRUPT="1"))
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("CPU output mismatch", failed.stderr)
+            self.assertNotIn("FLINT_COMPARE", failed.stderr)
+            # The CPU must reject the same out-of-range ADD records as the device.
+            add = next(cmd for cmd in self.pinned.commands if cmd.op == Op.ADD)
+            params = len(self.pinned_bytes) - len(self.pinned.constants) + add.params
+            for word, value in [(0, 1 << 24), (0, 1 << 31), (1, 24), (257, 1 << 31)]:
+                code = bytearray(self.pinned_bytes)
+                np.frombuffer(code, "<u4", offset=params)[word] = value
+                (folder / "program.flint").write_bytes(code)
+                failed = subprocess.run([*args, "0", "1"], cwd=d, capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn("invalid CPU addition", failed.stderr)
+
     def test_runner(self):
         with TemporaryDirectory() as d:
             folder = Path(d)
