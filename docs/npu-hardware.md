@@ -175,8 +175,10 @@ following XRT buffer ranges, even on a cold SRAM fill.
 | Device to host | Completion record | 16 |
 
 The host synchronizes 3,370,816 bytes per frame including status.
-The detector reads mapped output buffers after synchronization. Probe and
-benchmark runs copy all three heads into host memory. The default
+For RGB runs the Arm writes INT8 pixels directly into the mapped input
+before synchronization and reads the mapped heads after synchronization.
+This saves a 1,228,800-byte host copy. Probe and benchmark runs still
+copy input and all three heads for verification. The default
 76 commands include 60 whole convolutions. The native kernel requested
 17,561,600 activation bytes from DDR, wrote 13,764,400 and read 1,905,692
 constant bytes. Adding 4,864 command bytes gives the simulator's

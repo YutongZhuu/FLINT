@@ -125,7 +125,7 @@ std::vector<int32_t> Detector::Projection::objectness(const int8_t *input, unsig
 }
 
 Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs)
-    : width(input.w), height(input.h) {
+    : width(input.w), height(input.h), inputOffset(input.offset()) {
   if (input.c != 3 || std::max(width, height) != MaxSide || std::min(width, height) < 384 ||
       width % 128 || height % 128 || outputs.size() != 3)
     throw std::runtime_error("unexpected detector I/O");
@@ -163,7 +163,7 @@ Detector::Detector(const char *path, Region input, const std::vector<Region> &ou
     throw std::runtime_error("detector tables disagree with program outputs");
 }
 
-Image Detector::prepare(const char *path) const {
+Image Detector::prepare(const char *path, int8_t *arena) const {
   std::ifstream file(path, std::ios::binary);
   std::string magic;
   int w, h, maximum;
@@ -173,16 +173,30 @@ Image Detector::prepare(const char *path) const {
   const double scale = std::min(double(width) / w, double(height) / h);
   const int nw = std::max(1, int(std::nearbyint(w * scale)));
   const int nh = std::max(1, int(std::nearbyint(h * scale)));
-  Image image{w, h, (width - nw) / 2, (height - nh) / 2, float(scale), {}};
-  const int plane = width * height;
-  image.pixels.assign(3 * plane, quantize[114]);
+  Image image{w, h, (width - nw) / 2, (height - nh) / 2, float(scale)};
+  const int stride = width, plane = stride * height;
+  auto *pixels = arena + inputOffset;
+  const auto pad = quantize[114];
+  // The FPGA reuses the input between launches. Rewrite just the border
+  // and store the resized pixels once, directly in the mapped input.
+  for (int c = 0; c < 3; ++c) {
+    auto *band = pixels + c * plane;
+    std::fill_n(band, image.top * stride, pad);
+    std::fill(band + (image.top + nh) * stride, band + plane, pad);
+  }
   // The bundled table subtracts 128. Selecting that path outside the
   // pixel loop lets the Arm compiler vectorize all three channels.
   bool centered = true;
   for (int i = 0; i < 256; ++i)
     centered &= quantize[i] == i - 128;
   auto output = [&](int y, auto sample) {
-    auto *dst = image.pixels.data() + (y + image.top) * width + image.left;
+    auto *dst = pixels + (y + image.top) * stride + image.left;
+    if (nw < stride)
+      for (int c = 0; c < 3; ++c) {
+        auto *row = dst + c * plane;
+        std::fill(row - image.left, row, pad);
+        std::fill(row + nw, row + (stride - image.left), pad);
+      }
     auto store = [&](auto encode) {
       for (int x = 0; x < nw; ++x)
         for (int c = 0; c < 3; ++c)
