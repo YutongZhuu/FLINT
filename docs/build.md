@@ -60,6 +60,12 @@ process CPU use (100% per core). Timing starts with staged RGB files on
 the runner and excludes SSH, setup and warmup. `FLINT_IO` lists logical
 sync sizes. Physical DDR traffic and energy require separate measurements.
 
+On the [KV260 with one 200 MHz CU](https://github.com/YutongZhuu/FLINT/pull/30#issuecomment-7985521150),
+ordered replay raised unpaced throughput from 3.282 to 4.531 FPS, with
+p95 age rising from 305 to 439 ms. At 4 FPS it delivered all 30 frames
+with 321 ms p95 age. At 5 FPS, latest dropped 3 frames and reduced p95
+age from 819 ms (ordered) to 420 ms.
+
 ## Verify dense results
 
 `make probe` checks the image and its inverse against the simulator and

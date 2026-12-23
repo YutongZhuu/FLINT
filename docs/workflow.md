@@ -187,6 +187,7 @@ and a human-readable message.
 | `FLINT_PROGRAM`, `FLINT_IO` | One-time program upload and per-frame input, head and status sizes |
 | `FLINT_CU`, `FLINT_BATCH` | Per-CU status and elapsed time for the cold batch and the probe's second batch |
 | `FLINT_FRAME` | RGB preparation, XRT batch, detection decoding and total host time in milliseconds. Excludes device setup and SSH. |
+| `FLINT_STREAM` | Delivered and dropped frames, throughput, frame age, backlog, stage times and CPU use per replay mode. |
 | `FLINT_VERIFY`, `FLINT_DETECTIONS`, `FLINT_DETECTION` | Correctness checks, detection count and individual boxes in original image pixels |
 
 The runner writes to stderr. Local and board runs save its output in
