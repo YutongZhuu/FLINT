@@ -363,6 +363,42 @@ class TestHardware(unittest.TestCase):
                     actual = np.frombuffer(data[self.image.size:], np.float32).reshape(-1, 6)
                     np.testing.assert_array_equal(actual, np.column_stack((labels, scores, boxes)))
 
+    def test_arm_heads(self):
+        graph = import_model(self.model, arm_heads=True)
+        plan = compile_graph(graph, 256, 64, order="chain", pin=16)
+        self.assertEqual([b.c for b in plan.program.outputs], [64, 128, 256])
+        self.assertEqual(graph.dense_outputs, self.graph.outputs)
+        layers = [c for c in self.normal.commands if c.op == Op.CONV and c.m == 255]
+        self.assertEqual(graph.projections, b"".join(
+            self.normal.constants[c.params:c.params + c.constant_bytes(self.normal.constants)]
+            for c in layers))
+        image, features, decoded = Reference(self.model, graph).check(plan.data, self.source)
+        np.testing.assert_array_equal(decoded, self.decoded)
+        self.engines[256].check(plan.program, image, features, binary=plan.data)
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            host.export(self.model, graph, folder)
+            tables = folder / "detector.bin"
+            dense = folder / "dense.bin"
+            dense.write_bytes(tables.read_bytes()[:-len(graph.projections)])
+            frame = folder / "sample.ppm"
+            with Image.open("samples/bus.jpg") as sample:
+                sample.save(frame)
+            for threshold in (".01", ".25", ".50", "1"):
+                expected = subprocess.check_output([BUILD / "detector", dense, frame, threshold],
+                                                   input=b"".join(x.tobytes() for x in self.heads))
+                actual = subprocess.check_output([BUILD / "detector", tables, frame, threshold, "--arm-heads"],
+                                                 input=b"".join(x.tobytes() for x in features))
+                self.assertEqual(actual, expected)
+            program = folder / "program.flint"
+            for data, bundle, error in [(plan.data, dense, "truncated detection projection"),
+                                        (self.normal_bytes, tables, "disagree with program outputs")]:
+                program.write_bytes(data)
+                failed = subprocess.run([BUILD / "runner", "mock.xclbin", program, frame, "256", "1",
+                                         "run", bundle], capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(error, failed.stderr)
+
     def test_stream(self):
         from scripts.yolo.preprocess_yolo import frames
         with TemporaryDirectory() as d:

@@ -4,12 +4,15 @@
 #include <cstdlib>
 
 int main(int argc, char **argv) {
-  if (argc != 4)
+  bool arm = argc == 5 && std::string(argv[4]) == "--arm-heads";
+  if (argc != 4 && !arm)
     return 1;
   std::vector<flint::Region> heads;
   std::vector<int8_t> arena;
+  unsigned channels = 64;
   for (unsigned n : {80, 40, 20}) {
-    heads.push_back({uint32_t(arena.size()), 255, n, n});
+    heads.push_back({uint32_t(arena.size()), arm ? channels : 255U, n, n});
+    channels *= 2;
     arena.resize(arena.size() + heads.back().size());
   }
   if (std::fread(arena.data(), 1, arena.size(), stdin) != arena.size())

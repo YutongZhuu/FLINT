@@ -1,5 +1,6 @@
 // KV260 CPU endpoints for the bundled 640x640 INT8 detector.
 #include "Detector.h"
+#include "Int8Requantize.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -83,12 +84,74 @@ void orderScores(Iter begin, Iter end) {
 }
 } // namespace
 
+Detector::Projection::Projection(std::istream &file, unsigned channels)
+    : channels(channels), weights(255 * channels) {
+  uint32_t meta[5];
+  std::vector<int8_t> raw(weights.size());
+  if (!file.read(reinterpret_cast<char *>(meta), sizeof(meta)) ||
+      !file.read(reinterpret_cast<char *>(raw.data()), raw.size()) ||
+      !file.read(reinterpret_cast<char *>(bias), sizeof(bias)))
+    throw std::runtime_error("truncated detection projection");
+  const int xz = int32_t(meta[0]), wz = int32_t(meta[1]);
+  zero = int32_t(meta[2]);
+  multiplier = meta[4];
+  if (xz < -128 || xz > 127 || wz < -128 || wz > 127 || zero < -128 || zero > 127 ||
+      meta[3] || !flint_int8::isPositiveNormalMultiplier(multiplier))
+    throw std::runtime_error("invalid detection projection");
+  // Fold the input zero point into a per-filter constant once per program.
+  for (unsigned row = 0; row < 255; ++row) {
+    int sum = 0;
+    for (unsigned k = row * channels; k < (row + 1) * channels; ++k) {
+      weights[k] = raw[k] - wz;
+      sum += weights[k];
+    }
+    correction[row] = -xz * sum;
+  }
+}
+
+int Detector::Projection::code(unsigned row, int32_t sum) const {
+  return flint_int8::requantize(sum + correction[row], bias[row], multiplier, zero) + 128;
+}
+
+// The positive multiplier preserves dot-product order. Search with the
+// kernel's exact rounding rule, including ties and output saturation.
+int Detector::Projection::minSum(unsigned row, int cutoff) const {
+  int end = channels * 128 * 255 + 1;
+  int first = 1 - end;
+  while (first < end) {
+    const int mid = first + (end - first) / 2;
+    if (code(row, mid) < cutoff)
+      first = mid + 1;
+    else
+      end = mid;
+  }
+  return first;
+}
+
+std::vector<int32_t> Detector::Projection::objectness(const int8_t *input, unsigned plane) const {
+  // One contiguous feature read contributes to all three anchors.
+  std::vector<int32_t> sums(3 * plane);
+  for (unsigned k = 0; k < channels; ++k) {
+    const auto *x = input + k * plane;
+    const int a = weights[4 * channels + k];
+    const int b = weights[(85 + 4) * channels + k];
+    const int c = weights[(170 + 4) * channels + k];
+    for (unsigned i = 0; i < plane; ++i) {
+      sums[i] += x[i] * a;
+      sums[plane + i] += x[i] * b;
+      sums[2 * plane + i] += x[i] * c;
+    }
+  }
+  return sums;
+}
+
 Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs) {
   if (input.c != 3 || input.h != Side || input.w != Side || outputs.size() != 3)
     throw std::runtime_error("unexpected detector I/O");
+  const bool project = outputs[0].c != 255;
   for (unsigned level = 0; level < 3; ++level) {
     const auto &out = outputs[level];
-    if (out.c != 255 || out.h != (80U >> level) || out.w != out.h)
+    if (out.c != (project ? 64U << level : 255U) || out.h != (80U >> level) || out.w != out.h)
       throw std::runtime_error("unexpected detector output");
     offsets[level] = out.offset();
   }
@@ -111,6 +174,11 @@ Detector::Detector(const char *path, Region input, const std::vector<Region> &ou
   for (auto &label : labels)
     if (!std::getline(file, label) || label.empty())
       throw std::runtime_error("missing detector label");
+  if (project)
+    for (const auto &out : outputs)
+      projections.emplace_back(file, out.c);
+  if (file.peek() != std::char_traits<char>::eof())
+    throw std::runtime_error("detector tables disagree with program outputs");
 }
 
 Image Detector::prepare(const char *path) const {
@@ -204,14 +272,39 @@ std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena,
       float p = head.probability[j];
       accept[j] = std::max(p * *low, p * *high) >= threshold;
     }
+    const int cutoff = std::find(accept, accept + 256, true) - accept;
+    if (cutoff == 256)
+      continue;
+    const auto *src = arena + offsets[level];
+    const auto *projection = projections.empty() ? nullptr : &projections[level];
+    std::vector<int32_t> sums;
+    if (projection)
+      sums = projection->objectness(src, plane);
     for (unsigned anchor = 0; anchor < 3; ++anchor) {
-      const auto *base = arena + offsets[level] + anchor * 85 * plane;
-      // Scan the contiguous objectness plane before touching any other channel.
+      const unsigned first = anchor * 85;
+      const int lower = projection ? projection->minSum(first + 4, cutoff) : 0;
       for (unsigned i = 0; i < plane; ++i) {
-        auto code = [&](unsigned c) { return base[c * plane + i] + 128; };
-        const int object = code(4);
+        if (projection && sums[anchor * plane + i] < lower)
+          continue;
+        const int object = projection ? projection->code(first + 4, sums[anchor * plane + i])
+                                      : src[(first + 4) * plane + i] + 128;
         if (!accept[object])
           continue;
+        // Gather one surviving pixel, then reuse it for every class and box.
+        int16_t pixel[256];
+        if (projection)
+          for (unsigned k = 0; k < projection->channels; ++k)
+            pixel[k] = src[k * plane + i];
+        auto code = [&](unsigned channel) {
+          unsigned row = first + channel;
+          if (!projection)
+            return src[row * plane + i] + 128;
+          const int16_t *w = projection->weights.data() + row * projection->channels;
+          int32_t sum = 0;
+          for (unsigned k = 0; k < projection->channels; ++k)
+            sum += w[k] * pixel[k];
+          return projection->code(row, sum);
+        };
         unsigned best = 0;
         float probability = head.probability[code(5)];
         for (unsigned cls = 1; cls < 80; ++cls) {

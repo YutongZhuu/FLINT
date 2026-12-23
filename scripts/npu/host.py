@@ -9,6 +9,7 @@ import onnxruntime as ort
 
 from .isa import Program
 from .machine import run
+from .reference import session
 from ..yolo.postprocess_yolo import NAMES
 
 
@@ -65,10 +66,15 @@ def export(model, graph, directory):
     inputs = [v.name for v in model.graph.input]
     outputs = [v.name for v in model.graph.output]
     onnx.save(extractor.extract_model(inputs, [graph.image]), directory / "quantize.onnx")
-    onnx.save(extractor.extract_model(list(graph.outputs), outputs), directory / "decode.onnx")
+    decoder = extractor.extract_model(list(graph.outputs), outputs)
+    onnx.save(decoder, directory / "decode.onnx")
     onnx.save(model, directory / "reference.onnx")
-    tables = detector_tables(load(directory / "quantize.onnx"), load(directory / "decode.onnx"))
-    (directory / "detector.bin").write_bytes(tables)
+    # Lookup tables always start at the dense head codes. The independent
+    # probe decoder includes any projections moved to the Arm runner.
+    if graph.projections:
+        decoder = extractor.extract_model(list(graph.dense_outputs), outputs)
+    tables = detector_tables(load(directory / "quantize.onnx"), session(decoder))
+    (directory / "detector.bin").write_bytes(tables + graph.projections)
 
 
 def load(path):

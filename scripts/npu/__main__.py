@@ -65,10 +65,10 @@ def save_outputs(folder, heads):
         head.tofile(folder / f"head{i}.i8")
 
 
-def load_model(path):
+def load_model(path, arm_heads=False):
     import onnx
     model = onnx.load(path)
-    return model, import_model(model)
+    return model, import_model(model, arm_heads)
 
 
 def print_plan(args, stats):
@@ -91,7 +91,7 @@ def print_plan(args, stats):
 
 def compile_program(args):
     from .reference import Reference
-    model, graph = load_model(args.model)
+    model, graph = load_model(args.model, args.arm_heads)
     plan = compile_graph(graph, args.kib, args.rows, args.order, not args.copy, args.policy,
                          pin=args.pin, emit_dir=args.out if args.emit_mlir else None, tile_mask=args.tile_mask)
     data, stats = save(plan, args.out)
@@ -113,7 +113,7 @@ def compile_program(args):
 
 def sweep(args):
     from .reference import Reference
-    model, graph = load_model(args.model)
+    model, graph = load_model(args.model, args.arm_heads)
     if args.verify:
         ref = Reference(model, graph)
         image = np.fromfile(args.verify, np.float32).reshape(1, *graph.shape)
@@ -186,6 +186,7 @@ def main():
     explore.add_argument("--pins", type=nonnegative, nargs="+", default=[0], help="constant budgets in KiB")
     explore.set_defaults(action=sweep)
     for cmd in (build, explore):
+        cmd.add_argument("--arm-heads", action="store_true", help="evaluate YOLO projections on the Arm CPU")
         cmd.add_argument("--verify", type=Path, metavar="FLOAT_INPUT", help="compare with the original model")
         cmd.add_argument("--model", type=Path, default=Path("models/yolov5n-int8.onnx"))
         cmd.add_argument("--copy", action="store_true", help="copy channel joins instead of aliasing slices")
