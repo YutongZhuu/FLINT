@@ -16,7 +16,7 @@ setup and hold slack were +0.011 ns and +0.010 ns. The design used
 the [implementation settings](workflow.md#retry-timing-closure), run
 
 ```sh
-make hls-build CUS=1 MAC_CHANNELS=16 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters VITIS_STRATEGY=Performance_ExplorePostRoutePhysOpt
+make hls-build build hls-logs hls-fetch CUS=1 MAC_CHANNELS=16 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters VITIS_STRATEGY=Performance_ExplorePostRoutePhysOpt
 ```
 
 The sample and its inverse matched all three raw heads and decoded outputs.

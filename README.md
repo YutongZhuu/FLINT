@@ -41,8 +41,9 @@ Trusted board administrators can optionally run
 [`make hls-deploy-setup`](docs/workflow.md#optional-passwordless-firmware-deployment)
 to enable passwordless firmware deployment.
 
-Build firmware and host software, then check two frames and print
-sample detections. **Deployment interrupts
+The commands below use the default 100 MHz clock. To reproduce the
+[200 MHz configuration](docs/npu-hardware.md#verified-kv260-configuration),
+replace the first line with its build command. **Deployment interrupts
 anyone using the FPGA.**
 
 ```sh
