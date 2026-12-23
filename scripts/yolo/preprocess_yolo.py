@@ -6,18 +6,31 @@ import numpy as np
 from PIL import Image
 
 
-def geometry(w, h):
-    scale = min(640 / w, 640 / h)
+def geometry(w, h, size=(640, 640)):
+    width, height = size
+    scale = min(width / w, height / h)
     nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
-    return nw, nh, (640 - nw) // 2, (640 - nh) // 2, scale
+    return nw, nh, (width - nw) // 2, (height - nh) // 2, scale
 
 
-def letterbox(image):
-    nw, nh, left, top, _ = geometry(*image.size)
+def letterbox(image, size=(640, 640)):
+    nw, nh, left, top, _ = geometry(*image.size, size)
     resized = image.resize((nw, nh), Image.Resampling.BILINEAR)
-    canvas = Image.new("RGB", (640, 640), (114, 114, 114))
+    canvas = Image.new("RGB", size, (114, 114, 114))
     canvas.paste(resized, (left, top))
     return (np.asarray(canvas, dtype=np.float32) / 255).transpose(2, 0, 1)[None]
+
+
+def load_input(path, shape):
+    """Read a raw float tensor or letterbox an image to the chosen NCHW shape."""
+    if path.suffix.lower() == ".bin":
+        return np.fromfile(path, np.float32).reshape(shape)
+    size = (shape[3], shape[2])
+    with Image.open(path) as image:
+        w, h = image.size
+        nw, nh, left, top, scale = geometry(w, h, size)
+        print(f"FLINT_INPUT original={w}x{h} resized={nw}x{nh} pad_left={left} pad_top={top} scale={scale:.9g}")
+        return letterbox(image.convert("RGB"), size)
 
 
 def frames(path, folder, limit):
@@ -55,15 +68,11 @@ def main():
     if args.frames is not None:
         print(frames(args.image, args.output, args.frames))
         return
-    with Image.open(args.image) as source:
-        image = source.convert("RGB")
     if args.ppm:
-        image.save(args.output, format="PPM")
+        with Image.open(args.image) as source:
+            source.convert("RGB").save(args.output, format="PPM")
         return
-    letterbox(image).tofile(args.output)
-    w, h = image.size
-    nw, nh, left, top, scale = geometry(w, h)
-    print(f"FLINT_INPUT original={w}x{h} resized={nw}x{nh} pad_left={left} pad_top={top} scale={scale:.9g}")
+    load_input(args.image, (1, 3, 640, 640)).tofile(args.output)
 
 
 if __name__ == "__main__":

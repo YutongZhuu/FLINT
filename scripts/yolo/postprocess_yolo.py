@@ -37,7 +37,7 @@ def detections(pred, conf=0.25, nms_iou=0.45):
     """Return class IDs, scores and xyxy boxes in model coordinates after NMS."""
     if not np.isfinite(pred).all():
         raise ValueError("nonfinite predictions")
-    pred = pred.reshape(25200, 5 + len(NAMES))
+    pred = pred.reshape(-1, 5 + len(NAMES))
     classes = pred[:, 5:].argmax(axis=1)
     scores = pred[:, 4] * pred[np.arange(len(pred)), classes + 5]
     keep = scores >= conf
@@ -56,21 +56,16 @@ def detections(pred, conf=0.25, nms_iou=0.45):
     return classes[selected], scores[selected], boxes[selected]
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("image", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--conf", type=float, default=0.25)
-    parser.add_argument("--iou", type=float, default=0.45)
-    args = parser.parse_args()
-    classes, scores, boxes = detections(
-        np.fromfile(args.output, np.float32), args.conf, args.iou
-    )
-    with Image.open(args.image) as image:
+def report(path, output, size=(640, 640), conf=.25, iou=.45):
+    width, height = size
+    count = sum(3 * (width // s) * (height // s) for s in (8, 16, 32))
+    pred = np.fromfile(output, np.float32).reshape(count, 85)
+    classes, scores, boxes = detections(pred, conf, iou)
+    with Image.open(path) as image:
         w, h = image.size
-    scale = min(640 / w, 640 / h)
-    left = (640 - max(1, round(w * scale))) // 2
-    top = (640 - max(1, round(h * scale))) // 2
+    scale = min(width / w, height / h)
+    left = (width - max(1, round(w * scale))) // 2
+    top = (height - max(1, round(h * scale))) // 2
     boxes[:, [0, 2]] = np.clip((boxes[:, [0, 2]] - left) / scale, 0, w)
     boxes[:, [1, 3]] = np.clip((boxes[:, [1, 3]] - top) / scale, 0, h)
     print(f"FLINT_DETECTIONS count={len(classes)}")
@@ -80,7 +75,13 @@ def main():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("image", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--conf", type=float, default=0.25)
+    parser.add_argument("--iou", type=float, default=0.45)
+    args = parser.parse_args()
     try:
-        main()
+        report(args.image, args.output, conf=args.conf, iou=args.iou)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"FLINT_ERROR stage=postprocess {exc}") from exc

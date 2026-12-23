@@ -1,4 +1,4 @@
-// KV260 CPU endpoints for the bundled 640x640 INT8 detector.
+// KV260 CPU endpoints for the bundled INT8 detector.
 #include "Detector.h"
 #include <algorithm>
 #include <array>
@@ -9,7 +9,7 @@
 
 namespace flint {
 namespace {
-constexpr int Side = 640;
+constexpr int MaxSide = 640;
 
 // Separable bilinear resampling with a widened filter for shrinking images.
 // Match Pillow's RGB rounding after each pass, including the clipped edges.
@@ -52,12 +52,14 @@ float iou(const Detection &a, const Detection &b) {
 
 } // namespace
 
-Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs) {
-  if (input.c != 3 || input.h != Side || input.w != Side || outputs.size() != 3)
+Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs)
+    : width(input.w), height(input.h) {
+  if (input.c != 3 || std::max(width, height) != MaxSide || std::min(width, height) < 384 ||
+      width % 128 || height % 128 || outputs.size() != 3)
     throw std::runtime_error("unexpected detector I/O");
   for (unsigned level = 0; level < 3; ++level) {
     const auto &out = outputs[level];
-    if (out.c != 255 || out.h != (80U >> level) || out.w != out.h)
+    if (out.c != 255 || out.h != (input.h >> (level + 3)) || out.w != (input.w >> (level + 3)))
       throw std::runtime_error("unexpected detector output");
     offsets[level] = out.offset();
   }
@@ -89,22 +91,22 @@ Image Detector::prepare(const char *path) const {
   if (!(file >> magic >> w >> h >> maximum) || magic != "P6" || maximum != 255 ||
       file.get() != '\n' || w <= 0 || h <= 0 || w > 16384 || h > 16384)
     throw std::runtime_error("expected an 8-bit RGB PPM image");
-  const double scale = double(Side) / std::max(w, h);
+  const double scale = std::min(double(width) / w, double(height) / h);
   const int nw = std::max(1, int(std::nearbyint(w * scale)));
   const int nh = std::max(1, int(std::nearbyint(h * scale)));
-  Image image{w, h, (Side - nw) / 2, (Side - nh) / 2, float(scale), {}};
-  image.pixels.assign(3 * Side * Side, quantize[114]);
+  Image image{w, h, (width - nw) / 2, (height - nh) / 2, float(scale), {}};
+  image.pixels.assign(3 * width * height, quantize[114]);
   // The bundled table subtracts 128. Selecting that path outside the
   // pixel loop lets the Arm compiler vectorize all three channels.
   bool centered = true;
   for (int i = 0; i < 256; ++i)
     centered &= quantize[i] == i - 128;
   auto output = [&](int y, auto sample) {
-    auto *dst = image.pixels.data() + (y + image.top) * Side + image.left;
+    auto *dst = image.pixels.data() + (y + image.top) * width + image.left;
     auto store = [&](auto encode) {
       for (int x = 0; x < nw; ++x)
         for (int c = 0; c < 3; ++c)
-          dst[c * Side * Side + x] = encode(sample(c, x));
+          dst[c * width * height + x] = encode(sample(c, x));
     };
     if (centered)
       store([](int v) { return v - 128; });
@@ -148,7 +150,7 @@ Image Detector::prepare(const char *path) const {
   int next = 0;
   for (int y = 0; y < nh; ++y) {
     // Keep the inner loop contiguous so the Arm compiler can vectorize it.
-    unsigned sums[3 * Side];
+    unsigned sums[3 * MaxSide];
     std::fill_n(sums, 3 * nw, Unit / 2);
     for (int j = 0; j < window; ++j) {
       const int source = vertical.first[y] + j;
@@ -180,7 +182,8 @@ std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena,
   unsigned rank = 0;
   for (unsigned level = 0; level < 3; ++level) {
     const auto &head = heads[level];
-    const unsigned n = 80 >> level, plane = n * n;
+    const unsigned stride = 8U << level;
+    const unsigned n = width / stride, plane = n * (height / stride);
     // ORT's sigmoid can round just below zero. Bound the final FP32
     // product using both calibrated extrema, including threshold ties.
     auto [low, high] = std::minmax_element(head.probability, head.probability + 256);
@@ -209,8 +212,8 @@ std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena,
         const float score = probability * head.probability[object];
         if (score < threshold)
           continue;
-        const float x = (head.probability[code(0)] * 2 + (i % n - .5f)) * (Side / n);
-        const float y = (head.probability[code(1)] * 2 + (i / n - .5f)) * (Side / n);
+        const float x = (head.probability[code(0)] * 2 + (i % n - .5f)) * stride;
+        const float y = (head.probability[code(1)] * 2 + (i / n - .5f)) * stride;
         const float w = head.size[anchor][0][code(2)] / 2;
         const float h = head.size[anchor][1][code(3)] / 2;
         candidates[best].push_back({best, score, x - w, y - h, x + w, y + h, rank++});

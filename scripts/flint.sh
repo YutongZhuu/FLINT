@@ -270,9 +270,8 @@ case "$action" in
       fi
       inputs=(-C "$tmp" "$input" -C "$bundle" detector.bin)
     else
-      .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$result/input.bin"
       if [[ $action == probe ]]; then options+=(--probe); fi
-      .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" ${options[@]+"${options[@]}"}
+      .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" "$image" ${options[@]+"${options[@]}"}
       inputs=(images.i8)
     fi
     if [[ $action == *-local ]]; then
@@ -301,7 +300,6 @@ case "$action" in
       grep -Eq "^FLINT_BENCHMARK $expected $metrics$" "$result/run.log" ||
         fail 1 "Missing or invalid benchmark results. Run make build to refresh the runner."
     fi
-    .venv/bin/python -m scripts.npu.host finish "$bundle" "$result" ${options[@]+"${options[@]}"}
-    .venv/bin/python scripts/yolo/postprocess_yolo.py "$image" "$result/output.bin"
+    .venv/bin/python -m scripts.npu.host finish "$bundle" "$result" "$image" ${options[@]+"${options[@]}"}
     ;;
 esac
