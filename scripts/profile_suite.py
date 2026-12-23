@@ -79,8 +79,7 @@ def build_summary(digest):
     if not lines:
         lines.extend(vitis_reports.synthesis_summary(reports))
         lines.extend(vitis_reports.route_summary(reports))
-    # Keep timing, resources and the MAC loop visible when details() truncates the table.
-    lines.sort(key=lambda row: row.startswith("FLINT_HLS loop=") and "MacLoop" not in row)
+    lines.sort(key=vitis_reports.report_order)
     return details("HLS and routed design", lines)
 
 

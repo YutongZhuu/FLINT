@@ -28,7 +28,8 @@ class TestHLSReports(unittest.TestCase):
         shutil.copy("scripts/flint.sh", self.root / "scripts")
         tools = self.root / "bin"
         tools.mkdir()
-        self.env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", VITIS_HOST="mock")
+        self.env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", VITIS_HOST="mock",
+                        SRAM_KIB="", CUS="", MAC_CHANNELS="")
         for name in ("flock", "xsct", "dtc", "xclbinutil", "bootgen"):
             tool(tools / name, "exit 0")
         tool(tools / "ssh", '[[ $1 == -- && $2 == mock ]]\nexec bash -ec "$3"')
@@ -102,10 +103,17 @@ done
 
     def test_default(self):
         reports = self.build()
-        self.assertNotIn("--profile", (self.job / "flags").read_text())
-        self.assertNotIn("--vivado.prop", (self.job / "flags").read_text())
+        flags = (self.job / "flags").read_text()
+        self.assertNotIn("--profile", flags)
+        self.assertIn("--define FLINT_MAC_CHANNELS=16", flags)
+        self.assertIn("--connectivity.nk flint_npu:1", flags)
+        self.assertEqual((self.job / "result/firmware/build-info").read_text(), "0 npu-v1 256 1\n")
+        self.assertNotIn("--vivado.prop", flags)
         self.assertIn("test_routed.dcp", (self.job / "vivado_args").read_text())
         summary = (reports / "summary.txt").read_text()
+        self.assertIn("cus=1 sram_kib=256", summary)
+        self.assertIn("mac_channels=16", summary)
+        self.assertIn("FLINT_WARN stage=hls-build loop=MacLoop achieved_ii=2 target_ii=1", summary)
         for field in ("latency_cycles=130", "estimated_period_ns=9.4", "dsp=128", "| DSPs |",
                       "worst_slack_ns=0.120", "0.120 0.000"):
             self.assertIn(field, summary)
@@ -114,15 +122,47 @@ done
 
     def test_counters(self):
         reports = self.build("counters")
-        self.assertIn("--profile.data", (self.job / "flags").read_text())
+        flags = (self.job / "flags").read_text()
+        self.assertIn("--profile.data flint_npu:flint_npu_1:", flags)
+        self.assertNotIn("flint_npu_2", flags)
         self.assertEqual(len(list(reports.rglob("flint_npu_csynth.rpt"))), 2)
+
+    def test_dual_cu(self):
+        self.env["CUS"] = "2"
+        self.build("counters")
+        flags = (self.job / "flags").read_text()
+        self.assertIn("--define FLINT_MAC_CHANNELS=8", flags)
+        self.assertIn("--connectivity.nk flint_npu:2", flags)
+        self.assertIn("--profile.data flint_npu:flint_npu_2:", flags)
+        self.assertEqual((self.job / "result/firmware/build-info").read_text(), "counters npu-v1 256 2\n")
+
+    def test_narrow_single_cu(self):
+        self.env["MAC_CHANNELS"] = "8"
+        self.build()
+        flags = (self.job / "flags").read_text()
+        self.assertIn("--define FLINT_MAC_CHANNELS=8", flags)
+        self.assertIn("--connectivity.nk flint_npu:1", flags)
+
+    def test_extra_wide_single_cu(self):
+        self.env["MAC_CHANNELS"] = "32"
+        self.build()
+        flags = (self.job / "flags").read_text()
+        self.assertIn("--define FLINT_MAC_CHANNELS=32", flags)
+        self.assertIn("--connectivity.nk flint_npu:1", flags)
 
     def test_upload_includes_report_collector(self):
         shutil.copytree("hw/hls", self.root / "hw/hls")
         shutil.copytree("scripts/vitis", self.root / "scripts/vitis")
         tool(self.root / "bin/ssh", 'mkdir staged && tar -xzf - -C staged')
         env = dict(self.env, VITIS_SETTINGS="/settings", PLATFORM="/platform", DEVICE_TREE_REPO="/dtg")
+        for cus, channels in (("1", "9"), ("2", "16"), ("2", "32")):
+            rejected = subprocess.run(["./scripts/flint.sh", "hls-build"], cwd=self.root,
+                                      env=dict(env, CUS=cus, MAC_CHANNELS=channels), capture_output=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn(b"MAC_CHANNELS", rejected.stderr)
+        env["MAC_CHANNELS"] = "8"
         subprocess.run(["./scripts/flint.sh", "hls-build"], cwd=self.root, env=env, check=True)
+        self.assertIn("export MAC_CHANNELS=8", (self.root / "staged/vitis.env").read_text())
         self.assertTrue((self.root / "staged/scripts/vitis/reports.py").is_file())
         self.assertTrue((self.root / "staged/hw/hls/ProgramBlock.h").is_file())
         self.assertTrue((self.root / "staged/scripts/vitis/relink.sh").is_file())
@@ -188,7 +228,8 @@ wait"''')
         self.assertNotIn("--vivado.prop", compile_line)
         self.assertIn("--vivado.prop", link_line)
         self.remote("hls-fetch")
-        for setting in (dict(SRAM_KIB="512"), dict(VITIS_PROFILE="0"), dict(PLATFORM="/other")):
+        for setting in (dict(SRAM_KIB="512"), dict(MAC_CHANNELS="8"), dict(CUS="2"),
+                        dict(VITIS_PROFILE="0"), dict(PLATFORM="/other")):
             self.assertIn("settings changed", self.remote("hls-relink", reject=True, **setting))
         self.assertIn("Invalid Vivado", self.remote("hls-relink", reject=True, VITIS_STRATEGY="bad name"))
         source = self.root / "hw/hls/Npu.h"

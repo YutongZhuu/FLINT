@@ -7,6 +7,9 @@
 #ifdef FLINT_MAC_TEST_IO
 extern "C" {
 uint64_t mac_words[4] = {};
+uint64_t mac_iterations = 0, mac_stripes = 0, mac_bubbles = 0;
+// Input words, windows, requantized words and stores, including local SRAM.
+uint64_t mac_stages[4] = {};
 // Total wide reads and the exclusive upper bound of their beat indices.
 uint64_t program_beats[2] = {};
 }
@@ -156,9 +159,16 @@ Commands:
 
 extern "C" void flint_npu(const flint::ProgramBeat *program, uint32_t *arena,
     uint32_t *status, uint32_t program_bytes, uint32_t arena_bytes, uint64_t tag) {
+#ifdef FLINT_VITIS_COSIM
+// Match the test bench allocations so the RTL adapters can marshal pointers.
+#pragma HLS INTERFACE m_axi port=program offset=slave bundle=gmem0 depth=256 max_read_burst_length=64 num_read_outstanding=16
+#pragma HLS INTERFACE m_axi port=arena offset=slave bundle=gmem1 depth=8192 max_read_burst_length=64 max_write_burst_length=64 num_read_outstanding=16 num_write_outstanding=16
+#pragma HLS INTERFACE m_axi port=status offset=slave bundle=gmem2 depth=4
+#else
 #pragma HLS INTERFACE m_axi port=program offset=slave bundle=gmem0 max_read_burst_length=64 num_read_outstanding=16
 #pragma HLS INTERFACE m_axi port=arena offset=slave bundle=gmem1 max_read_burst_length=64 max_write_burst_length=64 num_read_outstanding=16 num_write_outstanding=16
 #pragma HLS INTERFACE m_axi port=status offset=slave bundle=gmem2
+#endif
 #pragma HLS INTERFACE s_axilite port=program bundle=control
 #pragma HLS INTERFACE s_axilite port=arena bundle=control
 #pragma HLS INTERFACE s_axilite port=status bundle=control
@@ -167,7 +177,7 @@ extern "C" void flint_npu(const flint::ProgramBeat *program, uint32_t *arena,
 #pragma HLS INTERFACE s_axilite port=tag bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
   static uint32_t sram[flint::Capacity / 4];
-#pragma HLS BIND_STORAGE variable=sram type=ram_1p impl=uram
+#pragma HLS BIND_STORAGE variable=sram type=ram_2p impl=uram
 #pragma HLS RESET variable=sram off
   uint32_t pc = flint::NoCommand, filled = 0;
   const flint::Error error = flint::dispatch(program, arena, sram, program_bytes,

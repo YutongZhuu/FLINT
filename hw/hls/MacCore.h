@@ -1,28 +1,42 @@
 #ifndef FLINT_MAC_CORE_H
 #define FLINT_MAC_CORE_H
 
+#include <hls_stream.h>
 #include "Npu.h"
 #include "Int8Requantize.h"
 #include "ProgramBlock.h"
 
 #ifdef FLINT_MAC_TEST_IO
+extern "C" uint64_t mac_iterations, mac_stripes, mac_bubbles;
+extern "C" uint64_t mac_stages[4];
+#define COUNT_STAGE(stage) (++mac_stages[stage])
 #define COUNT_WORD(port) (++mac_words[port])
 #else
 #define COUNT_WORD(port) ((void)0)
+#define COUNT_STAGE(stage) ((void)0)
+#endif
+
+#ifndef FLINT_MAC_CHANNELS
+#define FLINT_MAC_CHANNELS 16
 #endif
 
 namespace {
-constexpr int M = 8; // output channels
+constexpr int M = FLINT_MAC_CHANNELS; // parallel output channels
 constexpr int P = 4; // adjacent pixels
 constexpr int R = 4; // reduction lanes
 constexpr int MaxWords = 16; // 64 pixels per stripe
-constexpr int WeightDepth = 4096;
-constexpr int AccumDepth = 128;
-static_assert((256 / M) * 128 <= WeightDepth, "large output block");
-static_assert((128 / M) * 256 <= WeightDepth, "medium output block");
-static_assert((64 / M) * (128 * 9 / R) <= WeightDepth, "deepest reduction");
-static_assert((64 / M) * MaxWords == AccumDepth, "accumulator capacity");
-static_assert((512 / R) * (MaxWords / 2) <= FLINT_LINE_DEPTH, "pointwise inputs");
+constexpr int Filters = 8; // filters per program transfer and result link
+constexpr int Links = M / Filters;
+constexpr int WeightBanks = M == 32 ? 16 : 8;
+constexpr int WeightDepth = 32768 / WeightBanks;
+static_assert(M == 8 || M == 16 || M == 32, "unsupported MAC width");
+constexpr int BankReads = M / WeightBanks;
+constexpr int AccumDepth = (64 / M) * MaxWords;
+static_assert(M == WeightBanks || M == 2 * WeightBanks, "one or two reads per weight bank");
+static_assert((256 / WeightBanks) * 128 <= WeightDepth, "large output block");
+static_assert((128 / WeightBanks) * 256 <= WeightDepth, "medium output block");
+static_assert((64 / WeightBanks) * (128 * 9 / R) <= WeightDepth, "deepest reduction");
+static_assert(M * P * AccumDepth * sizeof(int32_t) == 16 * 1024, "accumulator capacity");
 
 #ifdef __SYNTHESIS__
 using Operand = ap_int<9>;
@@ -43,60 +57,14 @@ static int32_t product(Operand x, Operand w) {
   return result;
 }
 
-// Each step consumes four input words and eight weight words. Keep the
-// accumulator address unique within a call. The next reduction step starts
-// only after all writes from this one have completed.
-static void multiply(const uint32_t window[MaxWords][R],
-    const uint32_t weights[M][WeightDepth], int32_t sums[M][P][AccumDepth],
-    int words, int groups, int reduction, int depth, int x_zero, int w_zero) {
-#pragma HLS INLINE off
-  int word = 0;
-  int base = reduction;
-MacLoop:
-  for (int i = 0; i < groups * words; ++i) {
-#pragma HLS PIPELINE II=1
-#pragma HLS LOOP_TRIPCOUNT min=1 max=128
-#pragma HLS DEPENDENCE variable=sums inter false
-    Operand activations[P][R];
-#pragma HLS ARRAY_PARTITION variable=activations complete dim=0
-    for (int r = 0; r < R; ++r) {
-#pragma HLS UNROLL
-      const uint32_t packed = window[word][r];
-      for (int p = 0; p < P; ++p) {
-#pragma HLS UNROLL
-        activations[p][r] = center(packed, p, x_zero);
-      }
-    }
-    for (int lane = 0; lane < M; ++lane) {
-#pragma HLS UNROLL
-      const uint32_t packed = weights[lane][base];
-      for (int p = 0; p < P; ++p) {
-#pragma HLS UNROLL
-        int32_t terms[R];
-#pragma HLS ARRAY_PARTITION variable=terms complete
-        for (int r = 0; r < R; ++r) {
-#pragma HLS UNROLL
-          terms[r] = product(activations[p][r], center(packed, r, w_zero));
-        }
-        const int32_t prior = reduction == 0 ? 0 : sums[lane][p][i];
-        sums[lane][p][i] = prior + (terms[0] + terms[1]) + (terms[2] + terms[3]);
-      }
-    }
-    if (++word == words) {
-      word = 0;
-      base += depth;
-    }
-  }
-}
-
-// One group of M filters in their original OIHW order. macShape() bounds
+// Stage eight filters in the original OIHW order. macShape() bounds
 // depth to 128 words for 1x1, 288 for 3x3 and 36 for the stem.
-using FilterGroup = flint::ProgramBlock<M * (128 * 9 / R)>;
+using FilterGroup = flint::ProgramBlock<Filters * (128 * 9 / R)>;
 
 // One block of 36 OIHW bytes represents either four 3x3 channels or one
 // 6x6 channel. Transpose once on load, matching the input window's R lanes.
 static void packSpatial(const FilterGroup &src, const uint32_t *sram,
-    uint32_t start, uint32_t weights[M][WeightDepth],
+    uint32_t start, uint32_t weights[WeightBanks][WeightDepth],
     int lane, int base, bool stem) {
 #pragma HLS INLINE
   uint32_t raw[9];
@@ -120,27 +88,104 @@ PackWeights:
   }
 }
 
-// Read only complete AXI words. A partial final 64-bit entry is padded
-// locally and never causes a read into the next row or past the buffer.
-static void loadRow(const uint32_t *x, const uint32_t *sram,
-    int src_offset, uint32_t start, int count,
-    uint64_t lines[R][FLINT_LINE_DEPTH], int bank, int base) {
-#pragma HLS INLINE
-  uint32_t low = 0;
-LoadWords:
-  for (int i = 0; i < count; ++i) {
+// Each channel carries one word of four pixels. The result links are split
+// into fixed groups of eight channels so each FIFO is at most 1024 bits wide.
+struct Window { uint32_t data[R]; };
+struct Result { int32_t data[Filters][P]; };
+using WordStream = hls::stream<uint32_t>;
+using Windows = hls::stream<Window>;
+using Results = hls::stream<Result>;
+
+struct Block {
+  int c, h, w, k, left, top, stride;
+  int rows, rowWords, stripe, depth, active, groups;
+  int width(int x) const { return rowWords - x < stripe ? rowWords - x : stripe; }
+};
+
+// Spatial layers traverse new rows in channel order once per output block.
+// Pointwise layers visit the same CHW planes in flat stripes.
+static void loadInputs(const uint32_t *x, const uint32_t *sram, int src,
+    Block b, WordStream &inputs) {
+#pragma HLS INLINE off
+  const bool point = b.k == 1;
+  const int plane = b.h * b.w / 4;
+  const int step = point ? b.stripe : b.w / 4;
+  for (int offset = 0; offset < plane; offset += step) {
+    const int count = plane - offset < step ? plane - offset : step;
+    for (int ic = 0; ic < b.c; ++ic) {
+      const int start = ic * plane + offset;
+    LoadWords:
+      for (int i = 0; i < count; ++i) {
 #pragma HLS PIPELINE II=1
-    uint32_t value;
-    if (src_offset < 0) {
-      value = x[start + i];
-      COUNT_WORD(0);
-    } else {
-      value = sram[src_offset + start + i];
+        COUNT_STAGE(0);
+        if (src < 0) {
+          inputs.write(x[start + i]);
+          COUNT_WORD(0);
+        } else {
+          inputs.write(sram[src + start + i]);
+        }
+      }
     }
-    if (!(i & 1))
+  }
+}
+
+// As each fourth channel arrives, emit its windows directly. Only the
+// preceding three channels of this stripe need buffering for pointwise MACs.
+static void pointWindows(WordStream &inputs, Windows &windows, Block b) {
+#pragma HLS INLINE
+  uint32_t held[R - 1][MaxWords];
+#pragma HLS ARRAY_PARTITION variable=held complete dim=1
+  for (int x = 0; x < b.rowWords; x += b.stripe) {
+    const int words = b.width(x);
+    int word = 0, lane = 0;
+  PointLoop:
+    for (int i = 0; i < words * b.c; ++i) {
+#pragma HLS PIPELINE II=1
+      const uint32_t value = inputs.read();
+      if (lane < R - 1) {
+        held[lane][word] = value;
+      } else {
+        Window window;
+        for (int r = 0; r < R - 1; ++r) {
+#pragma HLS UNROLL
+          window.data[r] = held[r][word];
+        }
+        window.data[R - 1] = value;
+        COUNT_STAGE(1);
+        windows.write(window);
+      }
+      if (++word == words) {
+        word = 0;
+        lane = (lane + 1) % R;
+      }
+    }
+  }
+}
+
+// Keep the fill pipeline running across channels. If the last 64-bit
+// entry is short, zero its upper word without reading past the row.
+static void fillLine(WordStream &inputs, uint64_t lines[R][FLINT_LINE_DEPTH],
+    int y, int c, int words, int pitch, bool stem) {
+#pragma HLS INLINE
+  const int slot = stem ? (y / 2) % 3 : y % 3;
+  const int base = slot * (stem ? c : c / R) * pitch;
+  uint32_t low = 0;
+  int ic = 0, word = 0;
+FillLine:
+  for (int i = 0; i < c * words; ++i) {
+#pragma HLS PIPELINE II=1
+    const uint32_t value = inputs.read();
+    if (!(word & 1))
       low = value;
-    if ((i & 1) || i + 1 == count)
-      lines[bank][base + i / 2] = (i & 1) ? low | ((uint64_t)value << 32) : low;
+    if ((word & 1) || word + 1 == words) {
+      const int bank = stem ? y % 2 : ic % R;
+      const int pos = base + (stem ? ic : ic / R) * pitch + word / 2;
+      lines[bank][pos] = (word & 1) ? low | ((uint64_t)value << 32) : low;
+    }
+    if (++word == words) {
+      word = 0;
+      ++ic;
+    }
   }
 }
 
@@ -160,9 +205,9 @@ static uint64_t span(const uint64_t *line, int base, int pitch, int col) {
 // Spatial inputs use three rolling rows per bank. For 3x3, bank selects
 // channel modulo four. For 6x6, banks zero and one hold even and odd rows,
 // and each of nine taps consumes a 2x2 subwindow of the same channel.
-static void gather(const uint64_t lines[R][FLINT_LINE_DEPTH],
-    uint32_t window[MaxWords][R], int words, int pitch, int channels,
-    int group, int row, int col, int h, int w, int sw, bool stem, int x_zero) {
+static void gatherWord(const uint64_t lines[R][FLINT_LINE_DEPTH],
+    Window &window, int pitch, int channels,
+    int group, int row, int start, int h, int w, int sw, bool stem, int x_zero) {
 #pragma HLS INLINE
   int bases[R];
 #pragma HLS ARRAY_PARTITION variable=bases complete
@@ -172,34 +217,267 @@ static void gather(const uint64_t lines[R][FLINT_LINE_DEPTH],
     const int slot = stem ? (y / 2) % 3 : y % 3;
     bases[bank] = y >= 0 && y < h ? (slot * channels + group) * pitch : -1;
   }
-GatherWords:
-  for (int i = 0; i < words; ++i) {
-#pragma HLS PIPELINE II=1
-#pragma HLS LOOP_TRIPCOUNT min=1 max=16
-    const int start = col + i * P * sw;
-    uint64_t spans[R];
+  uint64_t spans[R];
 #pragma HLS ARRAY_PARTITION variable=spans complete
-    for (int bank = 0; bank < R; ++bank) {
+  for (int bank = 0; bank < R; ++bank) {
 #pragma HLS UNROLL
-      spans[bank] = bases[bank] < 0 || (stem && bank >= 2) ? 0 :
-          span(lines[bank], bases[bank], pitch, start);
+    spans[bank] = bases[bank] < 0 || (stem && bank >= 2) ? 0 :
+        span(lines[bank], bases[bank], pitch, start);
+  }
+  for (int r = 0; r < R; ++r) {
+#pragma HLS UNROLL
+    const int y = row + (stem ? r / 2 : 0);
+    const uint64_t bytes = spans[stem ? (y & 1) : r];
+    uint32_t packed = 0;
+    for (int p = 0; p < P; ++p) {
+#pragma HLS UNROLL
+      const int offset = p * sw + (stem ? r % 2 : 0);
+      const int x = start + offset;
+      const uint8_t value = y >= 0 && y < h && x >= 0 && x < w
+          ? (uint8_t)(bytes >> (8 * offset)) : (uint8_t)x_zero;
+      packed |= (uint32_t)value << (8 * p);
     }
-    for (int r = 0; r < R; ++r) {
-#pragma HLS UNROLL
-      const int y = row + (stem ? r / 2 : 0);
-      const uint64_t bytes = spans[stem ? (y & 1) : r];
-      uint32_t packed = 0;
-      for (int p = 0; p < P; ++p) {
-#pragma HLS UNROLL
-        const int offset = p * sw + (stem ? r % 2 : 0);
-        const int x = start + offset;
-        const uint8_t value = y >= 0 && y < h && x >= 0 && x < w
-            ? (uint8_t)(bytes >> (8 * offset)) : (uint8_t)x_zero;
-        packed |= (uint32_t)value << (8 * p);
+    window.data[r] = packed;
+  }
+}
+
+static void formWindows(WordStream &inputs, Windows &windows, Block b, int x_zero) {
+#pragma HLS INLINE off
+  uint64_t lines[R][FLINT_LINE_DEPTH];
+#pragma HLS ARRAY_PARTITION variable=lines complete dim=1
+#pragma HLS BIND_STORAGE variable=lines type=ram_2p impl=bram
+  if (b.k == 1) {
+    pointWindows(inputs, windows, b);
+    return;
+  }
+  const bool stem = b.k == 6;
+  const int pitch = (b.w + 7) / 8;
+  const int channels = stem ? b.c : b.c / R;
+  const int step = stem ? 2 : 1;
+  int loaded = 0;
+  for (int y = 0; y < b.rows; ++y) {
+    const int first = y * b.stride - b.top;
+    const int end = first + b.k < b.h ? first + b.k : b.h;
+    for (int iy = loaded; iy < end; ++iy)
+      fillLine(inputs, lines, iy, b.c, b.w / 4, pitch, stem);
+    loaded = end;
+    for (int x = 0; x < b.rowWords; x += b.stripe) {
+      const int words = b.width(x);
+      int group = 0, tap = 0, word = 0;
+    WindowLoop:
+      for (int i = 0; i < words * b.depth; ++i) {
+#pragma HLS PIPELINE II=1
+#pragma HLS LOOP_TRIPCOUNT min=1 max=4608
+        Window window;
+        gatherWord(lines, window, pitch, channels, group, first + step * (tap / 3),
+            (x + word) * P * b.stride - b.left + step * (tap % 3),
+            b.h, b.w, b.stride, stem, x_zero);
+        COUNT_STAGE(1);
+        windows.write(window);
+        if (++word == words) {
+          word = 0;
+          if (++tap == 9) {
+            tap = 0;
+            ++group;
+          }
+        }
       }
-      window[i][r] = packed;
     }
   }
+}
+
+// One pipeline invocation per stripe, including all reduction channels and
+// spatial taps. Revisit a partial sum only after at least four issue slots.
+// A very short tail inserts bubbles. These consume no inputs or weights.
+static void macStripes(Windows &windows, Results results[Links],
+    const uint32_t weights[WeightBanks][WeightDepth], Block b, int x_zero, int w_zero) {
+#pragma HLS INLINE off
+  int32_t sums[M][P][AccumDepth];
+#pragma HLS ARRAY_PARTITION variable=sums complete dim=1
+#pragma HLS ARRAY_PARTITION variable=sums complete dim=2
+#pragma HLS BIND_STORAGE variable=sums type=ram_2p impl=lutram
+  for (int y = 0; y < b.rows; ++y) {
+    for (int x = 0; x < b.rowWords; x += b.stripe) {
+      Window cache[MaxWords];
+#pragma HLS ARRAY_PARTITION variable=cache complete dim=1
+      const int words = b.width(x);
+      const int slots = b.groups * words;
+      const int period = slots < 4 ? 4 : slots;
+      int index = 0, word = 0, reduction = 0, base = 0;
+#ifdef FLINT_MAC_TEST_IO
+      ++mac_stripes;
+      mac_bubbles += (period - slots) * b.depth;
+#endif
+    MacLoop:
+      for (int i = 0; i < period * b.depth; ++i) {
+#pragma HLS PIPELINE II=1
+#pragma HLS LOOP_TRIPCOUNT min=4 max=36864
+#pragma HLS DEPENDENCE variable=sums type=inter direction=RAW distance=4 true
+        if (index < slots) {
+#ifdef FLINT_MAC_TEST_IO
+          ++mac_iterations;
+#endif
+          Window window;
+          if (index < words) {
+            window = windows.read();
+            cache[word] = window;
+          } else {
+            window = cache[word];
+          }
+          Operand activations[P][R];
+#pragma HLS ARRAY_PARTITION variable=activations complete dim=0
+          for (int r = 0; r < R; ++r) {
+#pragma HLS UNROLL
+            for (int p = 0; p < P; ++p) {
+#pragma HLS UNROLL
+              activations[p][r] = center(window.data[r], p, x_zero);
+            }
+          }
+          Result finalSums[Links];
+#pragma HLS ARRAY_PARTITION variable=finalSums complete dim=1
+          for (int lane = 0; lane < M; ++lane) {
+#pragma HLS UNROLL
+            const uint32_t packed = weights[lane % WeightBanks][base + (lane / WeightBanks) * b.depth];
+            for (int p = 0; p < P; ++p) {
+#pragma HLS UNROLL
+              int32_t terms[R];
+#pragma HLS ARRAY_PARTITION variable=terms complete
+              for (int r = 0; r < R; ++r) {
+#pragma HLS UNROLL
+                terms[r] = product(activations[p][r], center(packed, r, w_zero));
+              }
+              const int32_t prior = reduction == 0 ? 0 : sums[lane][p][index];
+              const int32_t dot = (terms[0] + terms[1]) + (terms[2] + terms[3]);
+              const int32_t updated = prior + dot;
+              sums[lane][p][index] = updated;
+              finalSums[lane / Filters].data[lane % Filters][p] = updated;
+            }
+          }
+          if (reduction == b.depth - 1) {
+            for (int link = 0; link < Links; ++link) {
+#pragma HLS UNROLL
+              results[link].write(finalSums[link]);
+            }
+          }
+          if (++word == words) {
+            word = 0;
+            base += BankReads * b.depth;
+          }
+        }
+        if (++index == period) {
+          index = 0;
+          base = ++reduction;
+        }
+      }
+    }
+  }
+}
+
+// Unpack one group while the result FIFOs accept the following group. Only
+// the active channels reach the single set of four requantizers.
+static void requantize(Results results[Links], WordStream &codes, Block b,
+    const int32_t biases[256], const uint32_t lut[P][64], int silu,
+    uint32_t multiplier, int y_zero) {
+#pragma HLS INLINE off
+  int32_t tile[M][P][MaxWords];
+#pragma HLS ARRAY_PARTITION variable=tile complete dim=1
+#pragma HLS ARRAY_PARTITION variable=tile complete dim=2
+#pragma HLS BIND_STORAGE variable=tile type=ram_1p impl=lutram
+  for (int y = 0; y < b.rows; ++y) {
+    for (int x = 0; x < b.rowWords; x += b.stripe) {
+      const int words = b.width(x);
+      for (int start = 0; start < b.active; start += M) {
+      Receive:
+        for (int i = 0; i < words; ++i) {
+#pragma HLS PIPELINE II=1
+          for (int link = 0; link < Links; ++link) {
+#pragma HLS UNROLL
+            const Result packet = results[link].read();
+            for (int lane = 0; lane < Filters; ++lane) {
+#pragma HLS UNROLL
+              for (int p = 0; p < P; ++p) {
+#pragma HLS UNROLL
+                tile[link * Filters + lane][p][i] = packet.data[lane][p];
+              }
+            }
+          }
+        }
+        const int active = b.active - start < M ? b.active - start : M;
+        int lane = 0, word = 0;
+      RequantLoop:
+        for (int i = 0; i < active * words; ++i) {
+#pragma HLS PIPELINE II=1
+          uint32_t packed = 0;
+          const int32_t bias = biases[start + lane];
+          for (int p = 0; p < P; ++p) {
+#pragma HLS UNROLL
+            const int8_t q = flint_int8::requantize(tile[lane][p][word], bias, multiplier, y_zero);
+            const uint8_t code = (uint8_t)(q + 128);
+            const uint8_t value = silu ?
+                (uint8_t)(lut[p][code >> 2] >> (8 * (code & 3))) : (uint8_t)q;
+            packed |= (uint32_t)value << (8 * p);
+          }
+          COUNT_STAGE(2);
+          codes.write(packed);
+          if (++word == words) {
+            word = 0;
+            ++lane;
+          }
+        }
+      }
+    }
+  }
+}
+
+static void storeOutputs(WordStream &codes, Block b, uint32_t *output,
+    uint32_t *sram, int dst, uint32_t offset) {
+#pragma HLS INLINE off
+  const int plane = b.rowWords * b.rows;
+  for (int y = 0; y < b.rows; ++y) {
+    for (int x = 0; x < b.rowWords; x += b.stripe) {
+      const int words = b.width(x);
+      for (int c = 0; c < b.active; ++c) {
+        const uint32_t start = offset + c * plane + y * b.rowWords + x;
+      StoreWords:
+        for (int i = 0; i < words; ++i) {
+#pragma HLS PIPELINE II=1
+          COUNT_STAGE(3);
+          const uint32_t value = codes.read();
+          if (dst < 0) {
+            output[start + i] = value;
+            COUNT_WORD(3);
+          } else {
+            sram[dst + start + i] = value;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Command validation makes input and output disjoint, including SRAM to
+// SRAM convolutions. One reader and one writer use independent memory ports.
+static void pipelineBlock(const uint32_t *x, uint32_t *output, uint32_t *sram,
+    int src, int dst, uint32_t offset, Block b, const uint32_t weights[WeightBanks][WeightDepth],
+    const int32_t biases[256], const uint32_t lut[P][64],
+    int x_zero, int w_zero, int y_zero, int silu, uint32_t multiplier) {
+#pragma HLS INLINE off
+#pragma HLS DATAFLOW
+#pragma HLS STREAM variable=sram type=unsync
+  WordStream inputs, codes;
+  Windows windows;
+  Results results[Links];
+#pragma HLS ARRAY_PARTITION variable=results complete dim=1
+#pragma HLS STREAM variable=inputs depth=2048
+#pragma HLS STREAM variable=windows depth=512
+#pragma HLS STREAM variable=results depth=32
+#pragma HLS STREAM variable=codes depth=2048
+#pragma HLS BIND_STORAGE variable=results type=fifo impl=lutram
+  loadInputs(x, sram, src, b, inputs);
+  formWindows(inputs, windows, b, x_zero);
+  macStripes(windows, results, weights, b, x_zero, w_zero);
+  requantize(results, codes, b, biases, lut, silu, multiplier, y_zero);
+  storeOutputs(codes, b, output, sram, dst, offset);
 }
 
 // Negative offsets read from DDR. Other offsets select the shared SRAM.
@@ -234,34 +512,27 @@ static void runMac(const uint32_t *x, const flint::ProgramBeat *program,
   const int channels = stem ? c : c / R;
   const int taps = point ? 1 : 9;
   const int depth = channels * taps;
-  const int pitch = (w + 7) / 8;
   // Select a power-of-two output block that fits all reduction words.
   const int block = depth <= 128 ? 256 : depth <= 256 ? 128 : 64;
-  const int input_words = h * w / 4;
   const int output_words = oh * ow / 4;
   const int row_words = point ? output_words : ow / 4;
   const int rows = point ? 1 : oh;
 
-  uint32_t weights[M][WeightDepth];
+  uint32_t weights[WeightBanks][WeightDepth];
   int32_t biases[256];
-  uint64_t lines[R][FLINT_LINE_DEPTH];
-  uint32_t window[MaxWords][R];
-  int32_t sums[M][P][AccumDepth];
 #pragma HLS ARRAY_PARTITION variable=weights complete dim=1
+#if FLINT_MAC_CHANNELS > 8
+#pragma HLS BIND_STORAGE variable=weights type=ram_2p impl=uram
+#else
 #pragma HLS BIND_STORAGE variable=weights type=ram_1p impl=uram
-#pragma HLS ARRAY_PARTITION variable=lines complete dim=1
-#pragma HLS BIND_STORAGE variable=lines type=ram_2p impl=bram
-#pragma HLS ARRAY_PARTITION variable=window complete dim=2
-#pragma HLS ARRAY_PARTITION variable=sums complete dim=1
-#pragma HLS ARRAY_PARTITION variable=sums complete dim=2
-#pragma HLS BIND_STORAGE variable=sums type=ram_2p impl=lutram
+#endif
 
 OutputBlocks:
   for (int m0 = 0; m0 < m; m0 += block) {
     const int active = m - m0 < block ? m - m0 : block;
     const int groups = (active + M - 1) / M;
-    // Trade spatial extent for channel reuse within the same 128 addresses.
-    const int stripe = groups <= 8 ? MaxWords : groups <= 16 ? 8 : 4;
+    // Keep at most 1024 (channel, word) pairs across all accumulator banks.
+    const int stripe = active <= 64 ? MaxWords : active <= 128 ? 8 : 4;
     flint::ProgramBlock<256> biasBlock;
     biasBlock.load(program, bias + m0, active, bias_local < 0 ? -1 : bias_local + m0, 2);
   CacheBiases:
@@ -269,21 +540,24 @@ OutputBlocks:
 #pragma HLS PIPELINE II=1
       biases[local] = (int32_t)biasBlock.parameter(sram, local);
     }
-    // Read adjacent filters together before transposing into the MAC banks.
-    // The last group can be partial, so only fetch valid output channels.
+    // Keep the eight-filter burst buffer independent of compute width. A
+    // wide group takes two or four fills, some of which may be all padding.
   CacheWeights:
-    for (int group = 0; group < groups; ++group) {
-      const int remaining = active - group * M;
-      const int valid = remaining < M ? remaining : M;
-      const int offset = (m0 + group * M) * depth;
-      const int base = group * depth;
+    for (int group = 0; group < groups * Links; ++group) {
+      const int remaining = active - group * Filters;
+      const int valid = remaining <= 0 ? 0 : remaining < Filters ? remaining : Filters;
+      const int base = (group * Filters / WeightBanks) * depth;
       FilterGroup filters;
-      filters.load(program, weight + offset, valid * depth,
-          weight_local < 0 ? -1 : weight_local + offset, 1);
+      if (valid) {
+        const int offset = (m0 + group * Filters) * depth;
+        filters.load(program, weight + offset, valid * depth,
+            weight_local < 0 ? -1 : weight_local + offset, 1);
+      }
     CacheLanes:
-      for (int lane = 0; lane < M; ++lane) {
-        const int start = lane * depth;
-        if (lane >= valid) {
+      for (int f = 0; f < Filters; ++f) {
+        const int lane = (group * Filters) % WeightBanks + f;
+        const int start = f * depth;
+        if (f >= valid) {
         PadWeights:
           for (int i = 0; i < depth; ++i) {
 #pragma HLS PIPELINE II=1
@@ -303,93 +577,12 @@ OutputBlocks:
       }
     }
 
-    int loaded = 0;
-  OutputRows:
-    for (int y = 0; y < rows; ++y) {
-      const int first_y = y * stride - top;
-      // Only new rows enter the ring. A pointwise layer instead traverses
-      // each channel as one flat plane, including non-word-aligned widths.
-      if (!point) {
-        const int end = first_y + k < h ? first_y + k : h;
-      LoadNewRows:
-        for (int iy = loaded; iy < end; ++iy) {
-          const int slot = stem ? (iy / 2) % 3 : iy % 3;
-        LoadChannels:
-          for (int ic = 0; ic < c; ++ic) {
-            const int bank = stem ? iy % 2 : ic % R;
-            const int group = stem ? ic : ic / R;
-            const uint32_t offset = (uint32_t)ic * input_words;
-            loadRow(x, sram, src_offset, offset + iy * (w / 4), w / 4, lines, bank,
-                (slot * channels + group) * pitch);
-          }
-        }
-        loaded = end > 0 ? end : 0;
-      }
-    Stripes:
-      for (int x0 = 0; x0 < row_words; x0 += stripe) {
-        const int words = row_words - x0 < stripe ? row_words - x0 : stripe;
-        if (point) {
-        LoadPoint:
-          for (int ic = 0; ic < c; ++ic) {
-            const uint32_t offset = (uint32_t)ic * input_words;
-            loadRow(x, sram, src_offset, offset + x0, words, lines, ic % R,
-                (ic / R) * (stripe / 2));
-          }
-        }
-      ReductionGroups:
-        for (int group = 0; group < channels; ++group) {
-        Taps:
-          for (int tap = 0; tap < taps; ++tap) {
-            if (point) {
-            PointWindow:
-              for (int i = 0; i < words; ++i) {
-#pragma HLS PIPELINE II=1
-                for (int r = 0; r < R; ++r) {
-#pragma HLS UNROLL
-                  const uint64_t pair = lines[r][group * (stripe / 2) + i / 2];
-                  window[i][r] = (uint32_t)(pair >> (32 * (i & 1)));
-                }
-              }
-            } else {
-              const int step = stem ? 2 : 1;
-              gather(lines, window, words, pitch, channels, group,
-                  first_y + step * (tap / 3), x0 * P * stride - left + step * (tap % 3),
-                  h, w, stride, stem, x_zero);
-            }
-            multiply(window, weights, sums, words, groups, group * taps + tap,
-                depth, x_zero, w_zero);
-          }
-        }
-      Drain:
-        for (int local = 0; local < active; ++local) {
-          const uint32_t offset = (uint32_t)(m0 + local) * output_words;
-          const int32_t b = biases[local];
-        StoreWords:
-          for (int i = 0; i < words; ++i) {
-#pragma HLS PIPELINE II=1
-            uint32_t packed = 0;
-            for (int p = 0; p < P; ++p) {
-#pragma HLS UNROLL
-              const int32_t sum = sums[local % M][p][(local / M) * words + i];
-              const int8_t q = flint_int8::requantize(sum, b, multiplier, y_zero);
-              const uint8_t code = (uint8_t)(q + 128);
-              const uint8_t value = silu ?
-                  (uint8_t)(lut[p][code >> 2] >> (8 * (code & 3))) : (uint8_t)q;
-              packed |= (uint32_t)value << (8 * p);
-            }
-            const uint32_t index = offset + y * row_words + x0 + i;
-            if (dst_offset < 0) {
-              output[output_base + index] = packed;
-              COUNT_WORD(3);
-            } else {
-              sram[dst_offset + index] = packed;
-            }
-          }
-        }
-      }
-    }
+    const Block b{c, h, w, k, left, top, stride, rows, row_words, stripe, depth, active, groups};
+    pipelineBlock(x, output, sram, src_offset, dst_offset, output_base + (uint32_t)m0 * output_words,
+        b, weights, biases, lut, x_zero, w_zero, y_zero, silu, multiplier);
   }
 }
 } // namespace
 #undef COUNT_WORD
+#undef COUNT_STAGE
 #endif

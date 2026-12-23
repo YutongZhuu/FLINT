@@ -3,18 +3,20 @@
 
 workflow := hls-build hls-relink hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
 inference := run-local run probe benchmark profile
-.PHONY: help build test simulate sim-sweep profile-suite $(inference) $(workflow)
+.PHONY: help build test simulate sim-sweep profile-suite mac-profile hls-cosim $(inference) $(workflow)
 
 help:
 	@printf '%s\n' \
 	  'make test            Run local compiler, kernel, host and runner checks (SWEEP=1 for 120 more schedules)' \
 	  'make run-local       Run the native kernel and print detections (IMAGE=path)' \
+	  'make mac-profile     Compare pipeline work and local ONNX Runtime CPU latency' \
+	  'make hls-cosim       Profile stage stalls locally on a Vitis HLS host (MAC_CHANNELS=16)' \
 	  'make simulate        Verify a program against ONNX Runtime (SIM_ARGS=...)' \
 	  'make sim-sweep       Compare placement and tiling schedules' \
 	  '' \
 	  'Set SSH hosts and Vitis paths in .env (see .env.example).' \
 	  'make sysroot-jammy   Fetch the Ubuntu arm64 sysroot' \
-	  'make hls-build       Start Vitis firmware build (SRAM_KIB=256 CUS=2)' \
+	  'make hls-build       Start Vitis firmware build (SRAM_KIB=256 CUS=1 MAC_CHANNELS=16)' \
 	  'make hls-relink      Retry implementation with the last matching kernel (VITIS_STRATEGY=...)' \
 	  'make build           Compile the FLNT program, host endpoints and Arm XRT runner' \
 	  'make hls-logs        Follow the Vitis job until it finishes' \
@@ -36,7 +38,10 @@ run-local: build/npu/runner
 build $(inference): .venv/.onnxruntime
 	@./scripts/flint.sh $@ $(SIM_ARGS)
 
-test: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so build/npu/runner
+test: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so \
+      build/npu/engine256x8.so build/npu/engine256x32.so build/npu/runner build/npu/runner-dual \
+      build/npu/cosim
+	@build/npu/cosim
 	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 
 simulate: build/bus-input.bin .venv/.onnxruntime
@@ -45,25 +50,42 @@ simulate: build/bus-input.bin .venv/.onnxruntime
 sim-sweep: .venv/.onnxruntime
 	@.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
 
+hls-cosim:
+	@vitis_hls -f scripts/vitis/cosim.tcl
+
+mac-profile: build/bus-input.bin .venv/.onnxruntime
+	@.venv/bin/python -m scripts.npu.pipeline
+
 profile-suite: .venv/.onnxruntime
 	@.venv/bin/python -m scripts.profile_suite
 
-kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h
-native_flags := -O3 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-label
+kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h tests/npu/native/hls_stream.h
+native_flags := -Itests/npu/native -O3 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-label
 
-build/npu/engine%.so: $(kernel)
+build/npu/cosim: tests/npu/cosim.cpp $(kernel) Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++14 $(native_flags) -DFLINT_NPU_KIB=$* -DFLINT_MAC_TEST_IO -fPIC -shared $< -o $@
+	$(CXX) -std=c++14 $(native_flags) -Ihw/hls $< hw/hls/Npu.cpp -o $@
+
+build/npu/engine%x8.so build/npu/runner-dual build/npu/second.o: width_flag := -DFLINT_MAC_CHANNELS=8
+build/npu/engine%x32.so: width_flag := -DFLINT_MAC_CHANNELS=32
+build/npu/engine%.so: $(kernel) Makefile
+	@mkdir -p $(@D)
+	$(CXX) -std=c++14 $(native_flags) $(width_flag) -DFLINT_NPU_KIB=$(firstword $(subst x, ,$*)) \
+		-DFLINT_MAC_TEST_IO -fPIC -shared $< -o $@
 
 # The native runner can execute either supported program size. The schedule
 # still limits the actual SRAM used by the program (256 KiB by default).
 build/npu/second.o: $(kernel) Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++14 $(native_flags) -DFLINT_NPU_KIB=512 -Dflint_npu=fake_npu_2 -c $< -o $@
+	$(CXX) -std=c++14 $(native_flags) $(width_flag) -DFLINT_NPU_KIB=512 -Dflint_npu=fake_npu_2 -c $< -o $@
 
-build/npu/runner: driver/npu_runner.cpp $(kernel) build/npu/second.o $(wildcard tests/npu/native/xrt/*.h)
-	$(CXX) -std=c++17 $(native_flags) -DFLINT_NPU_KIB=512 -Ihw/hls -Itests/npu/native \
-		$< hw/hls/Npu.cpp build/npu/second.o -o $@
+build/npu/runner build/npu/runner-dual: driver/npu_runner.cpp $(kernel) $(wildcard tests/npu/native/xrt/*.h) Makefile
+	@mkdir -p $(@D)
+	$(CXX) -std=c++17 $(native_flags) $(width_flag) $(mock_flag) -DFLINT_NPU_KIB=512 -Ihw/hls \
+		$< hw/hls/Npu.cpp $(filter %.o,$^) -o $@
+
+build/npu/runner-dual: mock_flag := -DFLINT_MOCK_DUAL
+build/npu/runner-dual: build/npu/second.o
 
 .venv/.onnxruntime: .venv/.requirements
 	.venv/bin/python -m pip install --quiet onnxruntime

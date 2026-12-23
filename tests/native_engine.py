@@ -12,11 +12,16 @@ BUILD = Path("build/npu").resolve()
 
 
 class Engine:
-    def __init__(self, kib):
+    def __init__(self, kib, channels=16):
         self.capacity = kib * 1024
-        lib = ct.CDLL(str(BUILD / f"engine{kib}.so"))
+        suffix = "" if channels == 16 else f"x{channels}"
+        lib = ct.CDLL(str(BUILD / f"engine{kib}{suffix}.so"))
         self.words = (ct.c_uint64 * 4).in_dll(lib, "mac_words")
         self.beats = (ct.c_uint64 * 2).in_dll(lib, "program_beats")
+        self.iterations = ct.c_uint64.in_dll(lib, "mac_iterations")
+        self.stripes = ct.c_uint64.in_dll(lib, "mac_stripes")
+        self.bubbles = ct.c_uint64.in_dll(lib, "mac_bubbles")
+        self.stages = (ct.c_uint64 * 4).in_dll(lib, "mac_stages")
         self.kernel = lib.flint_npu
         self.kernel.argtypes = [ct.c_void_p] * 3 + [ct.c_uint32] * 2 + [ct.c_uint64]
         self.kernel.restype = None
@@ -36,6 +41,8 @@ class Engine:
         status = np.full(4, 0xffffffff, "<u4")
         self.words[:] = [0] * 4
         self.beats[:] = [0, 0]
+        self.iterations.value = self.stripes.value = self.bubbles.value = 0
+        self.stages[:] = [0] * 4
         self.kernel(code.ctypes.data, arena.ctypes.data, status.ctypes.data,
                     size, arena.nbytes, tag)
         assert self.beats[1] <= code.nbytes // 32, "read beyond the final program beat"

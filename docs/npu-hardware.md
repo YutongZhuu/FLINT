@@ -1,14 +1,14 @@
 # FLNT v1 on the KV260
 
 The `flint_npu` kernel runs a complete [FLNT v1 program](simulator.md#binary-format-v1)
-in one launch per frame. The compiler owns placement and lifetimes. Each
-compute unit (CU) executes its stream in order and has its own activation
-arena in DDR and its own on-chip SRAM. Two CUs can run independent frames
-from the same immutable program buffer.
+in one launch per frame. The compiler owns placement and lifetimes.
+The default compute unit (CU) executes the stream in order with one
+activation arena in DDR, one on-chip scratchpad and one [16-channel
+MAC array](mac.md). A second CU is optional for independent frames.
 
-**Validation status** — The HLS C++ source and runner have been exercised
-natively. Synthesis, timing, resource fit, the real XRT build and board
-execution still need verification.
+**Validation status** — The pipelined kernel and runner have been exercised
+natively. Synthesis, timing, resource fit and board execution for this
+design still need verification.
 
 ## Run without Xilinx tools
 
@@ -21,10 +21,40 @@ The second command adds 120 schedules spanning five SRAM budgets up to
 512 KiB, six tile heights, two execution orders and two placement policies.
 Each run checks the three raw heads against the ONNX-verified reference
 and compares instrumented C++ activation reads, writes and constant reads
-with the simulator. The native runner uses two separately compiled
-instances and a mock XRT runtime with separate host and device storage.
-This checks buffer synchronization and independent state. The mock runs
-synchronously and cannot predict hardware throughput.
+with the simulator. The default native runner links one wide kernel.
+Tests also replay 8-, 16- and 32-channel kernels and build a second
+runner with two independent 8-channel kernels.
+The mock XRT runtime keeps separate host and device storage to check
+synchronization. It runs synchronously and cannot predict hardware throughput.
+
+## Profile the pipeline
+
+Run `make mac-profile` locally for [stage counts and the CPU baseline](mac.md#comparison-with-the-aligned-loader).
+The native stream substitute checks for missing or extra packets. Its
+queues are unbounded because C simulation runs stages sequentially.
+
+For cycle and stall measurements, run the following **on a Vitis 2022.1
+host** from this checkout with the Vitis environment loaded.
+
+```sh
+make hls-cosim MAC_CHANNELS=16
+make hls-cosim MAC_CHANNELS=32
+```
+
+The [Tcl script](../scripts/vitis/cosim.tcl) recreates `build/cosim-<width>`
+for the [KV260 part](https://xilinx.github.io/xup_high_level_synthesis_design_flow/index.html)
+at a 5 ns target period. The [test bench](../tests/npu/cosim.cpp) checks
+four launches covering pointwise and spatial convolution in DDR and SRAM.
+It includes multiple stripes and partial groups. The co-simulation uses
+the kernel's bounded FIFOs and enables
+[dataflow profiling](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/cosim_design).
+Open `pipelineBlock` in the project's
+[Dataflow Viewer](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/Dataflow-Viewer).
+Record each process's latency, interval, time blocked on reads and writes,
+and peak channel occupancy. If `macStripes` waits for windows, inspect
+`loadInputs` and `formWindows`. If result writes block, inspect `requantize`
+and `storeOutputs`. These short cases check the pipeline under simulated
+memory timing. Use the board for whole-frame latency.
 
 ## Build and check on the KV260
 
@@ -39,6 +69,7 @@ make hls-build build hls-logs hls-fetch
 Start with `build/reports/summary.txt`. The build records estimated clock
 period, loop initiation intervals and latency when Vitis supplies XML,
 the `MacLoop` table row, and counts of relevant compiler warning lines.
+The summary flags reported stage loops with an achieved II above one.
 These counts can overlap. Inspect `compile.log` and the HLS reports for
 the causes of port conflicts, missed AXI bursts or an initiation interval
 above one. An unknown loop latency can result from a variable trip count.
@@ -51,11 +82,21 @@ above one. An unknown loop latency can result from a variable trip count.
 | `utilization.rpt`, `utilization_hierarchical.rpt`, `power.rpt` | Routed resource use, hierarchy and estimated power |
 | `compile.log`, `link.log`, `route.log` | Full output from each completed tool invocation |
 
-The default requests two CUs, each
-with 256 KiB of shared activation and constant storage, in addition to the
-MAC's weight, line and accumulator buffers. If routing is tight, try
-`make hls-build CUS=1`. A larger single-CU experiment uses
-`SRAM_KIB=512 CUS=1`. Each new build replaces the previous remote job.
+The two-CU design in PR #15 [used every CLB after placement](https://github.com/YutongZhuu/FLINT/pull/15#issuecomment-7936896890)
+and [failed placement with counters](https://github.com/YutongZhuu/FLINT/pull/15#issuecomment-7933055409).
+The [single-CU profile from PR #17](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
+used 62.24% of LUTs, 52.08% of BRAM tiles, 50% of URAM and 18.51% of DSPs.
+That 8-channel build closed timing with +0.012 ns setup and +0.010 ns hold
+slack. The small margins make routed timing a key check for the wider array.
+
+The default now puts all 16 output lanes on one frame. Check `FLINT_BUILD`
+for `cus=1` and `mac_channels=16`, then check that `MacLoop` achieves II=1,
+the weight banks support two reads per cycle and routed setup and hold
+slack are nonnegative. Use the [200 MHz counter build](workflow.md#retry-timing-closure)
+with `MAC_CHANNELS=8` and `MAC_CHANNELS=16` in separate builds. Include
+`MAC_CHANNELS=32` if the wider array fits and closes timing. Compare
+the [same schedules](mac.md#comparison-with-the-aligned-loader) with `make profile-suite`.
+Fetch each result before starting the next job, which replaces it.
 For a timing failure with a compiled kernel, [retry implementation](workflow.md#retry-timing-closure)
 with `make hls-relink` before changing the kernel clock or CU count.
 
@@ -67,10 +108,10 @@ make hls-deploy health probe run
 make probe SIM_ARGS='--order chain --pin 16'
 ```
 
-The [runner](../driver/npu_runner.cpp) submits one frame to each named CU
-before waiting. The probe uses the image and its intensity inverse,
-swaps frames on the second round and checks that both CUs agree. A single
-CU runs both images in sequence. On the pinned schedule, expect 16,060
+The [runner](../driver/npu_runner.cpp) probes the image and its intensity
+inverse in sequence. On dual-CU firmware it submits a frame to each CU
+before waiting, swaps frames on the second round and checks that both
+CUs agree. On the pinned schedule, expect 16,060
 bytes loaded per CU on the first frame and zero on the second. The Mac
 checks both sets of raw heads against the simulator and compares decoded
 predictions against the original model. See [build outputs](build.md).
@@ -105,13 +146,13 @@ Physical AXI traffic depends on burst packing and the memory controller.
   assignment and spatial packing. Adjacent ranges can share a boundary
   beat. The native test counts all such reads, including repeated beats.
   Pinned records use SRAM after their initial fill.
-- [MacCore.h](../hw/hls/MacCore.h) implements the blocking MAC
-  array, spatial window generator, bias, requantization and optional SiLU.
+- [MacCore.h](../hw/hls/MacCore.h) overlaps input loads, window
+  generation, MACs, requantization with optional SiLU and writeback.
   It can read inputs and parameters from SRAM and drain to SRAM or DDR.
 - [NpuVectors.h](../hw/hls/NpuVectors.h) handles pitched transfers, channel
   copies, four-lane table lookups and residuals, separable 5×5 max pooling
-  and nearest-neighbor 2× resize. Separate read and write phases share
-  a single SRAM port. Unpinned parameters come from the program in DDR.
+  and nearest-neighbor 2× resize. Separate read and write phases use
+  the shared SRAM. Unpinned parameters come from the program in DDR.
 - [Npu.cpp](../hw/hls/Npu.cpp) fetches commands and executes them in order.
   A reserved suffix of SRAM holds the packed constant prefix across frames.
   All other SRAM words belong to the current activation schedule.

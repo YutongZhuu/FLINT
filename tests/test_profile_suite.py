@@ -96,9 +96,11 @@ class TestProfileSuite(unittest.TestCase):
         self.assertIn("MacLoop", suite.build_summary("abcd"))
         (reports / "summary.txt").write_text(
             "FLINT_HLS loop=Copy achieved_ii=1\n" * 200 +
+            "FLINT_HLS loop=WindowLoop achieved_ii=1\n"
             "FLINT_HLS loop=MacLoop achieved_ii=2\nFLINT_TIMING check=setup worst_slack_ns=0.120\n")
         self.assertNotIn("worst_slack_ns", suite.build_summary("other"))
         comment = suite.build_summary("abcd")
         self.assertIn("MacLoop achieved_ii=2", comment)
+        self.assertIn("WindowLoop achieved_ii=1", comment)
         self.assertIn("worst_slack_ns=0.120", comment)
         self.assertIn("excerpt truncated", comment)
