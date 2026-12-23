@@ -141,6 +141,20 @@ class TestMachine(unittest.TestCase):
                 np.testing.assert_array_equal(np.array(out).reshape(2, 256), [values, mapped])
                 Engine(256).check(program, image, out)
 
+    def test_exact_conv_before_bias(self):
+        # Cancel an odd dot product on either side of the FP32 integer limit.
+        # Rounding before the bias changes the final answer by one.
+        cmd = Command(Op.CONV, 0, 2048, 512, 1, 4, m=1, oh=1, ow=4, k=1, stride=1)
+        x = np.full((512, 1, 4), 127, np.int8)
+        for count in (257, 259):
+            weights = np.full(512, -128, np.int8)
+            weights[:count] = 127
+            bias = np.array([1 - count * 255 * 255], "<i4")
+            params = CONV_PARAMS.pack(-128, -128, 0, 0, 1.) + weights.tobytes() + bias.tobytes()
+            expected = np.ones((1, 1, 4), np.int8)
+            np.testing.assert_array_equal(machine.conv(cmd, x, params), expected)
+            Engine(256).check_conv(cmd, x, params, expected)
+
     def test_add_codes(self):
         x, y = np.meshgrid(np.arange(-128, 128, dtype=np.int8),
                            np.arange(-128, 128, dtype=np.int8), indexing="ij")
