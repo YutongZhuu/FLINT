@@ -71,9 +71,15 @@ inline void runCpu(const uint32_t *program, int8_t *arena) {
       break;
     case Add: {
       const auto *other = buffer(op.second());
-      if (p[1] > 23) throw std::runtime_error("invalid CPU addition shift");
+      // Bound every signed 32-bit sum, including the -128 input.
+      const int64_t mul = int32_t(p[0]);
+      const int64_t bound = INT32_MAX - 128 * std::abs(mul);
+      if (p[1] > 23 || bound < 0 || std::any_of(p + 2, p + 258, [bound](uint32_t entry) {
+            return std::abs(int64_t(int32_t(entry))) > bound;
+          }))
+        throw std::runtime_error("invalid CPU addition parameters");
       for (unsigned i = 0; i < op.c * plane; ++i) {
-        const int64_t sum = int64_t(src[i]) * int32_t(p[0]) + int32_t(p[2 + other[i] + 128]);
+        const int64_t sum = src[i] * mul + int32_t(p[2 + other[i] + 128]);
         dst[i] = std::clamp<int64_t>(sum >> p[1], -128, 127);
       }
       break;
