@@ -345,6 +345,17 @@ class TestHardware(unittest.TestCase):
             self.assertEqual(status[:3], (6, 0, p.resident))
             e.check(p, image, result, tag=40)
 
+    def test_tied_detections(self):
+        # Two overlapping boxes tie. Admitting 15 weaker candidates must
+        # preserve which one survives, even across sort algorithm cutoffs.
+        pred = np.zeros((25200, 85), np.float32)
+        pred[:17, :6] = [10, 10, 8, 8, .1, 1]
+        pred[:2, 4] = .9
+        pred[1, 0] = 11
+        for threshold in (.25, .05):
+            _, _, boxes = detections(pred, threshold)
+            np.testing.assert_array_equal(boxes, [[7, 6, 15, 14]])
+
     def test_detector(self):
         with TemporaryDirectory() as d:
             folder = Path(d)

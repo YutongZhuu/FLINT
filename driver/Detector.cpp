@@ -50,37 +50,6 @@ float iou(const Detection &a, const Detection &b) {
   return w * h / std::max(area - w * h, 1e-9f);
 }
 
-// Equal INT8 scores are common. Match the Arm NumPy argsort partition
-// order before reversing each class, including its 16-element cutoff.
-using Iter = std::vector<Detection>::iterator;
-void orderScores(Iter begin, Iter end) {
-  auto less = [](const Detection &a, const Detection &b) { return a.score < b.score; };
-  while (end - begin > 16) {
-    Iter last = end - 1, mid = begin + (last - begin) / 2;
-    if (less(*mid, *begin)) std::iter_swap(mid, begin);
-    if (less(*last, *mid)) std::iter_swap(last, mid);
-    if (less(*mid, *begin)) std::iter_swap(mid, begin);
-    Iter pivot = last - 1, lo = begin, hi = pivot;
-    std::iter_swap(mid, pivot);
-    for (;;) {
-      do { ++lo; } while (less(*lo, *pivot));
-      do { --hi; } while (less(*pivot, *hi));
-      if (lo >= hi) break;
-      std::iter_swap(lo, hi);
-    }
-    std::iter_swap(lo, pivot);
-    // Recurse on the shorter side to bound stack use.
-    if (lo - begin < last - lo) {
-      orderScores(begin, lo);
-      begin = lo + 1;
-    } else {
-      orderScores(lo + 1, end);
-      end = lo;
-    }
-  }
-  for (auto it = begin; it != end; ++it)
-    std::rotate(std::upper_bound(begin, it, *it, less), it, it + 1);
-}
 } // namespace
 
 Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs) {
@@ -208,6 +177,7 @@ Image Detector::prepare(const char *path) const {
 
 std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena, float threshold) const {
   std::array<std::vector<Detection>, 80> candidates;
+  unsigned rank = 0;
   for (unsigned level = 0; level < 3; ++level) {
     const auto &head = heads[level];
     const unsigned n = 80 >> level, plane = n * n;
@@ -243,24 +213,26 @@ std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena,
         const float y = (head.probability[code(1)] * 2 + (i / n - .5f)) * (Side / n);
         const float w = head.size[anchor][0][code(2)] / 2;
         const float h = head.size[anchor][1][code(3)] / 2;
-        candidates[best].push_back({best, score, x - w, y - h, x + w, y + h});
+        candidates[best].push_back({best, score, x - w, y - h, x + w, y + h, rank++});
       }
     }
   }
+  // Match Python on equal scores. Classes stay in label order, and within
+  // each class the later anchor wins regardless of the score cutoff.
+  auto higher = [](const Detection &a, const Detection &b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.label == b.label ? a.rank > b.rank : a.label < b.label;
+  };
   std::vector<Detection> boxes;
   for (auto &group : candidates) {
-    orderScores(group.begin(), group.end());
+    std::sort(group.begin(), group.end(), higher);
     const size_t start = boxes.size();
-    for (auto it = group.rbegin(); it != group.rend(); ++it)
+    for (const auto &box : group)
       if (std::none_of(boxes.begin() + start, boxes.end(),
-              [&](const Detection &b) { return iou(*it, b) > .45f; })) {
-        it->rank = boxes.size();
-        boxes.push_back(*it);
-      }
+              [&](const Detection &b) { return iou(box, b) > .45f; }))
+        boxes.push_back(box);
   }
-  std::sort(boxes.begin(), boxes.end(), [](const Detection &a, const Detection &b) {
-    return a.score == b.score ? a.rank < b.rank : a.score > b.score;
-  });
+  std::sort(boxes.begin(), boxes.end(), higher);
   for (auto &box : boxes) {
     for (auto x : {&box.x0, &box.x1})
       *x = std::clamp((*x - image.left) / image.scale, 0.f, float(image.width));

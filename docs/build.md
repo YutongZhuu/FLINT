@@ -21,6 +21,7 @@ to 640×640, quantizes to INT8 and launches CU 1. The FPGA writes three
 dense heads. The CPU scans 25,200 objectness scores in the synchronized
 XRT buffer and skips candidates whose best possible score is below 0.25.
 It applies class-wise NMS at IoU 0.45 and returns boxes in original pixels.
+Equal scores within a class favor the later anchor in model order.
 
 To run directly on the KV260, copy the first three files above and an
 8-bit RGB PPM (P6, LF header, no comments). Use the installed SRAM size
