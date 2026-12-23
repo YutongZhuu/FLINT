@@ -69,10 +69,10 @@ once. Set `RUNS` to limit or cycle the sequence. Without a directory the
 demo cycles the sample, its mirror and a 90° rotation for ten frames.
 
 `PERIOD_MS` defaults to 200. Zero requests frames on demand. A positive
-period adds a pass that takes the newest available frame. If even the
-fastest batch spans two arrivals, the CPU delays the next resize to
-finish near the next launch. It refreshes once if the prepared frame
-still waits a full period. `FLINT_STREAM` reports delivered FPS,
+period adds a latest-frame pass. When the fastest batch spans two or
+more periods, the CPU delays the next resize for a newer frame. This
+can leave the FPGA briefly idle. The CPU refreshes once if the prepared
+frame still waits a full period. `FLINT_STREAM` reports delivered FPS,
 arrival-to-box p50/p95, mean stage times, maximum waiting backlog,
 resizes including discarded work and process CPU use (100% per core).
 Timing starts with staged RGB files on the runner and excludes SSH,
