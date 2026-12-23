@@ -7,14 +7,19 @@ read -r mode abi kib cus < "$fw/build-info"
 [[ $abi == npu-v1 && $kib =~ ^(256|512)$ && $cus =~ ^[12]$ ]] ||
   { echo "FLINT_ERROR stage=runner Expected FLNT v1 firmware. Build and deploy it first." >&2; exit 2; }
 unset XCL_EMULATION_MODE XRT_INI_PATH
-read -r action warmup runs workers < request
+read -r action warmup runs workers sources period < request
+input=images.i8
+if [[ $action == run ]]; then input=input.ppm; fi
+if [[ $action == stream ]]; then input=frames; fi
 # A deployment can replace the active path between suite calls. Hash and
 # load the same private copy, outside the measured interval.
 cp "$fw/flint.xclbin" "$runtime/flint.xclbin"
 digest=$(sha256sum flint.xclbin)
-command=("$runtime/npu_runner" "$runtime/flint.xclbin" "$runtime/program.flint" "$runtime/images.i8" "$kib" "$cus")
+command=("$runtime/npu_runner" "$runtime/flint.xclbin" "$runtime/program.flint" "$runtime/$input" "$kib" "$cus")
 case "$action" in
-  run|probe) command+=("$action") ;;
+  run) command+=(run "$runtime/detector.bin") ;;
+  stream) command+=(stream "$runtime/detector.bin" "$sources" "$runs" "$period") ;;
+  probe) command+=(probe) ;;
   benchmark|profile|tile-suite)
     [[ $workers -le $cus ]] || { echo "FLINT_ERROR stage=runner ASYNC=1 requires two CUs." >&2; exit 2; }
     command+=(benchmark "$warmup" "$runs" "$workers")
@@ -53,7 +58,7 @@ fi
   else
     "${command[@]}"
   fi
-} 2>&1 | tee "$runtime/results/run.log" >&2
+} 2>&1 | tee "$runtime/results/run.log" | sed '/^FLINT_DETECTION/d' >&2
 if [[ $action == profile ]]; then
   mv heads.i8 ..
   [[ -s xrt.run_summary && ( -s summary.csv || -s profile_summary.csv ) ]] ||

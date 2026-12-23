@@ -9,7 +9,7 @@ compiler:
 	@$(MAKE) -f compiler/Makefile build/flint-compile
 
 workflow := hls-build hls-relink hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
-inference := run-local run probe benchmark profile
+inference := run-local stream-local run stream probe benchmark profile
 .PHONY: help build test simulate sim-sweep profile-suite tile-suite mac-profile hls-cosim $(inference) $(workflow)
 
 help:
@@ -18,6 +18,7 @@ help:
 	  'make compiler        Build the native MLIR compiler' \
 	  'make test            Run local compiler, kernel, host and runner checks (SWEEP=1 for 120 more schedules)' \
 	  'make run-local       Run the native kernel and print detections (IMAGE=path)' \
+	  'make stream-local    Compare serial and overlapping RGB replay with mock XRT' \
 	  'make mac-profile     Compare pipeline work and local ONNX Runtime CPU latency' \
 	  'make hls-cosim       Run RTL on the Vitis host (COSIM_CASE=minimal, diagnose or full)' \
 	  'make simulate        Verify a program against ONNX Runtime (SIM_ARGS=...)' \
@@ -35,6 +36,7 @@ help:
 	  'make health          Check KV260 readiness without loading an XCLBIN' \
 	  'make probe           Check two frames on every compute unit' \
 	  'make run             Run on the KV260 and print detections (IMAGE=path)' \
+	  'make stream          Replay RGB frames on CU 1 (FRAMES=dir RUNS=10 PERIOD_MS=200)' \
 	  'make benchmark       Time warm frames (WARMUP=1 RUNS=10 ASYNC=0)' \
 	  'make profile         Benchmark with XRT profiling and fetch results' \
 	  'make profile-suite   Compare KV260 schedules and write build/profile-comment.md' \
@@ -44,17 +46,17 @@ help:
 $(workflow):
 	@./scripts/flint.sh $@
 
-build run-local test simulate sim-sweep profile-suite tile-suite mac-profile: compiler
+build run-local stream-local test simulate sim-sweep profile-suite tile-suite mac-profile: compiler
 ifneq ($(strip $(SIM_ARGS)),)
-run probe benchmark profile: compiler
+run stream probe benchmark profile: compiler
 endif
-run-local: build/npu/runner
+run-local stream-local: build/npu/runner
 build $(inference): .venv/.requirements
 	@./scripts/flint.sh $@ $(SIM_ARGS)
 
 test: build/bus-input.bin build/npu/engine256.so build/npu/engine512.so \
       build/npu/engine256x8.so build/npu/engine256x32.so build/npu/runner build/npu/runner-dual \
-      build/npu/cosim
+      build/npu/cosim build/npu/detector
 	@build/npu/cosim full
 	@build/npu/cosim diagnose
 	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
@@ -101,10 +103,15 @@ build/npu/second.o: $(kernel) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -std=c++14 $(native_flags) $(width_flag) -DFLINT_NPU_KIB=512 -Dflint_npu=fake_npu_2 -c $< -o $@
 
-build/npu/runner build/npu/runner-dual: driver/npu_runner.cpp $(kernel) $(wildcard tests/npu/native/xrt/*.h) Makefile
+host_flags := -std=c++17 $(native_flags) -ffp-contract=off -Ihw/hls -Idriver
+build/npu/detector: tests/npu/detector.cpp driver/Detector.cpp driver/Detector.h hw/hls/Npu.h Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 $(native_flags) $(width_flag) $(mock_flag) -DFLINT_NPU_KIB=512 -Ihw/hls \
-		$< hw/hls/Npu.cpp $(filter %.o,$^) -o $@
+	$(CXX) $(host_flags) $< driver/Detector.cpp -o $@
+
+build/npu/runner build/npu/runner-dual: driver/npu_runner.cpp driver/Detector.cpp driver/Detector.h driver/Replay.h $(kernel) $(wildcard tests/npu/native/xrt/*.h) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(host_flags) $(width_flag) $(mock_flag) -pthread -DFLINT_NPU_KIB=512 \
+		$< driver/Detector.cpp hw/hls/Npu.cpp $(filter %.o,$^) -o $@
 
 build/npu/runner-dual: mock_flag := -DFLINT_MOCK_DUAL
 build/npu/runner-dual: build/npu/second.o

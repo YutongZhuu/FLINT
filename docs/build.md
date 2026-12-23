@@ -1,55 +1,80 @@
 # Compilation and inference
 
-`make build` produces a self-contained FLNT program for the quantized
-YOLOv5n graph and compiles a standalone Arm XRT runner. The FPGA executes
-all 60 convolutions, 57 SiLUs, seven residual adds, pooling, resizing and
-channel joins. The host performs only the endpoint operations during
-ordinary inference.
-
-## Artifacts
-
-The Mac stores a successful build in `build/kv260/`. The [MLIR compiler](compiler.md)
-emits the accelerator program. The [host tools](../scripts/npu/host.py)
-export the boundary subgraphs from the original model so the input scale,
-zero point and detection decoder match its calibration.
+`make build` runs the [MLIR compiler](compiler.md) and builds the Arm XRT
+runner in `build/kv260/`. The [host tools](../scripts/npu/host.py) extract
+the input quantizer and detection tables from the same ONNX model.
+Rebuild after changing the host code. The detector uses FLNT v1 firmware.
 
 | File | Purpose |
 | --- | --- |
-| `program.flint` | Executable commands, I/O descriptors and packed model parameters |
+| `program.flint` | Commands, I/O descriptors and packed model parameters |
 | `npu_runner` | Arm executable linked against the board's XRT version |
-| `quantize.onnx`, `decode.onnx` | Mac input and output subgraphs |
-| `reference.onnx` | Original graph for the independent probe check |
+| `detector.bin` | Calibrated RGB, probability and box-size tables plus labels |
+| `quantize.onnx`, `decode.onnx`, `reference.onnx` | Independent dense verification on the Mac |
 | `commands.txt`, `plan.json`, `traffic.csv` | Instruction listing, placement and logical requests |
 
-For each command the Mac letterboxes the supplied image to 640×640 RGB.
-[Host processing](../scripts/npu/host.py) runs only the input quantizer
-before launch. The runner receives packed INT8 input, the program and the
-requested execution mode. It writes the detection heads in descriptor
-order. The Mac runs the decoder on those exact heads, then applies the
-confidence threshold and class-wise non-maximum suppression and prints
-coordinates in the original image.
+## Run the detector
 
-## Reproduce a result
+`make run IMAGE=photo.jpg` unpacks the image to original RGB pixels on the
+Mac. On the KV260, the [Arm detector](../driver/Detector.cpp) letterboxes
+to 640×640, quantizes to INT8 and launches CU 1. The FPGA writes three
+dense heads. The CPU scans 25,200 objectness scores in the synchronized
+XRT buffer and skips candidates whose best possible score is below 0.25.
+It applies class-wise NMS at IoU 0.45 and returns boxes in original pixels.
+
+To run directly on the KV260, copy the first three files above and an
+8-bit RGB PPM (P6, LF header, no comments). Use the installed SRAM size
+and CU count from `build-info`. For a 256 KiB, single-CU image, run
 
 ```sh
-make run-local
-make run
+./npu_runner /lib/firmware/xilinx/flint/flint.xclbin program.flint frame.ppm 256 1 run detector.bin
 ```
 
-Each invocation prints a new `build/run.*/` directory. It contains the
-compiled program and reports, `input.bin` (FP32 image), `images.i8`
-(quantized inputs), `heads.i8`, `output.bin` (decoded FP32 predictions)
-and `run.log`. A probe also stores `inverse.bin` for its second input.
-To compare an ordinary run against the bundled calibration, substitute
-the printed results path for `DIR`.
+`make run-local` uses the same CPU code and native kernel with mock XRT.
+Both Make targets save the program, reports and `run.log` in the printed
+`build/run.*/` directory. The log includes stage timings and detections.
+
+## Replay RGB frames
+
+```sh
+make stream-local RUNS=4
+make stream FRAMES=photos PERIOD_MS=250
+make stream RUNS=30 PERIOD_MS=0
+```
+
+The runner uploads the program once and warms CU 1. It replays the same
+inputs serially and then overlaps preparation and decoding with inference
+using two alternating XRT arenas. Both paths synchronize all three dense
+heads. Each delivered result must match the serial labels, scores and boxes
+exactly. The stream log includes source indices, frame IDs and all drops.
+
+`FRAMES` selects a directory in filename order. By default each image runs
+once. Set `RUNS` to limit or cycle the sequence. Without a directory the
+demo cycles the sample, its mirror and a 90° rotation for ten frames.
+
+`PERIOD_MS` defaults to 200. A positive period adds a third pass that takes
+the newest available frame and refreshes stale input once before launch.
+Zero requests frames on demand. `FLINT_STREAM` reports delivered FPS,
+arrival-to-box p50/p95, mean stage times, maximum waiting backlog and
+process CPU use (100% per core). Timing starts with staged RGB files on
+the runner and excludes SSH, setup and warmup. `FLINT_IO` lists logical
+sync sizes. Physical DDR traffic and energy require separate measurements.
+
+On the [KV260 with one 200 MHz CU](https://github.com/YutongZhuu/FLINT/pull/30#issuecomment-7985521150),
+ordered replay raised unpaced throughput from 3.282 to 4.531 FPS, with
+p95 age rising from 305 to 439 ms. At 4 FPS it delivered all 30 frames
+with 321 ms p95 age. At 5 FPS, latest dropped 3 frames and reduced p95
+age from 819 ms (ordered) to 420 ms.
+
+## Verify dense results
+
+`make probe` checks the image and its inverse against the simulator and
+ONNX Runtime. Probe, benchmark and profile runs retain `input.bin` (FP32),
+`images.i8`, `heads.i8` and `output.bin` (decoded FP32 predictions). The
+probe also saves `inverse.bin`. To compare the first frame again, substitute
+the printed run directory for `DIR`.
 
 ```sh
 .venv/bin/python tests/compare_onnx_output.py models/yolov5n-int8.onnx \
   DIR/input.bin DIR/output.bin --max-abs 0 --min-detection-iou 0.999
 ```
-
-The native `make run-local` path builds the C++ executor and a mock XRT
-runner using the same host endpoints. It needs neither the Arm toolchain
-nor FPGA access. `make test` also checks malformed programs, convolution
-tails, signed lookups, simulated transfer counts and weight reuse. Use
-`make test SWEEP=1` for the extended native schedule sweep.

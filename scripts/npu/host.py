@@ -1,6 +1,7 @@
 """Host endpoints for a compiled FLNT program. The full model runs only for probe."""
 import argparse
 from pathlib import Path
+from shlex import quote
 
 import numpy as np
 import onnx
@@ -8,6 +9,53 @@ import onnxruntime as ort
 
 from .isa import Program
 from .machine import run
+from ..yolo.postprocess_yolo import NAMES
+
+
+def detector_tables(quantizer, decoder):
+    """Tabulate the calibrated RGB and YOLOv5 boundaries for the Arm CPU."""
+    pixels = np.arange(256, dtype=np.float32) / 255
+    source, = quantizer.get_inputs()
+    if source.shape != [1, 3, 640, 640]:
+        raise ValueError("expected a 640x640 RGB quantizer")
+    image = np.resize(pixels, source.shape)
+    codes, = quantizer.run(None, {source.name: image})
+    quantize = codes.ravel()[:256]
+    if codes.dtype != np.int8 or not np.array_equal(codes, np.resize(quantize, image.shape)):
+        raise ValueError("expected a per-tensor INT8 input quantizer")
+    sizes = (80, 40, 20)
+    heads = decoder.get_inputs()
+    if [i.shape for i in heads] != [[1, 255, n, n] for n in sizes]:
+        raise ValueError("unexpected YOLOv5 head layout")
+    # Each plane has at least 256 sites. Exercise all signed codes in one call.
+    ramp = np.arange(-128, 128, dtype=np.int8)
+    feeds = {i.name: np.broadcast_to(np.resize(ramp, (n, n)), i.shape)
+             for i, n in zip(heads, sizes)}
+    decoded, = decoder.run(None, feeds)
+    tables = []
+    start = 0
+    for n in sizes:
+        rows = decoded[0, start:start + 3*n*n].reshape(3, n*n, 85)
+        tables.append(np.vstack((rows[0, :256, 4], rows[:, :256, 2:4].transpose(0, 2, 1).reshape(6, 256))))
+        start += 3*n*n
+    # Reject a different grid, channel order or score transform at compile time.
+    rng = np.random.default_rng(0)
+    feeds = {i.name: rng.integers(-128, 128, i.shape, dtype=np.int8) for i in heads}
+    decoded, = decoder.run(None, feeds)
+    expected = []
+    for x, n, table in zip(feeds.values(), sizes, tables):
+        idx = x.reshape(3, 85, n, n).transpose(0, 2, 3, 1).astype(np.int16) + 128
+        y = table[0, idx]
+        grid = np.indices((n, n), dtype=np.float32)[::-1].transpose(1, 2, 0) - .5
+        y[..., :2] = (y[..., :2] * 2 + grid) * (640 // n)
+        for anchor in range(3):
+            for d in range(2):
+                y[anchor, ..., 2+d] = table[1 + 2*anchor + d, idx[anchor, ..., 2+d]]
+        expected.append(y.reshape(-1, 85))
+    if not np.array_equal(np.concatenate(expected)[None], decoded):
+        raise ValueError("unsupported YOLOv5 decoder")
+    labels = "".join(quote(name) + "\n" for name in NAMES).encode()
+    return b"YOL1" + quantize.tobytes() + np.asarray(tables, dtype="<f4").tobytes() + labels
 
 
 def export(model, graph, directory):
@@ -19,6 +67,8 @@ def export(model, graph, directory):
     onnx.save(extractor.extract_model(inputs, [graph.image]), directory / "quantize.onnx")
     onnx.save(extractor.extract_model(list(graph.outputs), outputs), directory / "decode.onnx")
     onnx.save(model, directory / "reference.onnx")
+    tables = detector_tables(load(directory / "quantize.onnx"), load(directory / "decode.onnx"))
+    (directory / "detector.bin").write_bytes(tables)
 
 
 def load(path):
