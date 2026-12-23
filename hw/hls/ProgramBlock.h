@@ -59,7 +59,7 @@ struct ProgramBlock {
     const unsigned pos = skip + index;
     const ProgramBeat &beat = data[pos / ProgramLanes];
     const unsigned lane = pos % ProgramLanes;
-#ifdef __SYNTHESIS__
+#if defined(__SYNTHESIS__) || defined(FLINT_VITIS_COSIM)
     return (uint32_t)(beat >> (32 * lane));
 #else
     return beat.words[lane];

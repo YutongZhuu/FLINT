@@ -109,12 +109,16 @@ class Command:
         return self.c * self.m * self.k * self.k
 
     @property
+    def block_channels(self):
+        depth = self.c * self.k * self.k // 4
+        return 256 if depth <= 128 else 128 if depth <= 256 else 64
+
+    @property
     def passes(self):
         # The MAC reads its input once per block of output channels.
         if self.op != Op.CONV:
             return 1
-        depth = self.c * self.k * self.k // 4
-        block = 256 if depth <= 128 else 128 if depth <= 256 else 64
+        block = self.block_channels
         return (self.m + block - 1) // block
 
     def constant_bytes(self, constants):

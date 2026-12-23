@@ -1,18 +1,113 @@
 # INT8 MAC array
 
 The [MAC core](../hw/hls/MacCore.h) uses one multiply-accumulate loop for
-every INT8 convolution in YOLOv5n. Each iteration targets 8 output channels
-× 4 adjacent pixels × 4 reduction lanes, or 128 MACs. Four requantizers
+every INT8 convolution in YOLOv5n. The default array targets 16 output channels
+× 4 adjacent pixels × 4 reduction lanes, or 256 MACs per iteration. Four requantizers
 convert the final sums and bias to four INT8 codes. Each lane optionally
 applies its own copy of a 256-byte SiLU table before packing the word.
-The inner loop
-targets an initiation interval of one cycle. Loading operands, preparing
-windows, filling the pipeline and storing results also take cycles.
 
-Each `flint_npu` instance contains one array. A serial run uses
-`flint_npu_1`. With `ASYNC=1` the runner uses two kernel handles,
-independent arenas and per-CU SRAM. The units share the read-only
-program in DDR.
+## Parallelism within one frame
+
+One command processor feeds all output lanes from the same input window.
+Each lane multiplies four reduction operands for each of four pixels.
+The two-CU option gives eight lanes to each of two independent frames.
+It duplicates the command processor, vector operations, memory interfaces,
+scratchpad, line buffers and writeback logic. A single image uses only
+the first CU on that build.
+
+| Firmware | MACs per issue per CU | Total scratchpad | Total weight, line and sum buffers | Total FIFOs |
+| --- | ---: | ---: | ---: | ---: |
+| `MAC_CHANNELS=8` | 128 | 256 KiB | 176 KiB | 20 KiB |
+| Default, one 16-channel CU | 256 | 256 KiB | 176 KiB | 24 KiB |
+| `MAC_CHANNELS=32` | 512 | 256 KiB | 176 KiB | 32 KiB |
+| `CUS=2`, two 8-channel CUs | 128 | 512 KiB | 352 KiB | 40 KiB |
+
+These are logical capacities at 256 KiB of scratchpad per CU. Each CU also
+uses 16 KiB of output staging RAM. The table excludes staging memories,
+tables and physical packing. The 32-channel
+experiment needs twice as many weight banks and drives more multipliers
+from the same window. Check timing and fit before comparing throughput.
+
+## What overlaps
+
+After loading a block of weights and biases, `pipelineBatch` overlaps four
+[HLS dataflow processes](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/Dataflow-Viewer).
+
+| Process | Work | Output buffering |
+| --- | --- | --- |
+| `loadInputs` | Read CHW activation words from DDR or SRAM | 2,048 words of four pixels |
+| `formWindows` | Transpose pointwise inputs as they arrive or gather spatial windows from rolling rows | 512 windows of 16 bytes |
+| `macStripes` | Reuse each window across output groups and accumulate all taps and input channels | 32 packets per eight lanes, enough for two full 16-word groups |
+| `requantize` | Apply bias, scaling and optional SiLU, then pack CHW words directly into staging RAM | 4,096 words of BRAM |
+
+Bounded FIFOs let the producer work ahead while the consumer drains the
+previous group. The MAC loop runs once per stripe across all reductions.
+A short stripe with fewer than four issue slots per reduction inserts
+idle slots to keep the [accumulator feedback distance](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/pragma-HLS-dependence)
+at least four. These slots consume no stream data. None occur on the three
+YOLOv5n schedules below.
+
+The [16-channel build that hung on the KV260](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387)
+streamed DDR outputs through the same AXI master used for input. This
+coupled write progress to a chain of FIFOs fed by reads on that master.
+The hang's cause remains unconfirmed. The revised pipeline only reads
+the DDR arena and SRAM. Its last stage can finish without any AXI write
+response. This also keeps SRAM writes outside the dataflow region, as
+required by the [earlier synthesis failure](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7975264487).
+
+Each batch covers up to four stripes of one output row. For 1×1 layers
+the row spans the flattened plane. At most 1,024 words per stripe across
+all active channels fit in the 16 KiB staging buffer. Once the pipeline
+returns, `commitDDR` writes up to 64 contiguous words per channel or
+`commitLocal` copies the batch into SRAM. Both use the full output plane
+pitch for the destination. The spatial [ring buffer persists between batches](https://docs.amd.com/r/2024.2-English/ug1399-vitis-hls/Statics)
+so later batches on the same row consume no new input words. The
+[command checks](../hw/hls/Npu.h) reject overlapping tensors.
+
+## Comparison with the aligned loader
+
+The [PR #17 KV260 profile](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
+measured the earlier 8-channel CU at 200 MHz with 256 KiB SRAM and counters.
+Untiled inference reached 3.498 FPS versus 3.284 FPS for 64-row tiles,
+despite higher logical DDR traffic. Those numbers predate the pipeline.
+
+Native replay matched the merged kernel's three raw heads, logical port
+counts and 256-bit program reads at all three widths. The two columns for
+loop starts count invocations before and after merging reductions.
+
+| Tile height | Program reads | Old starts | New starts | MAC issues at 8 | At 16 | At 32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 rows | 70,579 | 293,356 | 7,491 | 17,530,880 | 8,765,440 | 4,920,960 |
+| Untiled | 60,499 | 291,344 | 7,374 | 17,459,200 | 8,729,600 | 4,889,600 |
+| 32 rows | 70,689 | 293,376 | 7,496 | 17,531,520 | 8,765,760 | 4,921,280 |
+
+Run `make mac-profile` to reproduce the [stage work model](../scripts/npu/pipeline.py).
+For each batch it takes the maximum of the four stages' issue counts
+and adds one cycle per word committed to DDR or SRAM. Spatial preparation includes filling the line
+store and gathering windows. The drain includes receiving and converting
+sums. For the untiled frame the kernel reads 4,761,600 activation words,
+produces 3,027,200 windows and stages 3,492,300 output words across 2,693
+batches. At 200 MHz the model allows 14.13 ms for 2,826,700 DDR writes
+and 3.33 ms for 665,600 SRAM writes. Staging adds no external transfers.
+
+| Channels | Useful lanes during issue | MAC alone at 200 MHz | Ideal convolution pipeline at 200 MHz |
+| ---: | ---: | ---: | ---: |
+| 8 | 99.968% | 87.30 ms | 106.33 ms |
+| 16 | 99.968% | 43.65 ms | 68.77 ms |
+| 32 | 89.238% | 24.45 ms | 56.93 ms |
+
+These optimistic cycle counts assume II=1 and perfect overlap. They omit
+weight setup, pipeline fill, burst gaps, stalls, vector commands and host
+work. Lane fill measures useful arithmetic during active iterations.
+Only [RTL and board profiling](npu-hardware.md#profile-the-pipeline)
+can show how often those iterations issue. The gap at 32 channels makes
+the input and output rates important even with ideal overlap.
+
+The same command times ONNX Runtime's CPU provider on the local machine,
+from the quantized INT8 image to the three raw heads. It verifies the
+heads and reports 50 warm runs at one thread and at the default thread
+count. Run it on the target CPU for a relevant baseline. Compare against
+measured FPGA frame latency including transfers for the same boundary.
 
 ## Data reuse
 
@@ -25,8 +120,15 @@ prepares these four reduction operands on chip for each pixel.
 | 3×3 | Four input channels at one of nine offsets | Keep three rows per channel across stripes and output rows |
 | 6×6 | One 2×2 subwindow of one input channel | Keep three pairs of rows and visit nine subwindows |
 
-Each instance requests 128 KiB of banked weight storage, 32 KiB for inputs
-and 16 KiB for partial sums. These are logical capacities. Check the
+Each CU has 128 KiB of weights. The 8- and 16-channel arrays use eight
+banks of 4,096 words. The 32-channel array uses 16 banks of 2,048 words.
+Each wide array reads two filters per bank through the two URAM ports.
+The aligned loader still stages eight filters at a time and pads empty
+lanes locally without issuing another read.
+
+The 32 KiB spatial line store supplies the same four words at every width.
+Each output channel lane has four banks of partial sums. Doubling the
+channel lanes halves each bank's depth, keeping the total at 16 KiB. Check the
 [storage bindings](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/set_directive_bind_storage)
 and physical usage in the synthesis and route reports. A block covers 256,
 128 or 64 output channels for reductions up to 128, 256 or 288 packed words
