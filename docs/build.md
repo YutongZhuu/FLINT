@@ -67,14 +67,14 @@ python3 camera.py
 
 Press **C** for CPU-only inference or **F** for CPU + FPGA (the default).
 **Q** or **Esc** exits. Use `python3 camera.py 1` for the second camera.
-Both modes use the same model, loaded once. A switch lets the current
-request finish, discards its result and uses the newest frame. CPU-only
-frames run entirely on the Arm CPU. The FPGA stays ready for switching.
+Both modes use the same model, loaded once. The window shows each new
+camera frame with the latest completed boxes. Boxes can trail moving
+objects, especially in CPU mode. Switching clears them immediately.
 
-The window shows the active mode, FPS between displayed results and
-milliseconds from encoding a frame through drawing its boxes. FPS resets
-on a switch. Intermediate captures are skipped. No frames are saved or
-sent over SSH.
+Only one inference runs at a time. When it finishes, the runner gets a
+fresh frame. The header shows detection updates per second and milliseconds
+from encoding the input to receiving the boxes. The preview has its own
+frame rate. No frames are saved or sent over SSH.
 
 ### Compare CPU and FPGA detection
 

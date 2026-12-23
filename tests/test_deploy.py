@@ -112,44 +112,51 @@ class TestDeployment(unittest.TestCase):
 
 class TestWorkflow(unittest.TestCase):
     def test_camera_boxes(self):
-        cv, frame = Mock(), object()
+        cv, frame = Mock(), Mock(shape=(480, 640, 3))
         cv.imencode.return_value = True, b"P6\n1 1\n255\nabc"
         runner = Mock(stdin=BytesIO(), stdout=BytesIO(
             b"FLINT_DETECTIONS count=1\n"
             b"FLINT_DETECTION class_id=9 label='traffic light' score=0.92 box_xyxy=1.1,2.7,5.0,8.1\n"
             b"FLINT_DETECTIONS count=0\nFLINT_DETECTIONS count=1\n"))
-        self.assertIs(camera.detect(cv, runner, frame, b"F")[0], frame)
+        boxes, _ = camera.detect(cv, runner, frame, b"F")
         cv.imencode.assert_called_once_with(".ppm", frame)
-        camera.detect(cv, runner, object(), b"C")
+        self.assertEqual(camera.detect(cv, runner, object(), b"C")[0], [])
         ppm = cv.imencode.return_value[1]
         self.assertEqual(runner.stdin.getvalue(), b"F" + ppm + b"C" + ppm)
-        self.assertEqual(cv.rectangle.call_count, 1)
-        self.assertEqual(cv.rectangle.call_args.args[:3], (frame, (1, 3), (5, 8)))
+        cv.rectangle.assert_not_called()
+        camera.present(cv, frame, boxes, "CPU")
+        self.assertEqual(cv.rectangle.call_args_list[0].args[:3], (frame, (1, 3), (5, 8)))
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
             camera.detect(cv, runner, object(), b"F")
 
     @patch.object(camera, "present")
     @patch.object(camera, "ThreadPoolExecutor")
     @patch.object(camera.subprocess, "Popen")
-    def test_camera_switch(self, popen, pool, present):
+    def test_camera_preview(self, popen, pool, present):
         cv, worker = Mock(), pool.return_value.__enter__.return_value
-        cv.VideoCapture.return_value.retrieve.return_value = True, Mock()
+        frames = [Mock(shape=(480, 640, 3)) for _ in range(10)]
+        cv.VideoCapture.return_value.read.side_effect = [(True, frame) for frame in frames]
         cv.getWindowProperty.return_value = 1
-        # Switch twice before the first reply, then show two FPGA frames and one CPU frame.
-        cv.waitKey.side_effect = [-1, ord("c"), ord("F"), -1, -1, ord("C"), ord("q")]
-        replies = [Mock() for _ in range(4)]
+        # Switch twice before the first reply. Later, hold a result for two frames.
+        cv.waitKey.side_effect = [-1, ord("c"), ord("F"), -1, -1, -1, -1, -1, ord("C"), -1, ord("q")]
+        replies = [Mock() for _ in range(7)]
         for i, reply in enumerate(replies):
-            reply.result.return_value = i, 80
+            reply.done.return_value = True
+            reply.result.return_value = ([] if i == 2 else [i]), 80
         replies[0].done.side_effect = [False, False, True]
+        replies[2].done.side_effect = [False, True]
         worker.submit.side_effect = replies
-        with patch.object(camera, "monotonic", side_effect=[1., 1.25, 3.]):
+        with patch.object(camera, "monotonic", side_effect=[1., 1.25, 1.5, 3.]):
             camera.show(cv, 0, ["runner"])
         popen.assert_called_once()
-        self.assertEqual([c.args[-1] for c in worker.submit.call_args_list], [b"F", b"F", b"F", b"C"])
-        results = [(c.args[1], c.args[2].split()) for c in present.call_args_list if " FPS" in c.args[2]]
-        self.assertEqual(results, [(1, "CPU + FPGA -- FPS 80 ms".split()),
-                                   (2, "CPU + FPGA 4.0 FPS 80 ms".split()),
-                                   (3, "CPU -- FPS 80 ms".split())])
+        shown = [c.args for c in present.call_args_list]
+        self.assertEqual([row[1] for row in shown], frames)
+        self.assertEqual([row[2] for row in shown], [[], [], [], [], [1], [1], [], [3], [], [5]])
+        self.assertIn("4.0 updates/s", shown[6][3])
+        self.assertEqual(shown[9][3].split(), "CPU -- updates/s 80 ms".split())
+        jobs = [c.args for c in worker.submit.call_args_list]
+        self.assertEqual([job[-1] for job in jobs], [b"F"] * 5 + [b"C"] * 2)
+        self.assertEqual([job[-2] for job in jobs], [frames[i].copy.return_value for i in (0, 3, 4, 6, 7, 8, 9)])
         cv.VideoCapture.return_value.release.assert_called_once()
         cv.destroyAllWindows.assert_called_once()
 

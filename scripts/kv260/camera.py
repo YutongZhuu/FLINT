@@ -31,18 +31,21 @@ def detect(cv, runner, frame, mode):
     header = re.fullmatch(rb"FLINT_DETECTIONS count=(\d+)\n", runner.stdout.readline())
     if not header:
         raise RuntimeError("missing camera response")
+    boxes = []
     for _ in range(int(header[1])):
         row, _, coords = runner.stdout.readline().rpartition(b" box_xyxy=")
         if not row.startswith(b"FLINT_DETECTION ") or not coords.endswith(b"\n"):
             raise RuntimeError("incomplete camera response")
         x, y, right, bottom = (round(float(v)) for v in coords.split(b","))
-        cv.rectangle(frame, (x, y), (right, bottom), (206, 243, 72), 2)
-    return frame, (monotonic() - start) * 1000
+        boxes.append(((x, y), (right, bottom)))
+    return boxes, (monotonic() - start) * 1000
 
 
-def present(cv, frame, caption):
+def present(cv, frame, boxes, caption):
+    for start, end in boxes:
+        cv.rectangle(frame, start, end, (206, 243, 72), 2)
     width = frame.shape[1]
-    scale = min(.8, width / 920)
+    scale = min(.8, width / 1000)
     cv.rectangle(frame, (0, 0), (width, round(54 * scale)), (32, 25, 21), -1)
     for x, text, color in ((12, caption, (206, 243, 72)),
                            (width - round(355 * scale), "C CPU   F FPGA   Q Quit", (235, 235, 235))):
@@ -62,41 +65,40 @@ def show(cv, device, args):
         env.pop("XRT_INI_PATH", None)
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as runner, \
                 ThreadPoolExecutor(max_workers=1) as worker:
-            mode = submitted = pending = previous = None
+            mode = b"F"
+            size = submitted = pending = previous = None
             discard = False
             while True:
-                if pending is not None and pending.done():
-                    frame, ms = pending.result()
-                    pending = None
-                    if not discard:
-                        now = monotonic()
-                        fps = f"{1 / (now - previous):.1f}" if previous is not None else "--"
-                        present(cv, frame, f"{MODES[mode]}    {fps} FPS    {ms:.0f} ms")
-                        previous = now
                 key = cv.waitKey(1)
                 if (key in (27, ord("q"), ord("Q")) or
                         cv.getWindowProperty("FLINT", cv.WND_PROP_VISIBLE) < 1):
                     if pending is not None and submitted == b"C":
                         runner.terminate()
                     break
-                requested = KEYS.get(key, mode or b"F")
-                switching = requested != mode
-                if switching:
-                    mode, previous = requested, None
+                ok, frame = camera.read()
+                if not ok:
+                    raise RuntimeError("camera stopped delivering frames")
+                requested = KEYS.get(key, mode)
+                if requested != mode or frame.shape[:2] != size:
+                    mode, size, previous = requested, frame.shape[:2], None
+                    boxes = []
+                    caption = f"Waiting for {MODES[mode]}..."
                     # Drain the outstanding reply, even after a rapid F -> C -> F.
                     discard = True
-                # Drain the camera while inference runs. Only decode the newest frame.
-                if not camera.grab():
-                    raise RuntimeError("camera stopped delivering frames")
-                if switching or pending is None:
-                    ok, frame = camera.retrieve()
-                    if not ok:
-                        raise RuntimeError("cannot retrieve camera frame")
-                    if switching:
-                        present(cv, frame.copy(), f"Waiting for {MODES[mode]}...")
-                    if pending is None:
-                        submitted, discard = mode, False
-                        pending = worker.submit(detect, cv, runner, frame, mode)
+                if pending is not None and pending.done():
+                    result, ms = pending.result()
+                    pending = None
+                    if not discard:
+                        boxes = result
+                        now = monotonic()
+                        rate = f"{1 / (now - previous):.1f}" if previous is not None else "--"
+                        caption = f"{MODES[mode]}  {rate} updates/s  {ms:.0f} ms"
+                        previous = now
+                if pending is None:
+                    # Only the inference worker needs a clean snapshot before we draw.
+                    submitted, discard = mode, False
+                    pending = worker.submit(detect, cv, runner, frame.copy(), mode)
+                present(cv, frame, boxes, caption)
     finally:
         camera.release()
         cv.destroyAllWindows()
