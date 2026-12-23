@@ -13,7 +13,7 @@
 
 namespace flint {
 struct Options {
-  unsigned capacity = 256 * 1024, pin = 0, rows = 64;
+  unsigned capacity = 256 * 1024, pin = 0, rows = 0;
   bool chain = false, alias = true, reuse = false;
   std::optional<uint64_t> tileMask = std::nullopt;
 };

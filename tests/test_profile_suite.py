@@ -31,9 +31,11 @@ class TestProfileSuite(unittest.TestCase):
         (self.folder / "program.flint").write_bytes(pack_fixture(program))
         (self.folder / "output.bin").write_bytes(b"verified")
         self.flags = ("--kib", "256", "--order", "chain", "--policy", "reuse", "--pin", "16", "--copy", "--arm-heads")
-        (self.folder / "plan.json").write_text(json.dumps({
-            "schedule": dict(order="chain", policy="reuse", pin=16, copy=True, arm_heads=True),
-            "summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}))
+        self.plan = {"schedule": dict(order="chain", policy="reuse", pin=16, copy=True, rows=64, tile_mask=1,
+                                      arm_heads=True),
+                     "tiled": [["x", 2]],
+                     "summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}
+        (self.folder / "plan.json").write_text(json.dumps(self.plan))
         self.firmware = dict(profile="counters", abi="npu-v1", cus="2", sram_kib="256", xclbin_sha256="abcd")
         build = patch.object(suite, "BUILD", self.root)
         build.start()
@@ -90,6 +92,7 @@ class TestProfileSuite(unittest.TestCase):
             comment = suite.collect()
         run.assert_any_call("benchmark", *self.flags, "--rows", "0", ASYNC=0, RUNS=50, WARMUP=3)
         self.assertIn("Arm projection inputs", comment)
+        self.assertIn("--rows 64 --tile-mask 1`", comment)
         run.assert_any_call("profile", ASYNC=1, RUNS=12, WARMUP=1)
         self.assertIn("| Dual | 2 | 100 | 3.25 |", comment)
         self.assertIn("27.588 | 80.980", comment)
@@ -97,6 +100,17 @@ class TestProfileSuite(unittest.TestCase):
         self.assertIn("flint_npu_2,8.4", comment)
         for excluded in ("private", "missing markers", str(self.root)):
             self.assertNotIn(excluded, comment)
+
+    def test_distinct_controls(self):
+        for rows, controls in [(0, (64, 32)), (32, (0, 64)), (8, (0, 64))]:
+            self.plan["schedule"].update(rows=rows, tile_mask=None)
+            self.plan["tiled"] = [["x", 2]] if rows else []
+            (self.folder / "plan.json").write_text(json.dumps(self.plan))
+            with self.subTest(rows=rows), patch.object(suite, "run", side_effect=self.run_board) as run:
+                suite.collect()
+                run.assert_any_call("benchmark", *self.flags, "--rows", str(controls[0]), ASYNC=0, RUNS=50, WARMUP=3)
+                for limit in controls:
+                    run.assert_any_call("profile", *self.flags, "--rows", str(limit), ASYNC=0, RUNS=6, WARMUP=1)
 
     def test_single_cu_parameter_counters(self):
         self.firmware.update(cus="1")

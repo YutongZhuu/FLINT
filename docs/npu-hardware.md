@@ -164,8 +164,8 @@ Both the health check and the board script verify this marker.
 ## Data movement
 
 One program upload includes the command stream and all model constants.
-For the default graph the file occupies 1,918,844 bytes and the buffer
-occupies 1,918,848 bytes after padding. Each subsequent frame uses the
+For the default graph the file occupies 1,910,908 bytes and the buffer
+occupies 1,910,912 bytes after padding. Each subsequent frame uses the
 following XRT buffer ranges, even on a cold SRAM fill.
 
 | Direction | Payload | Bytes |
@@ -177,10 +177,10 @@ following XRT buffer ranges, even on a cold SRAM fill.
 The host synchronizes 3,370,816 bytes per frame including status.
 The detector reads mapped output buffers after synchronization. Probe and
 benchmark runs copy all three heads into host memory. The default
-200 commands include 118 tiled or whole convolution calls for 60 logical
-layers. The native kernel requested 14,673,920 activation bytes from DDR,
-wrote 10,692,400 and read 2,208,548 constant bytes. Adding 12,800 command
-bytes gives the simulator's 27,587,668 logical bytes per frame. This total
+76 commands include 60 whole convolutions. The native kernel requested
+17,561,600 activation bytes from DDR, wrote 13,764,400 and read 1,905,948
+constant bytes. Adding 4,864 command bytes gives the simulator's
+33,236,812 logical bytes per frame. This total
 excludes 96 bytes of header and I/O descriptors and 16 bytes of status.
 Physical AXI traffic depends on burst packing and the memory controller.
 

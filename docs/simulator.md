@@ -28,7 +28,7 @@ logical memory requests. No board is required.
 | --- | --- |
 | `program.flint` | All instructions, constants and memory requirements |
 | `commands.txt` | Disassembly with originating graph values |
-| `plan.json` | Allocations, inclusive layer lifetimes, channel slices, tiled pairs and totals |
+| `plan.json` | Schedule, allocations, inclusive layer lifetimes, channel slices, tiled pairs and totals |
 | `traffic.csv` | Per-command MACs, byte counts and estimated activation read requests |
 | `image.i8`, `head0.i8` to `head2.i8`, `output.bin` | Quantized input, simulated outputs and host-decoded FP32 detections |
 | `sweep.csv` | One row per schedule from `make sim-sweep` |
@@ -121,8 +121,9 @@ one or more `flint_isa.conv` instructions. Run
    layer. It counts input passes, up to 256 bytes per burst, row limits
    on spatial reads and single-word pool reads. Both policies use first
    fit over closed live intervals.
-4. `--rows N` caps the final output height of each tile. Zero disables
-   tiling. For adjacent convolutions with a single-use DDR intermediate,
+4. `--rows N` caps the final output height of each tile. The default is
+   zero because [untiled inference was faster on the KV260](npu-hardware.md#verified-kv260-configuration).
+   For adjacent convolutions with a single-use DDR intermediate,
    the scheduler looks for scratch space free over both calls. It works
    backwards from each output strip through both kernels, clips the halo
    at image boundaries and adjusts top padding. Two scratch buffers

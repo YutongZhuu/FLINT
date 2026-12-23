@@ -161,8 +161,9 @@ make hls-deploy health
 make probe SIM_ARGS='--kib 512 --order chain --policy reuse --rows 32'
 ```
 
-`SIM_ARGS` on `build` sets the saved schedule. On `run`, `probe`,
-`benchmark` or `profile` it compiles a temporary replacement from compiler
+`make build` defaults to untiled inference. To enable row tiling, use
+`make build SIM_ARGS='--rows 64'`. On `run`, `probe`, `stream`,
+`benchmark` or `profile`, `SIM_ARGS` compiles a temporary replacement from compiler
 defaults plus the supplied arguments. Use `--kib 512` explicitly for a
 512 KiB override. A smaller program also runs on larger hardware. Firmware
 options also include `KV260_KERNEL_CLOCK_HZ` (default 100000000) and
@@ -202,8 +203,7 @@ output. The disassembler, JSON reports and CSV files keep their data formats.
 ### Collect a PR comment
 
 After `make build` and deployment, run the following on the Mac with
-the board available. Use the default build schedule so the untiled
-comparison changes only the tile height. Leave `RUNS`, `WARMUP` and
+the board available. Leave `RUNS`, `WARMUP` and
 `ASYNC` unset in `.env` so the suite can set them for each run.
 
 ```sh
@@ -215,11 +215,13 @@ comment. The command copies the report to the clipboard. It never posts
 to GitHub. Full logs, images, and traces stay in the local run directories.
 
 The suite checks board health and verifies the probe, then measures
-50 batches each for the baseline, untiled schedule, two CUs when available,
-and a repeat of the baseline. It checks the decoded results against the
-probe and profiles each supported worker count separately. Counter
-firmware also profiles the untiled and 32-row schedules on one CU for
-comparison with the [original AXI measurements](https://github.com/YutongZhuu/FLINT/pull/15#issuecomment-7963993258).
+50 batches each for the saved schedule, a comparison schedule, two CUs
+when available and a repeat of the saved schedule. It checks decoded
+results against the probe. An untiled build is compared with 64-row
+tiles and a tiled build with untiled execution. Both use the same SRAM,
+order, placement, pinning and join policy. Controls use all eligible pairs.
+Counter firmware profiles each worker count and two other row limits on
+one CU (64 and 32 for a default build).
 Each counter profile has eight launches per active CU including cold and warmup.
 Trace firmware uses two launches per CU to limit trace volume.
 
