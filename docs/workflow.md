@@ -1,8 +1,8 @@
 # KV260 workflow
 
 Run commands from the FLINT repository root on the Mac. The Vitis server
-builds the FPGA image. The Mac compiles the program and Arm runner, prepares
-images and decodes results. The KV260 runs the complete INT8 program.
+builds the FPGA image. The Mac compiles the program and Arm runner. The
+KV260 CPU prepares RGB frames and decodes the FPGA's INT8 results.
 
 ## One-time setup
 
@@ -14,8 +14,9 @@ Set `VITIS_HOST` and `KV260_HOST` to SSH aliases or `user@host` in
 [.env](../.env.example). Keep SSH keys and jump hosts in `~/.ssh/config`.
 Values in `.env` take precedence over exported variables.
 
-- **Mac** — Install Make, Bash, Clang, LLD and Python 3.9–3.12 with venv and pip.
-  Follow the [MLIR compiler setup](compiler.md) and run `make sysroot-jammy`.
+- **Mac** — Install Make, Bash, Clang and Python 3.9–3.12 with venv and pip.
+  The [MLIR compiler setup](compiler.md) includes LLD. For a custom
+  linker set `LLD` to its path. Run `make sysroot-jammy` for deployment.
   Copy the board's XRT headers and Arm libraries
   to `toolchains/kv260-xrt-2.13.0/` or set `AARCH64_XRT_ROOT`. Include
   `include/xrt/xrt_bo.h` (or `include/xrt/xrt/xrt_bo.h`) and
@@ -28,7 +29,8 @@ Values in `.env` take precedence over exported variables.
   `flock` and GNU coreutils.
 - **KV260** — Install the matching XRT runtime, `xmutil` and `xbutil`.
   Firmware deployment needs sudo. Health checks use Python 3, GNU
-  `timeout` and read access to `xmutil listapps`. Profiling needs GNU time.
+  `timeout` and read access to either `xmutil listapps` or the active
+  overlay in configfs. Profiling needs GNU time.
 
 ### Optional passwordless firmware deployment
 
@@ -103,7 +105,8 @@ make run IMAGE=path/to/photo.jpg
 - `probe` tests the image and its intensity inverse on every CU, checks
   raw heads against the simulator and compares all decoded floats with
   ONNX Runtime. The pinned schedule checks SRAM reuse on the second frame.
-- `run` processes one image on CU 1. Each board command stages a fresh
+- `run` sends original RGB pixels to the Arm detector and uses CU 1.
+  Each board command stages a fresh
   runner, program and inputs in a temporary directory. The directory is
   removed on exit. Updating software requires only `make build`.
   Result directories are described in [Compilation and inference](build.md).
@@ -185,6 +188,8 @@ and a human-readable message.
 | `FLINT_FIRMWARE` | Profile, ABI, SRAM, CU count and SHA-256 digest of the XCLBIN at health check or launch |
 | `FLINT_PROGRAM`, `FLINT_IO` | One-time program upload and per-frame input, head and status sizes |
 | `FLINT_CU`, `FLINT_BATCH` | Per-CU status and elapsed time for the cold batch and the probe's second batch |
+| `FLINT_FRAME` | RGB preparation, XRT batch, detection decoding and total host time in milliseconds. Excludes device setup and SSH. |
+| `FLINT_STREAM` | Delivered and dropped frames, throughput, frame age, backlog, stage times and CPU use per replay mode. |
 | `FLINT_VERIFY`, `FLINT_DETECTIONS`, `FLINT_DETECTION` | Correctness checks, detection count and individual boxes in original image pixels |
 
 The runner writes to stderr. Local and board runs save its output in
@@ -272,5 +277,6 @@ deploy the image. For a short device trace use `VITIS_PROFILE=trace` and
 long run. Inspect `profile/` inside the result directory. Use an
 uninstrumented image for throughput measurements.
 
-`make clean` removes build outputs and preserves the sysroot, package
-cache and Python environment.
+`make clean` removes build outputs including the isolated `arm-check`
+sysroot. It preserves the deployment sysroot, its package cache and the
+Python environment.

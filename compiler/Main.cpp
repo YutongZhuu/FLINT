@@ -17,6 +17,7 @@ cl::opt<std::string> out("out", cl::init("build/npu"), cl::desc("Output director
 cl::opt<unsigned> kib("kib", cl::init(256), cl::desc("Total SRAM in KiB"));
 cl::opt<unsigned> pin("pin", cl::init(0), cl::desc("Weight reservation in KiB"));
 cl::opt<unsigned> rows("rows", cl::init(64), cl::desc("Tile height limit, zero disables tiling"));
+cl::opt<uint64_t> tileMask("tile-mask", cl::desc("Select baseline tile pairs, low bit first"));
 cl::opt<std::string> order("order", cl::init("graph"), cl::desc("graph or chain"));
 cl::opt<std::string> policy("policy", cl::init("first"), cl::desc("first or reuse"));
 cl::opt<bool> copyJoins("copy", cl::desc("Copy channel joins"));
@@ -72,6 +73,8 @@ int main(int argc, char **argv) {
     require(order == "graph" || order == "chain", "invalid order");
     require(policy == "first" || policy == "reuse", "invalid policy");
     Options opts{kib * 1024, pin * 1024, rows, order == "chain", !copyJoins, policy == "reuse"};
+    if (tileMask.getNumOccurrences())
+      opts.tileMask = tileMask.getValue();
     MLIRContext ctx(MLIRContext::Threading::DISABLED);
     ctx.printOpOnDiagnostic(false);
     registerDialects(ctx);

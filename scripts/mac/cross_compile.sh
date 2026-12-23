@@ -3,6 +3,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
+if [[ ${1:-} == --check ]]; then
+  # Ignore deployment paths when checking against Ubuntu's packaged XRT.
+  unset AARCH64_TARGET AARCH64_GCC_TOOLCHAIN AARCH64_GCC_LIB_DIR AARCH64_TARGET_LIB_DIR AARCH64_XRT_INCLUDE_DIR
+  AARCH64_OUT_DIR=build/arm-check
+  AARCH64_SYSROOT=$PWD/$AARCH64_OUT_DIR/sysroot
+  AARCH64_XRT_ROOT=$AARCH64_SYSROOT/usr
+  AARCH64_XRT_LIB_DIR=$AARCH64_XRT_ROOT/lib/aarch64-linux-gnu
+fi
+
 target=${AARCH64_TARGET:-aarch64-unknown-linux-gnu}
 sysroot=${AARCH64_SYSROOT:-}
 clang=${CLANG:-clang}
@@ -43,6 +52,8 @@ fi
 if [ -z "$lld" ]; then
   if command -v ld.lld >/dev/null 2>&1; then
     lld=$(command -v ld.lld)
+  elif [[ -x toolchains/mlir/bin/ld.lld ]]; then
+    lld=$PWD/toolchains/mlir/bin/ld.lld
   elif [ -x /opt/homebrew/bin/ld.lld ]; then
     lld=/opt/homebrew/bin/ld.lld
   elif [ -x /usr/local/bin/ld.lld ]; then
@@ -132,7 +143,7 @@ xrt_compile_flags=(-I"$xrt_include_dir")
 xrt_link_flags=(-L"$xrt_lib_dir"
   -lxrt_coreutil -pthread)
 "$clangxx" "${target_flags[@]}" -std=c++17 -O2 "$linker_flag" \
-  "${xrt_compile_flags[@]}" -Ihw/hls driver/npu_runner.cpp \
+  "${xrt_compile_flags[@]}" -ffp-contract=off -Ihw/hls driver/npu_runner.cpp driver/Detector.cpp \
   -Wl,-rpath-link,"$target_lib_dir" "${xrt_link_flags[@]}" \
   -Wl,--no-as-needed "$sysroot/lib/aarch64-linux-gnu/libm.so.6" -Wl,--as-needed \
   -o "$out_dir/npu_runner"

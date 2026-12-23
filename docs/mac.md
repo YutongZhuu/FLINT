@@ -65,28 +65,18 @@ channel (32 above 128 channels, 16 above 256). The first stripe streams
 directly to the MAC. `PointReplay` reads the rest in MAC order from the
 four idle line banks. SRAM inputs keep streaming one stripe at a time.
 
-On the untiled program, native counts show 56,608 contiguous pointwise
-DDR read loops for 2,406,400 words, down from 203,968 loops in
+## Pointwise reads and pipeline cost
+
+The untiled program reads 2,406,400 pointwise DDR words in 56,608
+contiguous loops, down from 203,968 loops in
 [`ad7bc8d`](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7984382022).
-The 16-channel ideal time increases by 1.54 ms for replay. The effect
-on physical bursts and frame latency still needs board measurements.
-
-## Comparison with the aligned loader
-
-At 200 MHz with one CU, 256 KiB SRAM and counters, untiled throughput
-rose from [3.498 FPS with the 8-channel loader](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
-to [4.299 FPS with the 16-channel pipeline](npu-hardware.md#verified-kv260-configuration).
-Both the width and dataflow changed.
-
-Native replay matched the merged kernel's three raw heads, logical port
-counts and 256-bit program reads at all three widths. The two columns for
-loop starts count invocations before and after merging reductions.
-
-| Tile height | Program reads | Old starts | New starts | MAC issues at 8 | At 16 | At 32 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 rows | 70,579 | 293,356 | 7,491 | 17,530,880 | 8,765,440 | 4,920,960 |
-| Untiled | 60,499 | 291,344 | 7,374 | 17,459,200 | 8,729,600 | 4,889,600 |
-| 32 rows | 70,689 | 293,376 | 7,496 | 17,531,520 | 8,765,760 | 4,921,280 |
+Replay adds 1.54 ms to the 16-channel ideal time. On the
+[200 MHz KV260](npu-hardware.md#verified-kv260-configuration), untiled
+throughput rose from 4.299 to 5.399 FPS (+25.6%) with the same width,
+clock and SRAM budget. Across eight 64-row launches,
+[XRT counters](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
+recorded 1,082,912 `gmem1` reads, down from 2,144,928. Mean transfer size
+doubled from 0.054 to 0.108 KB. These counts cover the whole port.
 
 Run `make mac-profile` to reproduce the [stage work model](../scripts/npu/pipeline.py).
 For each batch it takes the maximum of the four stages' issue counts

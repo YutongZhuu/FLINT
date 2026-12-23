@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import call, patch
 
-from scripts.kv260 import deploy
+from scripts.kv260 import deploy, health
 
 
 def bundle(extra=None, corrupt=False):
@@ -32,6 +32,34 @@ def bundle(extra=None, corrupt=False):
             archive.addfile(extra)
     out.seek(0)
     return out
+
+
+class TestHealth(unittest.TestCase):
+    @patch.object(health, "output")
+    def test_active_overlay(self, output):
+        with TemporaryDirectory() as tmp, patch.multiple(
+                health, overlays=Path(tmp), manager=Path(tmp) / "state"):
+            slot = Path(tmp) / "slot0"
+            slot.mkdir()
+            (slot / "path").write_text("flint.dtbo\n")
+            (slot / "status").write_text("applied\n")
+            health.manager.write_text("operating\n")
+            output.side_effect = subprocess.CalledProcessError(1, "xmutil")
+            self.assertIn("configfs", health.active_app())
+            output.assert_called_once_with("xmutil", "listapps", stderr=subprocess.STDOUT)
+            for path, value in [(slot / "path", "other.dtbo"), (slot / "status", "unapplied"),
+                                (health.manager, "error")]:
+                old = path.read_text()
+                path.write_text(value)
+                with self.assertRaises(ValueError):
+                    health.active_app()
+                path.write_text(old)
+            output.side_effect = None
+            output.return_value = "other XRT_FLAT 0"
+            with self.assertRaisesRegex(ValueError, "slot 0"):
+                health.active_app()
+            output.return_value = "flint XRT_FLAT 0,"
+            self.assertIn("slot 0", health.active_app())
 
 
 class TestDeployment(unittest.TestCase):

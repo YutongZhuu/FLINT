@@ -48,11 +48,14 @@ def import_model(model):
                      (Path(folder) / "graph.mlirbc").read_bytes())
 
 
-def compile_graph(graph, kib, rows=0, order="graph", alias=True, policy="first", pin=0, emit_dir=None):
+def compile_graph(graph, kib, rows=0, order="graph", alias=True, policy="first", pin=0, emit_dir=None,
+                  tile_mask=None):
     args = ["--kib", str(kib), "--rows", str(rows), "--order", order, "--policy", policy,
             "--pin", str(pin)]
     if not alias:
         args.append("--copy")
+    if tile_mask is not None:
+        args.extend(["--tile-mask", str(tile_mask)])
     if emit_dir is not None:
         args.append("--emit-mlir")
     with TemporaryDirectory() as folder:
