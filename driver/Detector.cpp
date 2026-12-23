@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 
@@ -56,17 +57,18 @@ float iou(const Detection &a, const Detection &b) {
 Detector::Projection::Projection(std::istream &file, unsigned channels)
     : channels(channels), weights(255 * channels) {
   uint32_t meta[5];
+  int32_t rawBias[255];
   std::vector<int8_t> raw(weights.size());
   if (!file.read(reinterpret_cast<char *>(meta), sizeof(meta)) ||
       !file.read(reinterpret_cast<char *>(raw.data()), raw.size()) ||
-      !file.read(reinterpret_cast<char *>(bias), sizeof(bias)))
+      !file.read(reinterpret_cast<char *>(rawBias), sizeof(rawBias)))
     throw std::runtime_error("truncated detection projection");
   const int xz = int32_t(meta[0]), wz = int32_t(meta[1]);
   zero = int32_t(meta[2]);
-  multiplier = meta[4];
   if (xz < -128 || xz > 127 || wz < -128 || wz > 127 || zero < -128 || zero > 127 ||
-      meta[3] || !flint_int8::isPositiveNormalMultiplier(multiplier))
+      meta[3] || !flint_int8::isPositiveNormalMultiplier(meta[4]))
     throw std::runtime_error("invalid detection projection");
+  std::memcpy(&multiplier, &meta[4], sizeof(multiplier));
   // Fold the input zero point into a per-filter constant once per program.
   for (unsigned row = 0; row < 255; ++row) {
     int sum = 0;
@@ -74,12 +76,15 @@ Detector::Projection::Projection(std::istream &file, unsigned channels)
       weights[k] = raw[k] - wz;
       sum += weights[k];
     }
-    correction[row] = -xz * sum;
+    bias[row] = int64_t(rawBias[row]) - xz * sum;
   }
 }
 
 int Detector::Projection::code(unsigned row, int32_t sum) const {
-  return flint_int8::requantize(sum + correction[row], bias[row], multiplier, zero) + 128;
+  // Use the binary32 operations emulated by the FPGA, including ties to even.
+  // Clamp before conversion so even a product that overflows to infinity is safe.
+  const float scaled = float(sum + bias[row]) * multiplier;
+  return int(std::clamp(std::nearbyint(scaled), float(-128 - zero), float(127 - zero))) + zero + 128;
 }
 
 // The positive multiplier preserves dot-product order. Search with the
@@ -98,18 +103,23 @@ int Detector::Projection::minSum(unsigned row, int cutoff) const {
 }
 
 std::vector<int32_t> Detector::Projection::objectness(const int8_t *input, unsigned plane) const {
-  // One contiguous feature read contributes to all three anchors.
+  // At the largest stride (32), each dimension is still a multiple of four.
+  // Keep their three accumulators in NEON registers across input channels.
+  constexpr unsigned width = 16;
   std::vector<int32_t> sums(3 * plane);
-  for (unsigned k = 0; k < channels; ++k) {
-    const auto *x = input + k * plane;
-    const int a = weights[4 * channels + k];
-    const int b = weights[(85 + 4) * channels + k];
-    const int c = weights[(170 + 4) * channels + k];
-    for (unsigned i = 0; i < plane; ++i) {
-      sums[i] += x[i] * a;
-      sums[plane + i] += x[i] * b;
-      sums[2 * plane + i] += x[i] * c;
+  for (unsigned offset = 0; offset < plane; offset += width) {
+    int32_t a[width]{}, b[width]{}, c[width]{};
+    for (unsigned k = 0; k < channels; ++k) {
+      const auto *x = input + k * plane + offset;
+      for (unsigned i = 0; i < width; ++i) {
+        a[i] += x[i] * weights[4 * channels + k];
+        b[i] += x[i] * weights[(85 + 4) * channels + k];
+        c[i] += x[i] * weights[(170 + 4) * channels + k];
+      }
     }
+    std::copy_n(a, width, sums.data() + offset);
+    std::copy_n(b, width, sums.data() + plane + offset);
+    std::copy_n(c, width, sums.data() + 2 * plane + offset);
   }
   return sums;
 }

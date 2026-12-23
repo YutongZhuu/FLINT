@@ -30,8 +30,8 @@ class Detector {
   struct Projection {
     unsigned channels;
     int zero;
-    uint32_t multiplier;
-    int32_t bias[255], correction[255];
+    float multiplier;
+    int64_t bias[255];
     std::vector<int16_t> weights;
     Projection(std::istream &file, unsigned channels);
     int code(unsigned row, int32_t sum) const;

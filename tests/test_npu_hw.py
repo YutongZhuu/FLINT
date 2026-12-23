@@ -464,12 +464,37 @@ class TestHardware(unittest.TestCase):
             frame = folder / "sample.ppm"
             with Image.open("samples/bus.jpg") as sample:
                 sample.save(frame)
-            for threshold in (".01", ".25", ".50", "1"):
+
+            def compare(heads, inputs, threshold):
                 expected = subprocess.check_output([BUILD / "detector", dense, frame, threshold],
-                                                   input=b"".join(x.tobytes() for x in self.heads))
+                                                   input=b"".join(x.tobytes() for x in heads))
                 actual = subprocess.check_output([BUILD / "detector", tables, frame, threshold, "--arm-heads"],
-                                                 input=b"".join(x.tobytes() for x in features))
+                                                 input=b"".join(x.tobytes() for x in inputs))
                 self.assertEqual(actual, expected)
+                return actual
+
+            for threshold in (".01", ".25", ".50", "1"):
+                compare(self.heads, features, threshold)
+
+            # Halfway coordinates, biases beyond int32 after accumulation,
+            # and a finite scale whose product overflows binary32.
+            inputs, heads, records = [], [], []
+            for cmd, scale in zip(layers, (.5, 1.5, np.finfo(np.float32).max)):
+                x = np.full((cmd.c, cmd.h, cmd.w), -128, np.int8)
+                x[0, cmd.h // 2, cmd.w // 2] = x[0, -1, -1] = 19
+                weights = np.ones((255, cmd.c), np.int8)
+                weights[:7, 0] = 2
+                weights[4, 0] = 127
+                bias = np.full(255, -(2**31), np.int32)
+                bias[:6] = [-5, -3, 3, 5, 0, 2**31 - 1]
+                params = CONV_PARAMS.pack(17, 1, 7, 0, scale) + weights.tobytes() + bias.tobytes()
+                records.append(params)
+                inputs.append(x)
+                with np.errstate(over="ignore"):
+                    heads.append(machine.conv(replace(cmd, params=0), x, params))
+            tables.write_bytes(dense.read_bytes() + b"".join(records))
+            self.assertGreater(len(compare(heads, inputs, ".25")), self.image.size)
+
             program = folder / "program.flint"
             for data, bundle, error in [(plan.data, dense, "truncated detection projection"),
                                         (self.normal_bytes, tables, "disagree with program outputs")]:
