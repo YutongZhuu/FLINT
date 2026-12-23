@@ -21,7 +21,6 @@ def bundle(extra=None, corrupt=False):
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()).encode()
     if corrupt:
         files["flint.xclbin"] = b"changed"
-    files["install.sh"] = b"exit 99"
     out = BytesIO()
     with tarfile.open(mode="w:gz", fileobj=out) as archive:
         for name, data in files.items():
@@ -95,6 +94,14 @@ class TestDeployment(unittest.TestCase):
         self.assertEqual((self.active / "old").read_bytes(), b"previous")
 
     @patch.object(deploy, "xmutil")
+    def test_restore_previous_on_failed_rename(self, xmutil):
+        with patch.object(Path, "rename", side_effect=OSError("busy")):
+            with self.assertRaisesRegex(OSError, "busy"):
+                deploy.deploy(bundle())
+        self.assertEqual((self.active / "old").read_bytes(), b"previous")
+        self.assertEqual(xmutil.call_args_list[-1], call("loadapp", "flint"))
+
+    @patch.object(deploy, "xmutil")
     def test_restore_previous_on_failed_load(self, xmutil):
         xmutil.side_effect = [None, None, subprocess.CalledProcessError(1, "xmutil"), None]
         with self.assertRaises(subprocess.CalledProcessError):
@@ -104,7 +111,7 @@ class TestDeployment(unittest.TestCase):
 
 
 class TestWorkflow(unittest.TestCase):
-    def test_setup_and_unattended_deploy(self):
+    def test_deployment_modes(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "scripts").mkdir()
@@ -118,9 +125,18 @@ set -eu
 echo "$1 $4" >> calls
 case "$4" in
   'sudo /bin/bash -s '*) bash -n <<< "$4" ;;
-  'test -x /usr/local/sbin/flint-hls-deploy') exit 0 ;;
+  'test -x /usr/local/sbin/flint-hls-deploy') exit "${PROBE:-0}" ;;
   'sudo -n /usr/local/sbin/flint-hls-deploy && xbutil examine') cat > received ;;
-  *) exit 1 ;;
+  *)
+    tty=$1
+    sudo() {
+      [[ $tty == -t && $1 == /usr/bin/python3 && $2 == -I && $3 == -c ]] || exit 4
+      [[ $4 == "$(cat scripts/kv260/deploy.py)" ]] || exit 4
+      cat > received
+      return "$RESULT"
+    }
+    xbutil() { touch examined; }
+    eval "$4" ;;
 esac
 """)
             ssh.chmod(0o755)
@@ -135,3 +151,12 @@ esac
             subprocess.run(["make", "hls-deploy"], cwd=root, check=True, env=env, capture_output=True)
             self.assertIn("-T sudo -n /usr/local/sbin/flint-hls-deploy", (root / "calls").read_text())
             self.assertEqual((root / "received").read_bytes(), payload)
+            self.assertFalse(list((root / "build").glob(".flint.*")))
+            for result in (1, 0):
+                (root / "received").unlink()
+                run = subprocess.run(["make", "hls-deploy"], cwd=root, capture_output=True,
+                                     env=dict(env, PROBE="1", RESULT=str(result)))
+                self.assertEqual(run.returncode == 0, result == 0, run.stderr)
+                self.assertEqual((root / "examined").exists(), result == 0)
+                self.assertEqual((root / "received").read_bytes(), payload)
+                self.assertFalse(list(root.glob("flint.*")))

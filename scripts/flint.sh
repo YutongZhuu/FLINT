@@ -175,7 +175,6 @@ case "$action" in
       fail 1 "Build failed. See build/failed-reports/ for diagnostics."
     fi
     cp "$tmp/firmware/SHA256SUMS" "$tmp/reports/SHA256SUMS"
-    cp scripts/kv260/install.sh "$tmp/firmware/"
     tar -czf "$tmp/firmware.tar.gz" -C "$tmp/firmware" .
     if [[ -d build/reports ]]; then mv build/reports "$tmp/previous-reports"; fi
     mv "$tmp/reports" build/reports
@@ -190,23 +189,24 @@ case "$action" in
       fail 2 "Run make hls-fetch before deploying firmware."
     # Keep binary data off the PTY. Never retry a failed activation.
     if ssh -T -- "$KV260_HOST" 'test -x /usr/local/sbin/flint-hls-deploy'; then
-      exec ssh -T -- "$KV260_HOST" 'sudo -n /usr/local/sbin/flint-hls-deploy && xbutil examine' \
+      ssh -T -- "$KV260_HOST" 'sudo -n /usr/local/sbin/flint-hls-deploy && xbutil examine' \
         < build/firmware.tar.gz
+      exit 0
     elif [[ $? != 1 ]]; then
       fail 1 "Could not check the KV260 deployment helper."
     fi
-    ssh -- "$KV260_HOST" 'set -e
-      mkdir -p flint
-      cd flint
-      stage=$(mktemp -d firmware.XXXXXX)
-      trap "rm -rf \"$stage\"" EXIT
-      tar -xzf - -C "$stage"
-      if [ -d firmware ]; then
-        rm -rf firmware.previous
-        mv firmware firmware.previous
-      fi
-      mv "$stage" firmware' < build/firmware.tar.gz
-    ssh -t -- "$KV260_HOST" 'cd flint/firmware && bash install.sh'
+    # Keep the interactive prompt on the terminal. Only firmware bytes go
+    # through the remote file. Run the same helper directly from this checkout.
+    helper=$(python3 -c 'import shlex, sys; print(shlex.quote(sys.stdin.read().rstrip()))' < scripts/kv260/deploy.py)
+    archive=$(ssh -T -- "$KV260_HOST" 'set -e
+      file=$(mktemp flint.XXXXXXXXXX)
+      trap "rm -f \"$file\"" EXIT
+      cat > "$file"
+      echo "$file"
+      trap - EXIT' < build/firmware.tar.gz)
+    [[ $archive =~ ^flint\.[a-zA-Z0-9]{10}$ ]] || fail 1 "Invalid firmware upload path."
+    ssh -t -- "$KV260_HOST" "trap 'rm -f $archive' EXIT
+      sudo /usr/bin/python3 -I -c $helper < $archive && xbutil examine"
     ;;
   build)
     compile_bundle "$tmp/runtime" "$@"
