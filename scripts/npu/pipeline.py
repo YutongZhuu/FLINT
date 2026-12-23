@@ -44,9 +44,15 @@ def work(commands, channels):
                 windows = words * depth
                 issues = windows * groups
                 stores = words * active
-                # Spatial layers fill before gathering. Each batch drains into
-                # BRAM before its DDR or SRAM commit can begin.
+                # The first pointwise stripe streams through. Later stripes
+                # in the same DDR run need a separate pass over the line store.
                 prepare = loads + (windows if cmd.k != 1 else 0)
+                if cmd.k == 1 and not cmd.a & SRAM:
+                    step = 64 if cmd.c <= 128 else 32 if cmd.c <= 256 else 16
+                    runs = range(0, words, step)
+                    direct = sum(min(stripe, words - x) for x in runs)
+                    prepare += (words - direct) * depth
+                    counts.update(point_reads=len(runs) * cmd.c, point_words=loads)
                 drain = stores + words * groups
                 counts["sram_commits" if cmd.dst & SRAM else "ddr_commits"] += stores
                 counts.update(loads=loads, windows=windows, prepare=prepare, issues=issues,

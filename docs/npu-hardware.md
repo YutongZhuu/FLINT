@@ -8,24 +8,28 @@ MAC array](mac.md). A second CU is optional for independent frames.
 
 ## Verified KV260 configuration
 
-The [Vitis 2024.2 build of `ad7bc8d`](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7984382022)
+The [Vitis 2024.2 build of `19d0c1f`](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
 used one 16-channel CU, 256 KiB of SRAM, a 200 MHz kernel and XRT counters.
-`MacLoop` achieved II=1. Routed setup and hold slack were +0.021 ns and
-+0.007 ns. The design used 79,748 LUTs, 116,414 FFs, 83 BRAM36, 32 URAM
-and 363 DSPs. See the [build settings](workflow.md#retry-timing-closure).
+`LoadWords`, `PointLoop`, `PointReplay` and `MacLoop` achieved II=1. Routed
+setup and hold slack were +0.011 ns and +0.010 ns. The design used
+80,609 LUTs, 117,020 FFs, 83 BRAM36, 32 URAM and 360 DSPs. To reproduce
+the [implementation settings](workflow.md#retry-timing-closure), run
 
-The sample and its inverse matched all three raw heads and decoded outputs
-on each schedule. Host timings cover 50 frames after three warmups on the
-same bitstream, including input synchronization and dense output readback.
+```sh
+make hls-build CUS=1 MAC_CHANNELS=16 SRAM_KIB=256 KV260_KERNEL_CLOCK_HZ=200000000 VITIS_PROFILE=counters VITIS_STRATEGY=Performance_ExplorePostRoutePhysOpt
+```
+
+The sample and its inverse matched all three raw heads and decoded outputs.
+Host timings cover 50 frames after three warmups per schedule on the same
+bitstream, including input synchronization and dense output readback.
 
 | Schedule | Commands | FPS | Median ms | p95 ms |
 | --- | ---: | ---: | ---: | ---: |
-| 64 rows | 200 | 4.237 | 235.502 | 237.953 |
-| Untiled | 76 | 4.299 | 232.589 | 232.824 |
-| 64 rows, repeat | 200 | 4.247 | 235.396 | 235.690 |
+| 64 rows | 200 | 5.189 | 192.649 | 193.063 |
+| Untiled | 76 | 5.399 | 185.183 | 185.484 |
+| 64 rows, repeat | 200 | 5.165 | 192.696 | 195.418 |
 
-Use host elapsed times for latency. XRT's CU clock calibration differed
-from the host wait times on this board. The 32-channel configuration is
+Use host elapsed times for latency. The 32-channel configuration is
 experimental. Its [earlier build missed setup timing](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387).
 
 ## Run without Xilinx tools
@@ -47,7 +51,7 @@ synchronization. It runs synchronously and cannot predict hardware throughput.
 
 ## Profile the pipeline
 
-Run `make mac-profile` locally for [stage counts and the CPU baseline](mac.md#comparison-with-the-aligned-loader).
+Run `make mac-profile` locally for [stage counts and the CPU baseline](mac.md#pointwise-reads-and-pipeline-cost).
 The native stream substitute checks for missing or extra packets. Its
 queues are unbounded because C simulation runs stages sequentially.
 
@@ -133,7 +137,7 @@ the weight banks support two reads per cycle and routed setup and hold
 slack are nonnegative. Use the [200 MHz counter build](workflow.md#retry-timing-closure)
 with `MAC_CHANNELS=8` and `MAC_CHANNELS=16` in separate builds. Include
 `MAC_CHANNELS=32` if the wider array fits and closes timing. Compare
-the [same schedules](mac.md#comparison-with-the-aligned-loader) with `make profile-suite`.
+the [same schedules](mac.md#pointwise-reads-and-pipeline-cost) with `make profile-suite`.
 Fetch each result before starting the next job, which replaces it.
 For a timing failure with a compiled kernel, [retry implementation](workflow.md#retry-timing-closure)
 with `make hls-relink` before changing the kernel clock or CU count.

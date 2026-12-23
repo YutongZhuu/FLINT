@@ -36,7 +36,7 @@ After loading a block of weights and biases, `pipelineBatch` overlaps four
 | Process | Work | Output buffering |
 | --- | --- | --- |
 | `loadInputs` | Read CHW activation words from DDR or SRAM | 2,048 words of four pixels |
-| `formWindows` | Transpose pointwise inputs as they arrive or gather spatial windows from rolling rows | 512 windows of 16 bytes |
+| `formWindows` | Transpose pointwise stripes or gather spatial windows from rolling rows | 512 windows of 16 bytes |
 | `macStripes` | Reuse each window across output groups and accumulate all taps and input channels | 32 packets per eight lanes, enough for two full 16-word groups |
 | `requantize` | Apply bias, scaling and optional SiLU, then pack CHW words directly into staging RAM | 4,096 words of BRAM |
 
@@ -60,27 +60,28 @@ pitch for the destination. The spatial [ring buffer persists between batches](ht
 so later batches on the same row consume no new input words. The
 [command checks](../hw/hls/Npu.h) reject overlapping tensors.
 
-## Comparison with the aligned loader
+For a 1×1 DDR input, `loadInputs` reads up to 64 contiguous words per
+channel (32 above 128 channels, 16 above 256). The first stripe streams
+directly to the MAC. `PointReplay` reads the rest in MAC order from the
+four idle line banks. SRAM inputs keep streaming one stripe at a time.
 
-At 200 MHz with one CU, 256 KiB SRAM and counters, untiled throughput
-rose from [3.498 FPS with the 8-channel loader](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
-to [4.299 FPS with the 16-channel pipeline](npu-hardware.md#verified-kv260-configuration).
-Both the width and dataflow changed.
+## Pointwise reads and pipeline cost
 
-Native replay matched the merged kernel's three raw heads, logical port
-counts and 256-bit program reads at all three widths. The two columns for
-loop starts count invocations before and after merging reductions.
-
-| Tile height | Program reads | Old starts | New starts | MAC issues at 8 | At 16 | At 32 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 rows | 70,579 | 293,356 | 7,491 | 17,530,880 | 8,765,440 | 4,920,960 |
-| Untiled | 60,499 | 291,344 | 7,374 | 17,459,200 | 8,729,600 | 4,889,600 |
-| 32 rows | 70,689 | 293,376 | 7,496 | 17,531,520 | 8,765,760 | 4,921,280 |
+The untiled program reads 2,406,400 pointwise DDR words in 56,608
+contiguous loops, down from 203,968 loops in
+[`ad7bc8d`](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7984382022).
+Replay adds 1.54 ms to the 16-channel ideal time. On the
+[200 MHz KV260](npu-hardware.md#verified-kv260-configuration), untiled
+throughput rose from 4.299 to 5.399 FPS (+25.6%) with the same width,
+clock and SRAM budget. Across eight 64-row launches,
+[XRT counters](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
+recorded 1,082,912 `gmem1` reads, down from 2,144,928. Mean transfer size
+doubled from 0.054 to 0.108 KB. These counts cover the whole port.
 
 Run `make mac-profile` to reproduce the [stage work model](../scripts/npu/pipeline.py).
 For each batch it takes the maximum of the four stages' issue counts
-and adds one cycle per word committed to DDR or SRAM. Spatial preparation includes filling the line
-store and gathering windows. The drain includes receiving and converting
+and adds one cycle per word committed to DDR or SRAM. Preparation includes
+line fills, spatial gathers and pointwise replay. The drain includes receiving and converting
 sums. For the untiled frame the kernel reads 4,761,600 activation words,
 produces 3,027,200 windows and stages 3,492,300 output words across 2,693
 batches. At 200 MHz the model allows 14.13 ms for 2,826,700 DDR writes
@@ -88,9 +89,9 @@ and 3.33 ms for 665,600 SRAM writes. Staging adds no external transfers.
 
 | Channels | Useful lanes during issue | MAC alone at 200 MHz | Ideal convolution pipeline at 200 MHz |
 | ---: | ---: | ---: | ---: |
-| 8 | 99.968% | 87.30 ms | 106.33 ms |
-| 16 | 99.968% | 43.65 ms | 68.77 ms |
-| 32 | 89.238% | 24.45 ms | 56.93 ms |
+| 8 | 99.968% | 87.30 ms | 107.40 ms |
+| 16 | 99.968% | 43.65 ms | 70.32 ms |
+| 32 | 89.238% | 24.45 ms | 58.81 ms |
 
 These optimistic cycle counts assume II=1 and perfect overlap. They omit
 weight setup, pipeline fill, burst gaps, stalls, vector commands and host
@@ -152,5 +153,3 @@ fetches, host synchronization and the effects of tiling and residency.
 | 1 × 6×6 | 1,228,800 | 2,869,012 | 61.68 |
 
 For complete graph traffic see the [hardware notes](npu-hardware.md#data-movement).
-Actual AXI burst lengths, bus widths and DDR contention require board
-measurements. Short pointwise stripes can produce short bursts.
