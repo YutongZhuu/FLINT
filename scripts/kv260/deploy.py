@@ -18,8 +18,7 @@ LIMIT = 128 * 1024 * 1024
 
 
 def stage_firmware(stream, stage):
-    # Never extract paths, permissions or links supplied by the caller. Earlier
-    # archives contain an interactive install script, which must never run here.
+    # Never extract paths, permissions or links supplied by the caller.
     seen = set()
     with tarfile.open(fileobj=stream, mode="r|gz") as archive:
         for item in archive:
@@ -27,20 +26,19 @@ def stage_firmware(stream, stage):
                 continue
             name = item.name[2:] if item.name.startswith("./") else item.name
             if (not item.isreg() or item.sparse is not None or name in seen or
-                    name not in (*FILES, "SHA256SUMS", "install.sh")):
-                raise ValueError("unexpected, duplicate or non-regular firmware entry")
+                    name not in (*FILES, "SHA256SUMS")):
+                raise ValueError("unexpected, duplicate or non-regular firmware entry. "
+                                 "Run make hls-fetch to refresh the archive.")
             seen.add(name)
             limit = LIMIT if name in FILES[:3] else 4096
             if not 0 < item.size <= limit:
                 raise ValueError(f"invalid size for {name}")
-            if name == "install.sh":
-                continue
             target = stage / name
             with archive.extractfile(item) as source, target.open("xb") as output:
                 shutil.copyfileobj(source, output)
             target.chmod(0o644)
 
-    if not set((*FILES, "SHA256SUMS")) <= seen:
+    if seen != {*FILES, "SHA256SUMS"}:
         raise ValueError("incomplete FLINT firmware")
     # Validate the exact manifest written by scripts/vitis/build.sh.
     manifest = []
@@ -74,20 +72,21 @@ def deploy(stream):
         staged.chmod(0o755)
         if active.is_symlink() or previous.is_symlink():
             raise ValueError("refusing a linked firmware directory")
-        if previous.exists():
-            shutil.rmtree(previous)
         xmutil("listapps")
         xmutil("unloadapp")
-        if active.exists():
-            active.rename(previous)
         try:
+            if active.exists():
+                if previous.exists():
+                    shutil.rmtree(previous)
+                active.rename(previous)
             staged.rename(active)
             xmutil("loadapp", "flint")
         except (OSError, subprocess.CalledProcessError):
-            if active.exists():
+            if not staged.exists():
                 active.rename(staged)
-            if previous.exists():
+            if not active.exists() and previous.exists():
                 previous.rename(active)
+            if active.exists():
                 xmutil("loadapp", "flint")
             raise
         xmutil("listapps")
