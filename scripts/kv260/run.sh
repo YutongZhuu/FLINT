@@ -10,7 +10,11 @@ unset XCL_EMULATION_MODE XRT_INI_PATH
 read -r action warmup runs workers < request
 input=images.i8
 if [[ $action == run ]]; then input=input.ppm; fi
-command=("$runtime/npu_runner" "$fw/flint.xclbin" "$runtime/program.flint" "$runtime/$input" "$kib" "$cus")
+# A deployment can replace the active path between suite calls. Hash and
+# load the same private copy, outside the measured interval.
+cp "$fw/flint.xclbin" "$runtime/flint.xclbin"
+digest=$(sha256sum flint.xclbin)
+command=("$runtime/npu_runner" "$runtime/flint.xclbin" "$runtime/program.flint" "$runtime/$input" "$kib" "$cus")
 case "$action" in
   run) command+=(run "$runtime/detector.bin") ;;
   probe) command+=(probe) ;;
@@ -37,7 +41,11 @@ if [[ $action == profile ]]; then
   mkdir profile
   cd profile
 fi
-"${command[@]}" 2>&1 | tee "$runtime/results/run.log" | sed '/^FLINT_DETECTION/d' >&2
+{
+  printf 'FLINT_FIRMWARE profile=%s abi=%s sram_kib=%s cus=%s xclbin_sha256=%s\n' \
+    "$mode" "$abi" "$kib" "$cus" "${digest%% *}"
+  "${command[@]}"
+} 2>&1 | tee "$runtime/results/run.log" | sed '/^FLINT_DETECTION/d' >&2
 if [[ $action == profile ]]; then
   mv heads.i8 ..
   [[ -s xrt.run_summary && ( -s summary.csv || -s profile_summary.csv ) ]] ||

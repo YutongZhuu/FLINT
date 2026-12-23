@@ -40,8 +40,20 @@ def lines(path):
                 yield row.strip()
 
 
+PIPELINE_LOOPS = ("MacLoop", "LoadWords", "LoadLocal", "FillLine", "PointLoop", "WindowLoop",
+                  "Receive", "RequantLoop", "StoreWords", "CommitWords")
+
+
+def report_order(row):
+    # Keep timing and resources visible before verbose per-loop tables.
+    if not row.startswith(("FLINT_HLS loop=", "FLINT_HLS |")):
+        return 0
+    return next((i for i, name in enumerate(PIPELINE_LOOPS, 1) if name in row),
+                len(PIPELINE_LOOPS) + 1)
+
+
 def synthesis_summary(reports):
-    """Show XML estimates alongside the original MAC loop table row."""
+    """Show achieved loop intervals and flag pipeline bottlenecks."""
     found = set()
     for path in sorted(reports.rglob("*csynth.xml")):
         try:
@@ -60,15 +72,19 @@ def synthesis_summary(reports):
                     found.add("FLINT_HLS_RESOURCES " + " ".join(values))
         for loop in root.findall(".//SummaryOfLoopLatency/*"):
             name = loop.findtext("Name", "")
-            if re.fullmatch(r"[A-Za-z0-9_.-]+", name) and ("MacLoop" in name or loop.findtext("PipelineII")):
+            interval = loop.findtext("PipelineII", "?")
+            stage = any(label in name for label in PIPELINE_LOOPS)
+            if re.fullmatch(r"[A-Za-z0-9_.-]+", name) and (stage or interval != "?"):
+                if stage and interval.isdigit() and int(interval) > 1:
+                    found.add(f"FLINT_WARN stage=hls-build loop={name} achieved_ii={interval} target_ii=1")
                 found.add("FLINT_HLS loop={} achieved_ii={} latency_cycles={} trip_count={}".format(
-                    name, loop.findtext("PipelineII", "?"), loop.findtext("Latency", "?"),
+                    name, interval, loop.findtext("Latency", "?"),
                     loop.findtext("TripCount", "?")))
     for path in sorted(reports.rglob("*csynth.rpt")):
         for row in lines(path):
             if "MacLoop" in row and "|" in row:
                 found.add("FLINT_HLS " + row)
-    yield from sorted(found, key=lambda row: ("MacLoop" not in row, row))
+    yield from sorted(found, key=lambda row: (report_order(row), row))
     if not any("MacLoop" in row for row in found):
         yield "FLINT_WARN stage=hls-build MacLoop not found in synthesis reports"
 

@@ -16,6 +16,7 @@ from native_engine import BUILD, Engine
 from scripts.npu import host, machine
 from scripts.npu.isa import CONV_PARAMS, SRAM, Buffer, Command, Op, Program
 from scripts.npu.lower import lower
+from scripts.npu.pipeline import work
 from scripts.npu.reference import Reference
 from scripts.npu.schedule import schedule
 from scripts.yolo.postprocess_yolo import detections
@@ -29,6 +30,7 @@ class TestHardware(unittest.TestCase):
         cls.model = model
         cls.graph = lower(model)
         cls.engines = {k: Engine(k) for k in (256, 512)}
+        cls.widths = {8: Engine(256, 8), 16: cls.engines[256], 32: Engine(256, 32)}
         cls.normal = schedule(cls.graph, 256 * 1024, 64).program
         cls.pinned = schedule(cls.graph, 256 * 1024, 64, order="chain", pin=16384).program
         image = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
@@ -51,6 +53,97 @@ class TestHardware(unittest.TestCase):
                 ops.update(c.op for c in p.commands)
                 self.engines[max(kib, 256)].check(p, self.image, self.heads)
         self.assertEqual(ops, set(Op))
+
+    def test_mac_width(self):
+        # Count useful issue slots separately from feedback bubbles and stalls.
+        for rows, stripes in ((0, 7374), (32, 7496), (64, 7491)):
+            program = schedule(self.graph, 256 * 1024, rows).program
+            convs = [cmd for cmd in program.commands if cmd.op == Op.CONV]
+            narrow = self.widths[8]
+            for channels, engine in self.widths.items():
+                with self.subTest(rows=rows, channels=channels):
+                    engine.check(program, self.image, self.heads)
+                    expected = sum(((cmd.m + channels - 1) // channels) * (cmd.oh * cmd.ow // 4)
+                                   * (cmd.c * cmd.k * cmd.k // 4) for cmd in convs)
+                    model = work(convs, channels)
+                    self.assertEqual(model["issues"], expected)
+                    self.assertEqual(model["stripes"], engine.stripes.value)
+                    self.assertEqual(model["bubbles"], engine.bubbles.value)
+                    self.assertEqual(engine.stages[:2], [model["loads"], model["windows"]])
+                    self.assertEqual(model["macs"], machine.measure(program)["macs"])
+                    self.assertEqual(engine.iterations.value, expected)
+                    self.assertEqual(engine.stripes.value, stripes)
+                    self.assertEqual(engine.bubbles.value, 0)
+                    outputs = sum(cmd.output.size // 4 for cmd in convs)
+                    local = sum(cmd.output.size // 4 for cmd in convs if cmd.dst & SRAM)
+                    self.assertEqual(engine.stages[2:], [outputs, outputs - local, local])
+                    self.assertEqual(engine.stages[2:], [model["stores"], model["ddr_commits"],
+                                                         model["sram_commits"]])
+                    self.assertEqual(engine.batches.value, model["batches"])
+                    self.assertEqual(engine.stages[:], narrow.stages[:])
+                    self.assertEqual(engine.words[:], narrow.words[:])
+                    self.assertEqual(engine.beats[:], narrow.beats[:])
+                    if rows == 0:
+                        self.assertEqual(engine.stages[:2], [4761600, 3027200])
+            self.assertEqual(self.widths[16].iterations.value * 2, narrow.iterations.value)
+
+    def test_pipeline_model(self):
+        # One batch is limited by pointwise inputs, the other by draining
+        # 33 channels. Both commits happen outside the pipeline.
+        point = Command(Op.CONV, 0, 1024, 64, 1, 16, m=16, oh=1, ow=16, k=1, stride=1)
+        drain = replace(point, c=4, m=33)
+        counts = work([point, drain], 16)
+        self.assertEqual(counts["floor"], (64 + 16) * 4 + (33 + 3 + 33) * 4)
+        self.assertEqual(counts["old_starts"], 17)
+        self.assertEqual(counts["stripes"], 2)
+        spatial = replace(point, c=16, k=3, left=1, top=1)
+        counts = work([spatial], 16)
+        self.assertEqual(counts["floor"], 16 * 4 + 4 * 9 * 4 + 16 * 4)
+        self.assertEqual(counts["issues"], 4 * 9 * 4)
+
+        # The first batch is drain-limited. The last word reuses the same
+        # input row and needs four issue slots per tap for MAC feedback.
+        tail = replace(spatial, c=4, w=260, ow=260, dst=1040)
+        for dst in (tail.dst, SRAM):
+            counts = work([replace(tail, dst=dst)], 16)
+            self.assertEqual(counts["batches"], 2)
+            self.assertEqual(counts["loads"], 260)
+            self.assertEqual(counts["floor"], 64 * 17 + 4 * 9 + 65 * 16)
+
+    def test_output_batches(self):
+        # Fill every staging pitch, then force a one-word tail. Check the
+        # rolling rows across batches, a second filter block, and pinned data.
+        rng = np.random.default_rng(207)
+        for k, stride, c, h, w, m, pad in ((1, 1, 8, 1, 68, 257, 0),
+                                           (3, 1, 4, 3, 68, 257, 1),
+                                           (3, 1, 4, 3, 132, 128, 1),
+                                           (3, 1, 4, 3, 260, 64, 1),
+                                           (6, 2, 3, 8, 520, 16, 2)):
+            oh = (h + 2 * pad - k) // stride + 1
+            ow = (w + 2 * pad - k) // stride + 1
+            image = rng.integers(-128, 128, (c, h, w), dtype=np.int8)
+            conv = Command(Op.CONV, 12, image.nbytes + 20, c, h, w, m=m, oh=oh, ow=ow,
+                           k=k, left=pad, top=pad, stride=stride)
+            params = CONV_PARAMS.pack(3, -7, 2, 0, 2 ** -12) + rng.bytes(conv.weights) + bytes(4 * m)
+            expected = machine.conv(conv, image, params)
+            words = expected.nbytes // 4
+            for src, dst in product((0, SRAM), repeat=2):
+                op = replace(conv, a=src + conv.a, dst=dst + conv.dst)
+                commands = []
+                if src:
+                    commands.append(Command(Op.LOAD, conv.a, op.a, c, h, w))
+                commands.append(op)
+                if dst:
+                    commands.append(Command(Op.STORE, op.dst, conv.dst, m, oh, ow))
+                p = Program(256 * 1024, conv.output.end, conv.inputs[0], (conv.output,),
+                            tuple(commands), params, resident=len(params))
+                for channels, engine in self.widths.items():
+                    with self.subTest(k=k, m=m, src=src, dst=dst, channels=channels):
+                        engine.check(p, image, [expected])
+                        self.assertEqual(engine.batches.value, (3 if m == 257 else 2) * oh)
+                        self.assertEqual(engine.stages[0], image.nbytes * conv.passes // 4)
+                        self.assertEqual(engine.stages[2:], [words, 0, words] if dst else [words, words, 0])
+                        self.assertEqual(engine.batches.value, work([op], channels)["batches"])
 
     def test_pin_lifetime(self):
         e, p = self.engines[256], self.pinned
@@ -134,6 +227,12 @@ class TestHardware(unittest.TestCase):
         # Partial output groups, multi-pass filters and nontrivial zero points.
         rng = np.random.default_rng(2026)
         for k, stride, shape, m, pad in [(1, 1, (512, 4, 7), 257, 0),
+                                         (1, 1, (12, 4, 5), 8, 0),
+                                         (1, 1, (8, 1, 4), 1, 0),
+                                         (1, 1, (8, 4, 17), 33, 0),
+                                         (1, 1, (512, 4, 17), 129, 0),
+                                         (1, 1, (12, 4, 17), 9, 0),
+                                         (3, 1, (112, 5, 36), 127, 1),
                                          (3, 2, (128, 9, 16), 67, 1),
                                          (6, 1, (4, 8, 12), 13, 2),
                                          (6, 2, (3, 8, 16), 17, 2)]:
@@ -147,11 +246,20 @@ class TestHardware(unittest.TestCase):
             cmd = Command(Op.CONV, 0, x.nbytes, c, h, w, m=m, oh=oh, ow=ow,
                           k=k, left=pad, top=pad, stride=stride)
             bias = rng.integers(-10000, 10000, m, dtype="<i4")
-            bias[:2] = [-2147483648, 2147483647]
+            if m > 1:
+                bias[:2] = [-2147483648, 2147483647]
             params = (CONV_PARAMS.pack(-73, 41, -17, 1, 2 ** -14) +
                       rng.bytes(cmd.weights) + bias.tobytes() + rng.bytes(256))
             expected = machine.conv(cmd, x, params)
-            self.engines[256].check_conv(cmd, x, params, expected)
+            for channels, engine in self.widths.items():
+                with self.subTest(k=k, shape=shape, m=m, channels=channels):
+                    engine.check_conv(cmd, x, params, expected)
+                    model = work([cmd], channels)
+                    self.assertEqual(engine.stripes.value, model["stripes"])
+                    self.assertEqual(engine.bubbles.value, model["bubbles"])
+                    if m == 1:
+                        self.assertEqual(engine.iterations.value, 2)
+                        self.assertEqual(engine.bubbles.value, 6)
 
     def test_small_vectors(self):
         # Negative-only channels, short rows and the maximum line buffer width.
@@ -236,44 +344,50 @@ class TestHardware(unittest.TestCase):
     def test_runner(self):
         with TemporaryDirectory() as d:
             folder = Path(d)
-            args = [BUILD / "runner", "mock.xclbin", "program.flint", "images.i8", "512", "2", "probe"]
+
+            def invoke(cus, *options, input_path="images.i8", check=True):
+                runner = BUILD / ("runner" if cus == 1 else "runner-dual")
+                args = [runner, "mock.xclbin", "program.flint", input_path, "512", str(cus), *options]
+                return subprocess.run(args, cwd=d, check=check, capture_output=True, text=True)
+
             host.export(self.model, self.graph, folder)
             self.source.tofile(folder / "input.bin")
             (folder / "program.flint").write_bytes(self.pinned.encode())
             host.prepare(folder, folder, probe=True)
-            probe = subprocess.run(args, cwd=d, check=True, capture_output=True, text=True)
-            self.assertEqual(probe.stdout, "")
             size = len(self.pinned.encode())
-            self.assertIn(f"program_bytes={size} commands={len(self.pinned.commands)} "
-                          f"cus=2 upload_bytes={(size + 31) // 32 * 32}\n", probe.stderr)
-            self.assertIn("FLINT_IO input_bytes=1228800 head_bytes=2142000 status_bytes=16\n", probe.stderr)
-            for phase, pinned in [("cold", self.pinned.resident), ("warm", 0)]:
-                self.assertIn(f"FLINT_BATCH phase={phase} frames=2 batch_ms=", probe.stderr)
-                for cu in (1, 2):
-                    self.assertIn(f"FLINT_CU cu={cu} phase={phase} status=0 pc={len(self.pinned.commands)} "
-                                  f"pinned_load_bytes={pinned} capacity_bytes=524288\n", probe.stderr)
-            host.finish(folder, folder, probe=True)
-            self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
-            self.assertEqual((folder / "heads.i8").read_bytes(),
-                             b"".join(y.tobytes() for y in (*self.heads, *self.expected)))
+            for cus in (1, 2):
+                probe = invoke(cus, "probe")
+                self.assertEqual(probe.stdout, "")
+                self.assertIn(f"program_bytes={size} commands={len(self.pinned.commands)} "
+                              f"cus={cus} upload_bytes={(size + 31) // 32 * 32}\n", probe.stderr)
+                self.assertIn("FLINT_IO input_bytes=1228800 head_bytes=2142000 status_bytes=16\n", probe.stderr)
+                for phase, pinned in [("cold", self.pinned.resident), ("warm", 0)]:
+                    self.assertIn(f"FLINT_BATCH phase={phase} frames={cus} batch_ms=", probe.stderr)
+                    for cu in range(1, cus + 1):
+                        self.assertIn(f"FLINT_CU cu={cu} phase={phase} status=0 pc={len(self.pinned.commands)} "
+                                      f"pinned_load_bytes={pinned} capacity_bytes=524288\n", probe.stderr)
+                host.finish(folder, folder, probe=True)
+                self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
+                self.assertEqual((folder / "heads.i8").read_bytes(),
+                                 b"".join(y.tobytes() for y in (*self.heads, *self.expected)))
             # Inference consumes original RGB, then reads mapped INT8 heads in place.
             reference = subprocess.check_output([sys.executable, "scripts/yolo/postprocess_yolo.py",
                                                   "samples/bus.jpg", folder / "output.bin"], text=True)
             (folder / "heads.i8").unlink()
             with Image.open("samples/bus.jpg") as image:
                 image.save(folder / "input.ppm")
-            detect = args[:3] + ["input.ppm", "512", "1", "run", "detector.bin"]
-            result = subprocess.run(detect, cwd=d, check=True, capture_output=True, text=True)
+            detect = (1, "run", "detector.bin")
+            result = invoke(*detect, input_path="input.ppm")
             self.assertIn(reference, result.stderr)
             self.assertIn("FLINT_FRAME width=810 height=1080", result.stderr)
             self.assertFalse((folder / "heads.i8").exists())
             (folder / "input.ppm").write_bytes(b"P6\n640 640\n255\n")
-            self.assertIn(b"truncated PPM", subprocess.run(detect, cwd=d, capture_output=True).stderr)
+            self.assertIn("truncated PPM", invoke(*detect, input_path="input.ppm", check=False).stderr)
             # The benchmark retains full head readback for comparison with the probe.
             (folder / "reference.onnx").unlink()
             host.prepare(folder, folder, probe=False)
-            for tail in (["benchmark", "0", "3", "2"], ["benchmark", "1", "1", "1"]):
-                result = subprocess.run(args[:-1] + tail, cwd=d, check=True, capture_output=True, text=True)
+            for cus, *tail in [(2, "benchmark", "0", "3", "2"), (1, "benchmark", "1", "1", "1")]:
+                result = invoke(cus, *tail)
                 self.assertEqual(result.stdout, "")
                 lines = result.stderr.splitlines()
                 self.assertTrue(all(line.startswith("FLINT_") for line in lines))
@@ -289,8 +403,9 @@ class TestHardware(unittest.TestCase):
                 self.assertAlmostEqual(float(stats["fps"]), 1000 * runs / float(stats["total_ms"]), delta=.001)
                 host.finish(folder, folder, probe=False)
                 self.assertEqual((folder / "output.bin").read_bytes(), self.decoded.tobytes())
-            for tail in (["probe"], ["benchmark", "0", "0", "1"], ["benchmark", "1", "1", "2"]):
-                self.assertNotEqual(subprocess.run(args[:-1] + tail, cwd=d, capture_output=True).returncode, 0)
+            for args in [(1, "probe"), (1, "benchmark", "0", "0", "1"),
+                         (1, "benchmark", "1", "2", "2"), (2, "benchmark", "1", "1", "2")]:
+                self.assertNotEqual(invoke(*args, check=False).returncode, 0)
             (folder / "heads.i8").write_bytes(b"bad")
             with self.assertRaisesRegex(ValueError, "head bytes"):
                 host.finish(folder, folder, probe=False)
@@ -298,6 +413,6 @@ class TestHardware(unittest.TestCase):
             # Skip the producer by reading a valid but unwritten DDR region.
             code[8 + 4 * (1 + len(self.normal.outputs)) + 1] = self.normal.image.end
             (folder / "program.flint").write_bytes(code.tobytes())
-            failed = subprocess.run(args, cwd=d, capture_output=True)
+            failed = invoke(1, "probe", check=False)
             self.assertNotEqual(failed.returncode, 0)
-            self.assertIn(b"FLINT_ERROR stage=runner read before write", failed.stderr)
+            self.assertIn("FLINT_ERROR stage=runner read before write", failed.stderr)

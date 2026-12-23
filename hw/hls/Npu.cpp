@@ -7,6 +7,9 @@
 #ifdef FLINT_MAC_TEST_IO
 extern "C" {
 uint64_t mac_words[4] = {};
+uint64_t mac_iterations = 0, mac_stripes = 0, mac_bubbles = 0;
+// Input words, windows, staged words, DDR commits and SRAM commits.
+uint64_t mac_stages[5] = {}, mac_batches = 0;
 // Total wide reads and the exclusive upper bound of their beat indices.
 uint64_t program_beats[2] = {};
 }
@@ -35,14 +38,9 @@ static Error convolution(const Command &cmd, const Header &header,
       !cmd.parametersFit(header, 20 + weights + 4 * cmd.m + silu * 256))
     return BadParameters;
 
-  const Region x = cmd.input(), y = cmd.output();
   const uint32_t bias = 5 + weights / 4;
-  const int src = x.local() ? (int)x.word() : -1;
-  const int dst = y.local() ? (int)y.word() : -1;
-  runMac(arena + (x.local() ? 0 : x.word()), program, params + 5, params + bias, arena,
-      cmd.c, cmd.h, cmd.w, cmd.m, cmd.oh, cmd.ow, cmd.k, cmd.left, cmd.top,
-      cmd.stride, xz, wz, multiplier, yz, src, dst, silu,
-      y.local() ? 0 : y.word(), sram, local < 0 ? -1 : local + 5,
+  runMac(arena, program, params + 5, params + bias, cmd,
+      xz, wz, multiplier, yz, silu, sram, local < 0 ? -1 : local + 5,
       local < 0 ? -1 : local + (int)bias);
   return Success;
 }
@@ -156,9 +154,16 @@ Commands:
 
 extern "C" void flint_npu(const flint::ProgramBeat *program, uint32_t *arena,
     uint32_t *status, uint32_t program_bytes, uint32_t arena_bytes, uint64_t tag) {
+#ifdef FLINT_VITIS_COSIM
+// Match the test bench allocations so the RTL adapters can marshal pointers.
+#pragma HLS INTERFACE m_axi port=program offset=slave bundle=gmem0 depth=256 max_read_burst_length=64 num_read_outstanding=16
+#pragma HLS INTERFACE m_axi port=arena offset=slave bundle=gmem1 depth=8192 max_read_burst_length=64 max_write_burst_length=64 num_read_outstanding=16 num_write_outstanding=16
+#pragma HLS INTERFACE m_axi port=status offset=slave bundle=gmem2 depth=4
+#else
 #pragma HLS INTERFACE m_axi port=program offset=slave bundle=gmem0 max_read_burst_length=64 num_read_outstanding=16
 #pragma HLS INTERFACE m_axi port=arena offset=slave bundle=gmem1 max_read_burst_length=64 max_write_burst_length=64 num_read_outstanding=16 num_write_outstanding=16
 #pragma HLS INTERFACE m_axi port=status offset=slave bundle=gmem2
+#endif
 #pragma HLS INTERFACE s_axilite port=program bundle=control
 #pragma HLS INTERFACE s_axilite port=arena bundle=control
 #pragma HLS INTERFACE s_axilite port=status bundle=control

@@ -1,7 +1,8 @@
 # FLINT
 
 FLINT compiles quantized YOLOv5n into a program for the Kria KV260.
-Each FPGA compute unit runs one frame per launch, from an INT8 image to
+The default FPGA design runs one frame per launch on a single compute
+unit with a [pipelined 16-channel MAC array](docs/mac.md), from an INT8 image to
 three raw detection heads. The compiler plans activation lifetimes, SRAM
 placement, tiling and optional weight residency. The KV260 Arm CPU
 resizes and quantizes RGB images, then decodes and filters detections
@@ -20,27 +21,33 @@ make run-local IMAGE=path/to/photo.jpg
 
 The local runner executes the HLS C++ source behind a mock XRT interface.
 Use `make simulate` for the Python interpreter and `make sim-sweep` to
-compare memory schedules. See `make help` for the full list.
+compare memory schedules. `make mac-profile` compares stage work across
+8, 16 and 32 channels and benchmarks the INT8 graph on the local CPU.
+See `make help` for the full list.
 
 ## Run on the KV260
+
+The [200 MHz single-CU build](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7984382022)
+passed both board probes and reached 4.299 FPS untiled. This measures
+prepared INT8 input through dense head readback.
 
 Complete the [one-time setup](docs/workflow.md#one-time-setup).
 Trusted board administrators can optionally run
 [`make hls-deploy-setup`](docs/workflow.md#optional-passwordless-firmware-deployment)
 to enable passwordless firmware deployment.
 
-The following sequence builds the firmware and host software, then tests both
-compute units and prints sample detections. **Deployment interrupts
+Build firmware and host software, then check two frames and print
+sample detections. **Deployment interrupts
 anyone using the FPGA.**
 
 ```sh
 make hls-build build hls-logs hls-fetch
 make hls-deploy health probe run
-make benchmark ASYNC=1
+make benchmark
 ```
 
-The [single-CU kernel](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
-has run on a KV260. The on-board detector still needs hardware verification.
+See the [build options](docs/workflow.md#configuration)
+for other array widths and the optional dual-CU design.
 
 - [Build and run](docs/workflow.md) explains deployment, benchmarking and profiling.
 - [Compilation and inference](docs/build.md) describes the program and host artifacts.
