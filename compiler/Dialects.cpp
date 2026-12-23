@@ -52,12 +52,15 @@ LogicalResult ConvOp::verify() {
   auto pads = getPads();
   auto stride = getStride();
   Region x = region(getInput()), y = region(getResult());
+  auto fits = [&](int64_t padded, int64_t kernel, int64_t output) {
+    return padded >= kernel && (padded - kernel) / int64_t(stride) + 1 == output;
+  };
   if (w.size() != 4 || w[0] != y.c || w[1] != x.c || w[2] != w[3] ||
       (w[2] != 1 && w[2] != 3 && w[2] != 6) || getBias().getNumElements() != y.c ||
       (stride != 1 && stride != 2) || pads.size() != 4 ||
       llvm::any_of(pads, [&](int64_t p) { return p < 0 || p >= w[2]; }) ||
-      (x.h + pads[0] + pads[2] - w[2]) / int64_t(stride) + 1 != y.h ||
-      (x.w + pads[1] + pads[3] - w[3]) / int64_t(stride) + 1 != y.w)
+      !fits(x.h + pads[0] + pads[2], w[2], y.h) ||
+      !fits(x.w + pads[1] + pads[3], w[3], y.w))
     return emitOpError("invalid convolution geometry");
   Command cmd{Conv, 0, 0, x.c, x.h, x.w, 0, y.c, y.h, y.w, uint32_t(w[2]),
               uint32_t(stride), uint32_t(pads[1]), uint32_t(pads[0]), 0, 0};

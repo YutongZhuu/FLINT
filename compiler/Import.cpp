@@ -335,7 +335,7 @@ struct Importer {
     normalizeRoutes();
     auto record = [&](const onnx::ValueInfoProto &v) {
       auto &t = v.type().tensor_type();
-      if (t.elem_type() != Tensor::INT8)
+      if (t.elem_type() != Tensor::INT8 || constants.count(v.name()))
         return;
       auto &d = t.shape().dim();
       require(d.size() == 4 && d[0].dim_value() == 1, "expected static batch-one NCHW at " + v.name());

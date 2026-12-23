@@ -48,20 +48,20 @@ ifneq ($(strip $(SIM_ARGS)),)
 run probe benchmark profile: compiler
 endif
 run-local: build/npu/runner
-build $(inference): .venv/.onnxruntime
+build $(inference): .venv/.requirements
 	@./scripts/flint.sh $@ $(SIM_ARGS)
 
-test: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so \
+test: build/bus-input.bin build/npu/engine256.so build/npu/engine512.so \
       build/npu/engine256x8.so build/npu/engine256x32.so build/npu/runner build/npu/runner-dual \
       build/npu/cosim
 	@build/npu/cosim full
 	@build/npu/cosim diagnose
 	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 
-simulate: build/bus-input.bin .venv/.onnxruntime
+simulate: build/bus-input.bin
 	@.venv/bin/python -m scripts.npu compile --verify build/bus-input.bin $(SIM_ARGS)
 
-sim-sweep: .venv/.onnxruntime
+sim-sweep: .venv/.requirements
 	@.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
 
 hls-cosim:
@@ -71,10 +71,10 @@ hls-cosim:
 	  vitis_hls -f scripts/vitis/cosim.tcl; \
 	fi
 
-mac-profile: build/bus-input.bin .venv/.onnxruntime
+mac-profile: build/bus-input.bin
 	@.venv/bin/python -m scripts.npu.pipeline
 
-profile-suite: .venv/.onnxruntime
+profile-suite: .venv/.requirements
 	@.venv/bin/python -m scripts.profile_suite
 
 kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h tests/npu/native/hls_stream.h
@@ -104,10 +104,6 @@ build/npu/runner build/npu/runner-dual: driver/npu_runner.cpp $(kernel) $(wildca
 
 build/npu/runner-dual: mock_flag := -DFLINT_MOCK_DUAL
 build/npu/runner-dual: build/npu/second.o
-
-.venv/.onnxruntime: .venv/.requirements
-	.venv/bin/python -m pip install --quiet onnxruntime==1.19.2
-	@touch $@
 
 .venv/.requirements: requirements.txt
 	python3 -m venv .venv

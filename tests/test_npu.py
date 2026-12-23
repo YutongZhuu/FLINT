@@ -144,6 +144,32 @@ module {
             self.assertIn("expected nearest 2x", result.stderr)
             self.assertFalse((path.parent / "program.flint").exists())
 
+    def test_kernel_exceeds_padded_input(self):
+        # (-1) / 2 truncates to zero in C++. There is no complete window.
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "short.mlir"
+            path.write_text("""
+module {
+  %0 = "flint.input"() <{tensor = "x"}> : () -> tensor<4x2x8xi8>
+  %1 = "flint.conv_i8"(%0) <{tensor = "y", weights = dense<1> : tensor<4x4x3x3xi8>,
+    bias = dense<0> : tensor<4xi32>, pads = array<i64: 0,1,0,1>, stride = 2 : i64,
+    xZero = 0 : i64, wZero = 0 : i64, yZero = 0 : i64, scale = 1.0 : f32}>
+    : (tensor<4x2x8xi8>) -> tensor<4x1x4xi8>
+  "flint.output"(%1) : (tensor<4x1x4xi8>) -> ()
+}
+""")
+            result = subprocess.run([COMPILER, path, "--out", folder], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid convolution geometry", result.stderr)
+            self.assertFalse((path.parent / "program.flint").exists())
+
+    def test_initializer_metadata(self):
+        model = onnx.load("models/yolov5n-int8.onnx")
+        weight = next(t for t in model.graph.initializer if t.data_type == onnx.TensorProto.INT8
+                      and len(t.dims) == 4 and t.dims[0] > 1)
+        model.graph.value_info.append(onnx.helper.make_tensor_value_info(weight.name, weight.data_type, weight.dims))
+        self.assertEqual(compile_graph(import_model(model), 256).data, compile_graph(self.graph, 256).data)
+
     def test_reserved_domain(self):
         original = onnx.load("models/yolov5n-int8.onnx")
         for name in ("flint", "flint_isa"):
