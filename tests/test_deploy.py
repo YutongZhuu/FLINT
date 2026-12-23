@@ -111,6 +111,39 @@ class TestDeployment(unittest.TestCase):
 
 
 class TestWorkflow(unittest.TestCase):
+    def test_detector_bundle_survives_concurrent_build(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree("scripts/kv260", root / "scripts/kv260")
+            shutil.copy("scripts/flint.sh", root / "scripts")
+            current = root / "build/kv260"
+            current.mkdir(parents=True)
+            for name in ("npu_runner", "program.flint", "detector.bin", "commands.txt", "plan.json", "traffic.csv"):
+                (current / name).write_text("original")
+            (current / "npu_runner").chmod(0o755)
+            prep = root / ".venv/bin/python"
+            prep.parent.mkdir(parents=True)
+            prep.write_text("""#!/bin/bash
+set -e
+mv build/kv260 build/old
+mkdir build/kv260
+for f in npu_runner detector.bin program.flint; do echo changed >build/kv260/$f; done
+touch "$4"
+""")
+            prep.chmod(0o755)
+            ssh = root / "ssh"
+            ssh.write_text("""#!/bin/bash
+set -e
+tar -xzf - npu_runner detector.bin program.flint
+echo 'FLINT_DETECTIONS count=0' >run.log
+tar -czf - run.log
+""")
+            ssh.chmod(0o755)
+            env = {"KV260_HOST": "board", "PATH": str(root) + os.pathsep + os.environ["PATH"]}
+            subprocess.run(["./scripts/flint.sh", "run"], cwd=root, check=True, env=env, capture_output=True)
+            for name in ("program.flint", "detector.bin", "npu_runner"):
+                self.assertEqual((root / name).read_text(), "original")
+
     def test_deployment_modes(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

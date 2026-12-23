@@ -33,10 +33,15 @@ compile_bundle() {
     sed '/^FLINT_OUTPUT stage=compile /d'
 }
 
+lock_bundle() {
+  # The calling subshell holds FD 9 on build/ across the copy or rename.
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+}
+
 run_board() {
   printf '%s %s %s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" "$source_count" "$period" > "$tmp/request"
   tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
-    -C "$PWD/build/kv260" npu_runner "$@" -C "$tmp" request |
+    -C "$tmp" npu_runner "$@" -C "$tmp" request |
     ssh -- "$KV260_HOST" 'set -e
       work=$(mktemp -d)
       trap "rm -rf \"$work\"" EXIT
@@ -213,8 +218,14 @@ case "$action" in
     export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
     export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
     AARCH64_OUT_DIR="$tmp/runtime" ./scripts/mac/cross_compile.sh
-    if [[ -d build/kv260 ]]; then mv build/kv260 "$tmp/previous"; fi
-    mv "$tmp/runtime" build/kv260
+    (
+      lock_bundle
+      if [[ -d build/kv260 ]]; then mv build/kv260 "$tmp/previous"; fi
+      if ! mv "$tmp/runtime" build/kv260; then
+        [[ ! -d $tmp/previous ]] || mv "$tmp/previous" build/kv260
+        exit 1
+      fi
+    ) 9<build
     echo "FLINT_OUTPUT stage=build path=build/kv260"
     ;;
   run-local|stream-local|probe|run|stream|benchmark|profile|tile-suite)
@@ -239,9 +250,20 @@ case "$action" in
         workers=2
       fi
     fi
-    bundle=$PWD/build/kv260
-    if [[ $action != *-local && ! -x $bundle/npu_runner ]]; then
-      fail 2 "Run make build to compile the program and Arm runner."
+    bundle=$tmp
+    if [[ $action != *-local ]]; then
+      files=(npu_runner)
+      if [[ $# -eq 0 && $action != tile-suite ]]; then
+        files+=(program.flint commands.txt plan.json traffic.csv)
+        if [[ $mode == run || $mode == stream ]]; then
+          files+=(detector.bin)
+        else
+          files+=(quantize.onnx decode.onnx reference.onnx)
+        fi
+      fi
+      # Keep one build throughout image preparation, upload and verification.
+      (lock_bundle && cd build/kv260 && test -x npu_runner && cp "${files[@]}" "$tmp/") 9<build ||
+        fail 2 "Incomplete KV260 bundle. Run make build to refresh it."
     fi
     result=$(mktemp -d "$PWD/build/run.XXXXXX")
     printf 'FLINT_OUTPUT stage=%s path=%q\n' "$action" "$result"
