@@ -218,6 +218,7 @@ case "$action" in
     export AARCH64_SYSROOT=${AARCH64_SYSROOT:-build/aarch64-linux-jammy-sysroot}
     export AARCH64_XRT_ROOT=${AARCH64_XRT_ROOT:-toolchains/kv260-xrt-2.13.0}
     AARCH64_OUT_DIR="$tmp/runtime" ./scripts/mac/cross_compile.sh
+    cp scripts/kv260/camera.py "$tmp/runtime/"
     (
       lock_bundle
       if [[ -d build/kv260 ]]; then mv build/kv260 "$tmp/previous"; fi

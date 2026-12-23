@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -137,6 +138,7 @@ struct Options {
   unsigned sources = 0, period = 0;
   bool compare = false;
   bool video = false;
+  bool camera = false;
 };
 
 template<class Infer>
@@ -309,6 +311,18 @@ void execute(const char *xclbin, Words program, const char *input,
         }, options.video ? cpu.data() : nullptr);
     return;
   }
+  if (options.camera) {
+    auto *arena = units.front().arena.map<int8_t *>();
+    // One PPM in, one counted response out. Never wait for the next frame to flush.
+    while (std::cin.peek() != EOF) {
+      auto image = detector->prepare(std::cin, arena);
+      batch(1, 0);
+      detector->report(detector->decode(image, arena), stdout);
+      require(std::fflush(stdout) == 0, "failed to send camera detections");
+    }
+    require(std::cin.eof() && !std::cin.bad(), "failed to read camera input");
+    return;
+  }
   if (detector) {
     const auto start = Clock::now();
     auto *arena = units.front().arena.map<int8_t *>();
@@ -361,17 +375,19 @@ int main(int argc, char **argv) try {
   require(argc >= 7,
       "usage: npu_runner xclbin program input 256|512 1|2 run tables|probe|"
       "compare tables warmup runs|benchmark warmup runs workers|stream tables sources runs period_ms|"
-      "video tables frames period_ms");
+      "video tables frames period_ms|camera tables (input -)");
   const std::string kib = argv[4], mode = argv[6];
   require(kib == "256" || kib == "512", "bad firmware SRAM capacity");
   const unsigned available = number(argv[5], 1, 2);
   Options options{mode == "probe", mode == "benchmark", 0, 1, mode == "probe" ? available : 1};
   options.compare = mode == "compare";
   options.video = mode == "video";
+  options.camera = mode == "camera";
   require((options.benchmark && argc == 10) || (options.probe && argc == 7) ||
           ((options.compare || options.video) && argc == 10) ||
-          (mode == "run" && argc == 8) || (mode == "stream" && argc == 11),
+          ((mode == "run" || options.camera) && argc == 8) || (mode == "stream" && argc == 11),
           "bad runner mode or argument count");
+  require(!options.camera || std::string(argv[3]) == "-", "camera expects - for stdin");
   if (options.compare) {
     options.warmup = number(argv[8], 0, 999999);
     options.runs = number(argv[9], 1, 999999);
@@ -389,7 +405,7 @@ int main(int argc, char **argv) try {
     options.period = number(argv[10], 0, 9999);
   }
   execute(argv[1], load(argv[2]), argv[3], kib == "256" ? 262144 : 524288,
-          options, mode == "run" || options.sources || options.compare ? argv[7] : nullptr);
+          options, mode == "run" || options.camera || options.sources || options.compare ? argv[7] : nullptr);
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "FLINT_ERROR stage=runner %s\n", e.what());

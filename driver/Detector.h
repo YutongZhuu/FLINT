@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Npu.h"
+#include <cstdio>
 #include <istream>
 #include <string>
 #include <vector>
@@ -48,7 +49,8 @@ class Detector {
 public:
   Detector(const char *path, Region input, const std::vector<Region> &outputs);
   Image prepare(const char *path, int8_t *arena) const;
+  Image prepare(std::istream &file, int8_t *arena) const;
   std::vector<Detection> decode(const Image &image, const int8_t *arena, float threshold = .25f) const;
-  void report(const std::vector<Detection> &boxes) const;
+  void report(const std::vector<Detection> &boxes, std::FILE *out = stderr) const;
 };
 } // namespace flint
