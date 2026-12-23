@@ -3,9 +3,13 @@ from copy import deepcopy
 
 import numpy as np
 import onnx
+import onnxruntime as ort
 
-from .lower import session
 from .machine import run
+
+
+def session(model):
+    return ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
 
 
 class Reference:
@@ -16,7 +20,7 @@ class Reference:
         outputs = [v.name for v in model.graph.output]
         self.original = session(model)
         self.decode = session(onnx.utils.Extractor(model).extract_model(list(self.outputs), outputs))
-        # Tap the original model independently of the graph rewrite in lower().
+        # Tap the original model independently of the MLIR importer.
         tapped = deepcopy(model)
         info = {v.name: v for v in tapped.graph.value_info}
         del tapped.graph.output[:]

@@ -1,6 +1,6 @@
 # FLINT
 
-FLINT compiles quantized YOLOv5n into a program for the Kria KV260.
+FLINT uses MLIR to compile quantized YOLOv5n into a program for the Kria KV260.
 The default FPGA design runs one frame per launch on a single compute
 unit with a [pipelined 16-channel MAC array](docs/mac.md), from an INT8 image to
 three raw detection heads. The compiler plans activation lifetimes, SRAM
@@ -9,10 +9,12 @@ input, decodes the heads and prints detections.
 
 ## Run locally
 
-Install Git, Make, Bash, Python 3 with venv and pip, and a C++17 compiler.
-From the repository root, run
+On Apple Silicon, install the Xcode Command Line Tools and Python 3.9–3.12
+with venv and pip. See [compiler setup](docs/compiler.md) for dependency
+versions and custom paths. From the repository root, run
 
 ```sh
+make compiler-deps
 make test
 make run-local
 make run-local IMAGE=path/to/photo.jpg
@@ -49,6 +51,7 @@ See the [build options](docs/workflow.md#configuration)
 for other array widths and the optional dual-CU design.
 
 - [Build and run](docs/workflow.md) explains deployment, benchmarking and profiling.
+- [MLIR compiler](docs/compiler.md) explains the two dialects and how to inspect or reassemble the IR.
 - [Compilation and inference](docs/build.md) describes the program and host artifacts.
 - [Instruction set and simulator](docs/simulator.md) covers the binary format, memory planner and traffic estimates.
 - [Hardware](docs/npu-hardware.md) describes the command processor, transfers and diagnostics.

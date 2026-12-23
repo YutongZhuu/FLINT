@@ -8,7 +8,7 @@ quantizer and the detection decoder run outside that stream. The
 
 ## Run locally
 
-From the repository root with Python 3, NumPy and ONNX Runtime managed by Make
+After [compiler setup](compiler.md), run these commands from the repository root
 
 ```sh
 make simulate
@@ -94,19 +94,19 @@ or whether a configuration fits after routing.
 
 ## Lowering and scheduling
 
-The compiler uses the `flint` dialect in its intermediate ONNX graph.
-The operation `flint.conv_i8` has domain `flint`, opset version 1 and operator
-type `conv_i8`. It represents a quantized convolution with an optional SiLU
-table. Command selection maps it to the existing `CONV` opcode. The input
-model and exported host graphs use standard ONNX operations.
+The [MLIR compiler](compiler.md) imports standard ONNX into the logical
+`flint` dialect. The backend lowers it to the physical `flint_isa` dialect
+and assembles the command stream. For example, `flint.conv_i8` lowers to
+one or more `flint_isa.conv` instructions. Run
+`make simulate SIM_ARGS='--emit-mlir'` to inspect both modules.
 
-1. [Lowering](../scripts/npu/lower.py) uses the static
-   [QDQ normalization pass](../scripts/npu/qdq.py). It preserves the original
-   convolution quantizer and 49 SiLU tables. Four unary maps cover two
-   requantizations and two calibrations of a shared SiLU. Seven residual
-   operations each fold in one more SiLU. All 57 activations therefore
-   execute in the simulated stream. Pooling and nearest resize use INT8.
-2. [Scheduling](../scripts/npu/schedule.py) follows graph order or
+1. [ONNX import](../compiler/Import.cpp) and [SiLU fusion](../compiler/Dialects.cpp)
+   preserve the original convolution quantizer and 49 SiLU tables. Four
+   unary maps cover two requantizations and two calibrations of a shared
+   SiLU. Seven residual operations each fold in one more SiLU. All 57
+   activations therefore execute in the simulated stream. Pooling and
+   nearest resize use INT8.
+2. [Scheduling](../compiler/Lower.cpp) follows graph order or
    prioritizes a ready sole consumer (`--order chain`). It places channel
    branches at consecutive offsets of a shared allocation spanning all
    uses of the slices. This eliminates 13 joins on this model. `--copy`
@@ -134,7 +134,7 @@ model and exported host graphs use standard ONNX operations.
 
 ## Binary format v1
 
-The [encoder and decoder](../scripts/npu/isa.py) use little-endian
+The [assembler](../compiler/Emit.cpp) and [decoder](../scripts/npu/isa.py) use little-endian
 32-bit words. Tensor addresses are byte offsets. Bit 31 selects SRAM when
 set and DDR otherwise. Tensors are batch-one INT8 CHW with four-byte
 alignment. Each instruction completes before the next begins. There are

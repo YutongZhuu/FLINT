@@ -1,12 +1,21 @@
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
 
+.PHONY: compiler compiler-deps
+compiler-deps:
+	@bash compiler/setup.sh
+
+compiler:
+	@$(MAKE) -f compiler/Makefile build/flint-compile
+
 workflow := hls-build hls-relink hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
 inference := run-local run probe benchmark profile
 .PHONY: help build test simulate sim-sweep profile-suite mac-profile hls-cosim $(inference) $(workflow)
 
 help:
 	@printf '%s\n' \
+	  'make compiler-deps   Install local compiler tools on Apple Silicon' \
+	  'make compiler        Build the native MLIR compiler' \
 	  'make test            Run local compiler, kernel, host and runner checks (SWEEP=1 for 120 more schedules)' \
 	  'make run-local       Run the native kernel and print detections (IMAGE=path)' \
 	  'make mac-profile     Compare pipeline work and local ONNX Runtime CPU latency' \
@@ -34,21 +43,25 @@ help:
 $(workflow):
 	@./scripts/flint.sh $@
 
+build run-local test simulate sim-sweep profile-suite mac-profile: compiler
+ifneq ($(strip $(SIM_ARGS)),)
+run probe benchmark profile: compiler
+endif
 run-local: build/npu/runner
-build $(inference): .venv/.onnxruntime
+build $(inference): .venv/.requirements
 	@./scripts/flint.sh $@ $(SIM_ARGS)
 
-test: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so \
+test: build/bus-input.bin build/npu/engine256.so build/npu/engine512.so \
       build/npu/engine256x8.so build/npu/engine256x32.so build/npu/runner build/npu/runner-dual \
       build/npu/cosim
 	@build/npu/cosim full
 	@build/npu/cosim diagnose
 	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 
-simulate: build/bus-input.bin .venv/.onnxruntime
+simulate: build/bus-input.bin
 	@.venv/bin/python -m scripts.npu compile --verify build/bus-input.bin $(SIM_ARGS)
 
-sim-sweep: .venv/.onnxruntime
+sim-sweep: .venv/.requirements
 	@.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
 
 hls-cosim:
@@ -58,10 +71,10 @@ hls-cosim:
 	  vitis_hls -f scripts/vitis/cosim.tcl; \
 	fi
 
-mac-profile: build/bus-input.bin .venv/.onnxruntime
+mac-profile: build/bus-input.bin
 	@.venv/bin/python -m scripts.npu.pipeline
 
-profile-suite: .venv/.onnxruntime
+profile-suite: .venv/.requirements
 	@.venv/bin/python -m scripts.profile_suite
 
 kernel := hw/hls/Npu.cpp hw/hls/Npu.h hw/hls/ProgramBlock.h hw/hls/NpuVectors.h hw/hls/MacCore.h hw/hls/Int8Requantize.h tests/npu/native/hls_stream.h
@@ -91,10 +104,6 @@ build/npu/runner build/npu/runner-dual: driver/npu_runner.cpp $(kernel) $(wildca
 
 build/npu/runner-dual: mock_flag := -DFLINT_MOCK_DUAL
 build/npu/runner-dual: build/npu/second.o
-
-.venv/.onnxruntime: .venv/.requirements
-	.venv/bin/python -m pip install --quiet onnxruntime
-	@touch $@
 
 .venv/.requirements: requirements.txt
 	python3 -m venv .venv
