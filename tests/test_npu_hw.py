@@ -10,12 +10,11 @@ import unittest
 import numpy as np
 import onnx
 
-from native_engine import BUILD, Engine
+from native_engine import BUILD, Engine, pack_fixture
 from scripts.npu import host, machine
 from scripts.npu.isa import CONV_PARAMS, SRAM, Buffer, Command, Op, Program
-from scripts.npu.lower import lower
+from scripts.npu.compiler import compile_graph, import_model
 from scripts.npu.reference import Reference
-from scripts.npu.schedule import schedule
 
 
 class TestHardware(unittest.TestCase):
@@ -23,15 +22,17 @@ class TestHardware(unittest.TestCase):
     def setUpClass(cls):
         model = onnx.load("models/yolov5n-int8.onnx")
         cls.model = model
-        cls.graph = lower(model)
+        cls.graph = import_model(model)
         cls.engines = {k: Engine(k) for k in (256, 512)}
-        cls.normal = schedule(cls.graph, 256 * 1024, 64).program
-        cls.pinned = schedule(cls.graph, 256 * 1024, 64, order="chain", pin=16384).program
+        normal = compile_graph(cls.graph, 256, 64)
+        pinned = compile_graph(cls.graph, 256, 64, order="chain", pin=16)
+        cls.normal, cls.normal_bytes = normal.program, normal.data
+        cls.pinned, cls.pinned_bytes = pinned.program, pinned.data
         image = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
         cls.source = image
         ref = Reference(model, cls.graph)
-        cls.image, cls.heads, cls.decoded = ref.check(cls.normal.encode(), image)
-        cls.other, cls.expected, _ = ref.check(cls.pinned.encode(), 1 - image)
+        cls.image, cls.heads, cls.decoded = ref.check(cls.normal_bytes, image)
+        cls.other, cls.expected, _ = ref.check(cls.pinned_bytes, 1 - image)
 
     def test_schedules(self):
         # Optional full sweep across both firmware sizes, schedules and tile heights.
@@ -43,9 +44,9 @@ class TestHardware(unittest.TestCase):
         ops = set()
         for kib, rows, order, alias, policy in plans:
             with self.subTest(kib=kib, rows=rows, order=order, alias=alias, policy=policy):
-                p = schedule(self.graph, kib * 1024, rows, order, alias, policy).program
-                ops.update(c.op for c in p.commands)
-                self.engines[max(kib, 256)].check(p, self.image, self.heads)
+                plan = compile_graph(self.graph, kib, rows, order, alias, policy)
+                ops.update(c.op for c in plan.program.commands)
+                self.engines[max(kib, 256)].check(plan.program, self.image, self.heads, binary=plan.data)
         self.assertEqual(ops, set(Op))
 
     def test_pin_lifetime(self):
@@ -67,9 +68,9 @@ class TestHardware(unittest.TestCase):
         e = self.engines[256]
         for rows in (0, 32, 64):
             with self.subTest(rows=rows):
-                p = schedule(self.graph, 256 * 1024, rows).program
+                p = compile_graph(self.graph, 256, rows).program
                 e.check(p, self.image, self.heads)
-                logical = len(p.encode()) - len(p.constants) + machine.measure(p)["constants"]
+                logical = len(pack_fixture(p)) - len(p.constants) + machine.measure(p)["constants"]
                 loaded = e.beats[0] * 32
                 self.assertGreaterEqual(loaded, logical)
                 self.assertLess(loaded, logical * 1.05)
@@ -91,7 +92,7 @@ class TestHardware(unittest.TestCase):
                 op = replace(conv, params=lane * 4)
                 p = Program(0, copy.output.end, Buffer(0, *image.shape),
                             (op.output, copy.output), (op, copy), constants)
-                expected = machine.run(p.encode(), image)
+                expected = machine.run(pack_fixture(p), image)
                 e.check(p, image, expected)
                 pinned = replace(p, sram=len(constants), resident=len(constants))
                 e.check(pinned, image, expected, tag=100 + lane)
@@ -122,7 +123,7 @@ class TestHardware(unittest.TestCase):
             with self.subTest(patch=patch):
                 status, _ = e.launch(p, self.image, patch=patch)
                 self.assertEqual(status[:2], (error, pc))
-        for truncate in (4, len(p.encode()) - 8):
+        for truncate in (4, len(self.normal_bytes) - 8):
             status, _ = e.launch(p, self.image, truncate=truncate)
             self.assertEqual(status[:2], (1, none))
 
@@ -158,7 +159,7 @@ class TestHardware(unittest.TestCase):
             p = Program(n, 5 * n, Buffer(0, 2, h, w), (Buffer(n, 2, h * 2, w * 2),),
                         (Command(Op.MAXPOOL, 0, SRAM, 2, h, w),
                          Command(Op.RESIZE, SRAM, n, 2, h, w)), b"")
-            e.check(p, image, machine.run(p.encode(), image))
+            e.check(p, image, machine.run(pack_fixture(p), image))
 
     def test_all_lookup_codes(self):
         # Every calibrated residual sees every signed INT8 pair, including
@@ -175,7 +176,7 @@ class TestHardware(unittest.TestCase):
             params = self.normal.constants[cmd.params:cmd.params + size]
             op = Command(cmd.op, 0, 2 * n, 1, 256, 256, b=n if cmd.op == Op.ADD else 0)
             p = Program(0, 3 * n, Buffer(0, 2, 256, 256), (op.output,), (op,), params)
-            self.engines[256].check(p, image, machine.run(p.encode(), image))
+            self.engines[256].check(p, image, machine.run(pack_fixture(p), image))
         self.assertEqual(len(seen), 11)
 
     def test_failed_launch_invalidates_prefix(self):
@@ -197,11 +198,11 @@ class TestHardware(unittest.TestCase):
             args = [BUILD / "runner", "mock.xclbin", "program.flint", "images.i8", "512", "2", "probe"]
             host.export(self.model, self.graph, folder)
             self.source.tofile(folder / "input.bin")
-            (folder / "program.flint").write_bytes(self.pinned.encode())
+            (folder / "program.flint").write_bytes(self.pinned_bytes)
             host.prepare(folder, folder, probe=True)
             probe = subprocess.run(args, cwd=d, check=True, capture_output=True, text=True)
             self.assertEqual(probe.stdout, "")
-            size = len(self.pinned.encode())
+            size = len(self.pinned_bytes)
             self.assertIn(f"program_bytes={size} commands={len(self.pinned.commands)} "
                           f"cus=2 upload_bytes={(size + 31) // 32 * 32}\n", probe.stderr)
             self.assertIn("FLINT_IO input_bytes=1228800 head_bytes=2142000 status_bytes=16\n", probe.stderr)
@@ -242,7 +243,7 @@ class TestHardware(unittest.TestCase):
             (folder / "heads.i8").write_bytes(b"bad")
             with self.assertRaisesRegex(ValueError, "head bytes"):
                 host.finish(folder, folder, probe=False)
-            code = np.frombuffer(self.normal.encode(), "<u4").copy()
+            code = np.frombuffer(self.normal_bytes, "<u4").copy()
             # Skip the producer by reading a valid but unwritten DDR region.
             code[8 + 4 * (1 + len(self.normal.outputs)) + 1] = self.normal.image.end
             (folder / "program.flint").write_bytes(code.tobytes())

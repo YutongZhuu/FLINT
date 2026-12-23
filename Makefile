@@ -1,12 +1,21 @@
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
 
+.PHONY: compiler compiler-deps
+compiler-deps:
+	@bash compiler/setup.sh
+
+compiler:
+	@$(MAKE) -f compiler/Makefile build/flint-compile
+
 workflow := hls-build hls-relink hls-logs hls-fetch hls-deploy-setup hls-deploy health sysroot-jammy clean
 inference := run-local run probe benchmark profile
 .PHONY: help build test simulate sim-sweep profile-suite $(inference) $(workflow)
 
 help:
 	@printf '%s\n' \
+	  'make compiler-deps   Install local compiler tools on Apple Silicon' \
+	  'make compiler        Build the native MLIR compiler' \
 	  'make test            Run local compiler, kernel, host and runner checks (SWEEP=1 for 120 more schedules)' \
 	  'make run-local       Run the native kernel and print detections (IMAGE=path)' \
 	  'make simulate        Verify a program against ONNX Runtime (SIM_ARGS=...)' \
@@ -32,6 +41,10 @@ help:
 $(workflow):
 	@./scripts/flint.sh $@
 
+build run-local test simulate sim-sweep profile-suite: compiler
+ifneq ($(strip $(SIM_ARGS)),)
+run probe benchmark profile: compiler
+endif
 run-local: build/npu/runner
 build $(inference): .venv/.onnxruntime
 	@./scripts/flint.sh $@ $(SIM_ARGS)
@@ -66,7 +79,7 @@ build/npu/runner: driver/npu_runner.cpp $(kernel) build/npu/second.o $(wildcard 
 		$< hw/hls/Npu.cpp build/npu/second.o -o $@
 
 .venv/.onnxruntime: .venv/.requirements
-	.venv/bin/python -m pip install --quiet onnxruntime
+	.venv/bin/python -m pip install --quiet onnxruntime==1.19.2
 	@touch $@
 
 .venv/.requirements: requirements.txt

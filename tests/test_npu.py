@@ -1,5 +1,6 @@
 """ISA, memory planner, native MAC and full quantized graph checks."""
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -12,13 +13,11 @@ from unittest.mock import patch
 import numpy as np
 import onnx
 
-from native_engine import Engine
+from native_engine import Engine, pack_fixture
 from scripts.npu import machine
 from scripts.npu.isa import ADD_PARAMS, COMMAND, SRAM, Buffer, Command, Op, Program
-from scripts.npu.lower import encode_add, lower
-from scripts.npu.qdq import is_flint_conv, lower_mac_graph
+from scripts.npu.compiler import COMPILER, compile_graph, import_model
 from scripts.npu.reference import Reference
-from scripts.npu.schedule import schedule
 
 
 class NativeMAC:
@@ -46,7 +45,7 @@ class TestMachine(unittest.TestCase):
                                    Command(Op.STORE, SRAM, 16 + i, 2, 1, 4, b=8))), b"")
 
     def test_strided_dma_and_binary(self):
-        data = self.program.encode()
+        data = pack_fixture(self.program)
         self.assertEqual(COMMAND.size, 64)
         self.assertEqual(Program.decode(data), self.program)
         out, = machine.run(data, self.image)
@@ -61,20 +60,37 @@ class TestMachine(unittest.TestCase):
                     replace(p.commands[0], op=Op.STORE), Command(Op.COPY, 0, 4, 2, 2, 4),
                     Command(Op.MAP, 0, 16, 2, 2, 4), Command(Op.ADD, 0, 16, 2, 2, 4)):
             with self.assertRaises(ValueError):
-                replace(p, commands=(cmd,)).encode()
+                replace(p, commands=(cmd,)).check()
         for commands in (p.commands[1:], p.commands[:2]):
             with self.assertRaisesRegex(ValueError, "read before write"):
-                machine.run(replace(p, commands=commands).encode(), self.image)
+                machine.run(pack_fixture(replace(p, commands=commands)), self.image)
 
     def test_add_codes(self):
         x, y = np.meshgrid(np.arange(-128, 128, dtype=np.int8),
                            np.arange(-128, 128, dtype=np.int8), indexing="ij")
         expected = np.rint(x * .5 + y * .75).clip(-128, 127).astype(np.int8)
+        def compile_add(table, ratio):
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "add.mlir"
+                path.write_text(f"""
+module {{
+  %0 = "flint.input"() <{{tensor = "x"}}> : () -> tensor<1x256x256xi8>
+  %1 = "flint.add"(%0, %0) <{{tensor = "y", ratio = {ratio:.1f} : f64,
+    table = dense<"0x{table.tobytes().hex()}"> : tensor<256x256xi8>}}>
+    : (tensor<1x256x256xi8>, tensor<1x256x256xi8>) -> tensor<1x256x256xi8>
+  "flint.output"(%1) : (tensor<1x256x256xi8>) -> ()
+}}
+""")
+                result = subprocess.run([COMPILER, path, "--out", folder], capture_output=True, text=True)
+                if result.returncode:
+                    raise ValueError(result.stderr)
+                return Program.decode((path.parent / "program.flint").read_bytes()).constants
+
         # Half-even ties need not be representable by a fixed bias per column.
         with self.assertRaisesRegex(ValueError, "no exact"):
-            encode_add(expected, .5)
+            compile_add(expected, .5)
         expected = (x.astype(np.int32) * 3 - y.astype(np.int32)).clip(-128, 127).astype(np.int8)
-        data = encode_add(expected, 3)
+        data = compile_add(expected, 3)
         self.assertEqual(len(data), ADD_PARAMS.size)
         cmd = Command(Op.ADD, 0, 131072, 1, 256, 256, b=65536)
         np.testing.assert_array_equal(machine.compute(cmd, (x, y), data), expected)
@@ -84,25 +100,69 @@ class TestYOLO(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         original = onnx.load("models/yolov5n-int8.onnx")
-        cls.graph = lower(original)
+        cls.graph = import_model(original)
         cls.ref = Reference(original, cls.graph)
         cls.image = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
 
-    def test_flint_dialect(self):
-        original = onnx.load("models/yolov5n-int8.onnx")
-        model, layers, _, _ = lower_mac_graph(original)
-        onnx.checker.check_model(model)
-        self.assertFalse(any(s.domain == "flint" for s in original.opset_import))
-        self.assertEqual([s.version for s in model.opset_import if s.domain == "flint"], [1])
-        calls = [n for n in model.graph.node if n.domain]
-        self.assertEqual([(n.domain, n.op_type) for n in calls], [("flint", "conv_i8")] * 60)
-        self.assertEqual([n.output[0] for n in calls], [layer.result for layer in layers])
-        with self.assertRaisesRegex(ValueError, "reserved compiler domain"):
-            lower_mac_graph(model)
+    def test_mlir_round_trip(self):
+        with TemporaryDirectory() as folder:
+            out = Path(folder)
+            plan = compile_graph(self.graph, 256, 64, emit_dir=out)
+            logical = (out / "flint.mlir").read_text()
+            self.assertEqual(logical.count('"flint.conv_i8"'), 60)
+            self.assertEqual(logical.count("silu = dense<"), 49)
+            self.assertEqual(logical.count('"flint.silu"'), 2)
+            self.assertEqual(logical.count('"flint.concat"'), 13)
+            self.assertEqual(logical.count('"flint.add"'), 7)
+            self.assertNotIn("flint_isa.", logical)
+            physical = (out / "flint_isa.mlir").read_text()
+            self.assertNotIn('"flint.', physical)
+            self.assertEqual(physical.count('"flint_isa.'), 1 + len(plan.program.commands))
+            for name in ("flint.mlir", "flint_isa.mlir"):
+                subprocess.check_output([COMPILER, out / name, "--out", out])
+                self.assertEqual((out / "program.flint").read_bytes(), plan.data)
+            # Changing the physical source address must be caught by the assembler.
+            bad = out / "invalid.mlir"
+            bad.write_text(physical.replace("src = 0 : i64", "src = 1 : i64", 1))
+            result = subprocess.run([COMPILER, bad, "--out", out], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid instruction", result.stderr)
+            self.assertEqual((out / "program.flint").read_bytes(), plan.data)
 
-    def test_conv_requires_full_name(self):
-        for domain, op in [("other", "conv_i8"), ("flint", "other")]:
-            self.assertFalse(is_flint_conv(onnx.helper.make_node(op, ["x"], ["y"], domain=domain)))
+    def test_mlir_rejects_invalid_graph(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "bad.mlir"
+            path.write_text("""
+module {
+  %0 = "flint.input"() <{tensor = "x"}> : () -> tensor<4x8x8xi8>
+  %1 = "flint.resize"(%0) <{tensor = "y"}> : (tensor<4x8x8xi8>) -> tensor<4x8x16xi8>
+  "flint.output"(%1) : (tensor<4x8x16xi8>) -> ()
+}
+""")
+            result = subprocess.run([COMPILER, path, "--out", folder], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("expected nearest 2x", result.stderr)
+            self.assertFalse((path.parent / "program.flint").exists())
+
+    def test_reserved_domain(self):
+        original = onnx.load("models/yolov5n-int8.onnx")
+        for name in ("flint", "flint_isa"):
+            original.opset_import.add(domain=name, version=1)
+            with self.assertRaisesRegex(ValueError, "reserved compiler domain"):
+                import_model(original)
+            del original.opset_import[-1]
+
+    def test_binary_compatibility(self):
+        # FLNT v1 output from 6a9f839 for the checked-in model and reference runtime.
+        for options, digest in [
+                ((256, 64), "a74339920fa300171e54f13041995755103d3f7769b4adb0f710838c47d43bed"),
+                ((256, 64, "chain", True, "first", 16),
+                 "5054ee2c8d5d0b57be1c445f9d960aeb0045059f79253f7399709657447cde35"),
+                ((128, 8, "graph", False, "reuse"),
+                 "d111ee78e3717f06d14c63be5ee8a43e685f71821d7f956e55f7879b2414f4cc")]:
+            with self.subTest(options=options):
+                data = compile_graph(self.graph, *options).data
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
 
     def test_compiler_output(self):
         cli = [sys.executable, "-m", "scripts.npu"]
@@ -126,11 +186,11 @@ class TestYOLO(unittest.TestCase):
             self.assertTrue(listing.startswith("0000 LOAD"))
 
     def test_native_tiled(self):
-        plan = schedule(self.graph, 256 * 1024, 64)
+        plan = compile_graph(self.graph, 256, 64)
         self.assertTrue(plan.tiled)
         native = NativeMAC()
         with patch.object(machine, "conv", native):
-            self.ref.check(plan.program.encode(), self.image)
+            self.ref.check(plan.data, self.image)
         self.assertEqual(native.checked, 60 + sum(2 * (tiles - 1) for _, tiles in plan.tiled))
 
     def test_placements(self):
@@ -143,9 +203,9 @@ class TestYOLO(unittest.TestCase):
                 (512, 32, "chain", True, "reuse", "random"),
                 (4096, 0, "graph", True, "first", "bus")]:
             with self.subTest(kib=kib, rows=rows):
-                plan = schedule(self.graph, kib * 1024, rows, order, alias, policy)
-                data = plan.program.encode()
-                self.assertEqual(Program.decode(data).encode(), data)
+                plan = compile_graph(self.graph, kib, rows, order, alias, policy)
+                data = plan.data
+                self.assertEqual(pack_fixture(Program.decode(data)), data)
                 x = {"bus": self.image, "random": rng.random(self.image.shape, dtype=np.float32),
                      "zeros": np.zeros_like(self.image)}[image]
                 self.ref.check(data, x)
@@ -157,7 +217,7 @@ class TestYOLO(unittest.TestCase):
 
     def test_traffic(self):
         def measure(kib, rows=0):
-            return machine.measure(schedule(self.graph, kib * 1024, rows).program)
+            return machine.measure(compile_graph(self.graph, kib, rows).program)
         ddr = measure(0)
         whole = measure(256)
         tiled = measure(256, 64)
@@ -170,15 +230,15 @@ class TestYOLO(unittest.TestCase):
         self.assertGreater(tiled["constants"], whole["constants"])
 
     def test_resident_constants(self):
-        plan = schedule(self.graph, 256 * 1024, 64, order="chain", pin=16 * 1024)
+        plan = compile_graph(self.graph, 256, 64, order="chain", pin=16)
         p = plan.program
         self.assertTrue(0 < p.resident <= 16 * 1024)
         counts = machine.measure(p)
         self.assertEqual(counts["ddr_cold"] - counts["ddr_total"], p.resident)
         self.assertGreater(counts["pinned_read"], p.resident)
-        self.ref.check(p.encode(), self.image)
+        self.ref.check(plan.data, self.image)
         with self.assertRaisesRegex(ValueError, "residency boundary"):
-            replace(p, resident=4).encode()
+            replace(p, resident=4).check()
 
 
 if __name__ == "__main__":
