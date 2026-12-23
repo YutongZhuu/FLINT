@@ -410,7 +410,10 @@ class TestHardware(unittest.TestCase):
                     (987, 645, synthetic, np.nextafter(np.float32(.25), np.float32(1))),
                     (640, 640, self.heads, 1), (640, 371, self.heads, .25),
                     (3, 41, self.heads, .25), (1, 16384, self.heads, .25),
-                    (16384, 1, self.heads, .25), (1920, 1080, self.heads, .25)]:
+                    (16384, 1, self.heads, .25), (2, 1280, self.heads, .25),
+                    (9, 1920, self.heads, .25), (1280, 720, self.heads, .25),
+                    (1920, 1080, self.heads, .25), (2560, 91, self.heads, .25),
+                    (3840, 119, self.heads, .25)]:
                 with self.subTest(width=w, height=h, threshold=threshold):
                     rgb = np.random.default_rng(w).integers(0, 256, (h, w, 3), np.uint8)
                     path = folder / "frame.ppm"
@@ -421,7 +424,7 @@ class TestHardware(unittest.TestCase):
                                                     path, str(threshold)],
                                                    input=b"".join(x.tobytes() for x in heads))
                     np.testing.assert_array_equal(np.frombuffer(data, np.int8, codes.size), codes.ravel())
-                    if (w, h) in ((810, 1080), (640, 640)):
+                    if (w, h) in ((810, 1080), (640, 640), (1920, 1080)):
                         # A different input calibration must also remap the padding.
                         tables = bytearray((folder / "detector.bin").read_bytes())
                         tables[4:260] = bytes(v ^ 255 for v in tables[4:260])
