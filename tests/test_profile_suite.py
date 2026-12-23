@@ -30,9 +30,10 @@ class TestProfileSuite(unittest.TestCase):
                           (Command(Op.COPY, 0, 4, 1, 1, 4),), b"")
         (self.folder / "program.flint").write_bytes(pack_fixture(program))
         (self.folder / "output.bin").write_bytes(b"verified")
-        self.flags = ("--kib", "256", "--order", "chain", "--policy", "reuse", "--pin", "16", "--copy", "--arm-heads")
-        self.plan = {"schedule": dict(order="chain", policy="reuse", pin=16, copy=True, rows=64, tile_mask=1,
-                                      arm_heads=True),
+        self.flags = ("--kib", "256", "--order", "chain", "--policy", "reuse", "--pin", "16",
+                      "--shape", "640x384", "--copy", "--arm-heads")
+        self.plan = {"schedule": dict(order="chain", policy="reuse", pin=16, copy=True,
+                                      shape="640x384", rows=64, tile_mask=1, arm_heads=True),
                      "tiled": [["x", 2]],
                      "summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}
         (self.folder / "plan.json").write_text(json.dumps(self.plan))

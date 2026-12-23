@@ -20,6 +20,7 @@ struct Detection {
 };
 
 class Detector {
+  int width, height;
   uint32_t offsets[3];
   int8_t quantize[256];
   struct Head {

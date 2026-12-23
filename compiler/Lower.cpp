@@ -8,6 +8,7 @@ namespace flint {
 namespace {
 struct Allocation {
   unsigned start, stop, addr, size;
+  Value value{};
 };
 struct Gap {
   unsigned base = 0, size = 0;
@@ -85,6 +86,13 @@ SmallVector<Command> tilePair(Command a, Command b, Gap gap, unsigned rows) {
   return result;
 }
 
+bool identityLookup(Operation *op) {
+  if (!isa<MapOp, SiluOp>(op))
+    return false;
+  auto entries = op->getAttrOfType<DenseIntElementsAttr>("table").getValues<int8_t>();
+  return llvm::all_of(llvm::seq(0, 256), [&](int i) { return entries[i] == i - 128; });
+}
+
 struct Planner {
   Options opts;
   unsigned capacity;
@@ -112,7 +120,8 @@ struct Planner {
     for (Operation &op : module.getBody()->getOperations()) {
       if (isa<InputOp, OutputOp>(op))
         continue;
-      params.append(&op);
+      if (!identityLookup(&op))
+        params.append(&op);
       pending.push_back(&op);
       if (auto conv = dyn_cast<ConvOp>(op))
         useful += uint64_t(conv.getWeights().getNumElements()) * region(conv.getResult()).plane();
@@ -162,11 +171,13 @@ struct Planner {
     return (c.m + block - 1) / block;
   }
 
-  // Estimate read requests saved per byte of SRAM per live layer. The
-  // activation port bursts up to 64 words. Spatial loaders stop at row
-  // boundaries and the padded pool loop reads one word at a time.
-  void prioritizeReads() {
-    llvm::DenseMap<Value, uint64_t> reads;
+  void placeSRAM() {
+    // The activation port bursts up to 64 words. Spatial loaders stop
+    // at row boundaries and the padded pool loop reads one word at a time.
+    struct Traffic {
+      uint64_t reads = 0, bytes = 0;
+    };
+    llvm::DenseMap<Value, Traffic> inputs;
     for (auto *op : layers) {
       if (joined.contains(op->getResult(0)))
         continue;
@@ -181,14 +192,52 @@ struct Planner {
       } else if (isa<ResizeOp>(op)) {
         span = std::min(span, region(op->getOperand(0)).w);
       }
-      for (Value v : op->getOperands())
-        reads[root(v)] += uint64_t(passes) * ((region(v).size() + span - 1) / span);
+      for (Value v : op->getOperands()) {
+        auto &cost = inputs[root(v)];
+        uint64_t size = region(v).size();
+        cost.reads += passes * ((size + span - 1) / span);
+        cost.bytes += passes * size;
+      }
     }
-    auto score = [&](Value x) {
-      const auto &a = alloc[x];
-      return double(reads.lookup(x)) / a.size / (a.stop - a.start + 1);
-    };
-    llvm::stable_sort(roots, [&](Value x, Value y) { return score(x) > score(y); });
+    if (opts.reuse) {
+      auto score = [&](Value x) {
+        const auto &a = alloc[x];
+        return double(inputs.lookup(x).reads) / a.size / (a.stop - a.start + 1);
+      };
+      llvm::stable_sort(roots, [&](Value x, Value y) { return score(x) > score(y); });
+    }
+
+    // A value that outlives its neighbors may split the space they free.
+    // Try putting it against the upper edge and keep first fit on ties.
+    Traffic best;
+    for (bool useEdge : {false, true}) {
+      SmallVector<Allocation> trial;
+      unsigned last = 0;
+      Traffic saved;
+      for (Value x : roots) {
+        const auto &a = alloc[x];
+        if (external.contains(x) || a.size > capacity)
+          continue;
+        for (auto gap : gaps(trial, a.start, a.stop, capacity)) {
+          if (gap.size < a.size)
+            continue;
+          if (useEdge && gap.base && gap.base + gap.size == capacity && a.stop > last)
+            gap.base = capacity - a.size;
+          trial.push_back({a.start, a.stop, gap.base, a.size, x});
+          last = std::max(last, a.stop);
+          auto cost = inputs.lookup(x);
+          saved.reads += cost.reads;
+          saved.bytes += a.size + cost.bytes;
+          break;
+        }
+      }
+      if (!useEdge || (saved.reads > best.reads && saved.bytes >= best.bytes)) {
+        local = std::move(trial);
+        best = saved;
+      }
+    }
+    for (const auto &a : local)
+      alloc[a.value].addr = Local | a.addr;
   }
 
   void place() {
@@ -227,23 +276,27 @@ struct Planner {
       for (Value v : layers[i]->getOperands())
         touch(v);
     }
-    if (opts.reuse)
-      prioritizeReads();
-    for (Value x : roots) {
-      auto &a = alloc[x];
-      if (external.contains(x)) {
-        if (x == io.front())
-          a.start = 0;
-        else
-          a.stop = layers.size();
+    placeSRAM();
+    alloc[io.front()].start = 0;
+    for (Value x : llvm::drop_begin(io))
+      alloc[x].stop = layers.size();
+
+    // Retain hot SRAM operands. Two DDR values connected by an identity
+    // lookup can share one slice. Walk consumers first to flatten chains.
+    if (!opts.alias)
+      return;
+    for (auto *op : llvm::reverse(layers)) {
+      if (!identityLookup(op))
         continue;
-      }
-      for (auto gap : gaps(local, a.start, a.stop, capacity))
-        if (gap.size >= a.size) {
-          local.push_back({a.start, a.stop, gap.base, a.size});
-          a.addr = Local | gap.base;
-          break;
-        }
+      Value x = op->getOperand(0), y = op->getResult(0);
+      if (grouped.contains(x) || external.contains(y) || buffer(x).local() || buffer(y).local())
+        continue;
+      auto &dst = alloc[root(y)];
+      dst.start = std::min(dst.start, alloc[x].start);
+      dst.stop = std::max(dst.stop, alloc[x].stop);
+      aliases[x] = {root(y), aliases.lookup(y).second};
+      grouped.insert(x);
+      alloc.erase(x);
     }
   }
 
@@ -327,7 +380,7 @@ struct Planner {
     // final read and the heads before their first writes.
     auto order = io;
     for (Value x : roots)
-      if (!external.contains(x))
+      if (!external.contains(x) && !aliases.count(x))
         order.push_back(x);
     llvm::stable_sort(llvm::drop_begin(order, io.size()),
                       [&](Value a, Value b) { return alloc[a].start < alloc[b].start; });
@@ -384,6 +437,10 @@ struct Planner {
             dst += region(v).size();
           }
         }
+      } else if (identityLookup(op)) {
+        auto src = buffer(op->getOperand(0)), dst = buffer(y);
+        if (src.address != dst.address)
+          add(transfer(src, dst.address), y);
       } else {
         add(compute(op), y);
       }

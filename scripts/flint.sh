@@ -120,7 +120,7 @@ case "$action" in
       printf 'export %s=%q\n' "$name" "${!name:-}"
     done > "$tmp/vitis.env"
 
-    # Keep the link request separate so vitis.env also matches pre-retry builds.
+    # The implementation strategy can change without recompiling the kernel.
     printf '%s %s\n' "$action" "$strategy" > "$tmp/link.request"
     tar -czf "$tmp/sources.tar.gz" "${sources[@]}" -C "$tmp" vitis.env link.request
     # The detached process inherits the lock until the build exits.
@@ -282,9 +282,8 @@ case "$action" in
       fi
       inputs=(-C "$tmp" "$input" -C "$bundle" detector.bin)
     else
-      .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$result/input.bin"
       if [[ $action == probe ]]; then options+=(--probe); fi
-      .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" ${options[@]+"${options[@]}"}
+      .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" "$image" ${options[@]+"${options[@]}"}
       inputs=(images.i8)
     fi
     if [[ $action == *-local ]]; then
@@ -313,7 +312,6 @@ case "$action" in
       grep -Eq "^FLINT_BENCHMARK $expected $metrics$" "$result/run.log" ||
         fail 1 "Missing or invalid benchmark results. Run make build to refresh the runner."
     fi
-    .venv/bin/python -m scripts.npu.host finish "$bundle" "$result" ${options[@]+"${options[@]}"}
-    .venv/bin/python scripts/yolo/postprocess_yolo.py "$image" "$result/output.bin"
+    .venv/bin/python -m scripts.npu.host finish "$bundle" "$result" "$image" ${options[@]+"${options[@]}"}
     ;;
 esac

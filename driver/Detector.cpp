@@ -1,4 +1,4 @@
-// KV260 CPU endpoints for the bundled 640x640 INT8 detector.
+// KV260 CPU endpoints for the bundled INT8 detector.
 #include "Detector.h"
 #include "Int8Requantize.h"
 #include <algorithm>
@@ -10,7 +10,7 @@
 
 namespace flint {
 namespace {
-constexpr int Side = 640;
+constexpr int MaxSide = 640;
 
 // Separable bilinear resampling with a widened filter for shrinking images.
 // Match Pillow's RGB rounding after each pass, including the clipped edges.
@@ -51,37 +51,6 @@ float iou(const Detection &a, const Detection &b) {
   return w * h / std::max(area - w * h, 1e-9f);
 }
 
-// Equal INT8 scores are common. Match the Arm NumPy argsort partition
-// order before reversing each class, including its 16-element cutoff.
-using Iter = std::vector<Detection>::iterator;
-void orderScores(Iter begin, Iter end) {
-  auto less = [](const Detection &a, const Detection &b) { return a.score < b.score; };
-  while (end - begin > 16) {
-    Iter last = end - 1, mid = begin + (last - begin) / 2;
-    if (less(*mid, *begin)) std::iter_swap(mid, begin);
-    if (less(*last, *mid)) std::iter_swap(last, mid);
-    if (less(*mid, *begin)) std::iter_swap(mid, begin);
-    Iter pivot = last - 1, lo = begin, hi = pivot;
-    std::iter_swap(mid, pivot);
-    for (;;) {
-      do { ++lo; } while (less(*lo, *pivot));
-      do { --hi; } while (less(*pivot, *hi));
-      if (lo >= hi) break;
-      std::iter_swap(lo, hi);
-    }
-    std::iter_swap(lo, pivot);
-    // Recurse on the shorter side to bound stack use.
-    if (lo - begin < last - lo) {
-      orderScores(begin, lo);
-      begin = lo + 1;
-    } else {
-      orderScores(lo + 1, end);
-      end = lo;
-    }
-  }
-  for (auto it = begin; it != end; ++it)
-    std::rotate(std::upper_bound(begin, it, *it, less), it, it + 1);
-}
 } // namespace
 
 Detector::Projection::Projection(std::istream &file, unsigned channels)
@@ -145,13 +114,16 @@ std::vector<int32_t> Detector::Projection::objectness(const int8_t *input, unsig
   return sums;
 }
 
-Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs) {
-  if (input.c != 3 || input.h != Side || input.w != Side || outputs.size() != 3)
+Detector::Detector(const char *path, Region input, const std::vector<Region> &outputs)
+    : width(input.w), height(input.h) {
+  if (input.c != 3 || std::max(width, height) != MaxSide || std::min(width, height) < 384 ||
+      width % 128 || height % 128 || outputs.size() != 3)
     throw std::runtime_error("unexpected detector I/O");
   const bool project = outputs[0].c != 255;
   for (unsigned level = 0; level < 3; ++level) {
     const auto &out = outputs[level];
-    if (out.c != (project ? 64U << level : 255U) || out.h != (80U >> level) || out.w != out.h)
+    if (out.c != (project ? 64U << level : 255U) ||
+        out.h != (input.h >> (level + 3)) || out.w != (input.w >> (level + 3)))
       throw std::runtime_error("unexpected detector output");
     offsets[level] = out.offset();
   }
@@ -188,13 +160,27 @@ Image Detector::prepare(const char *path) const {
   if (!(file >> magic >> w >> h >> maximum) || magic != "P6" || maximum != 255 ||
       file.get() != '\n' || w <= 0 || h <= 0 || w > 16384 || h > 16384)
     throw std::runtime_error("expected an 8-bit RGB PPM image");
-  const double scale = double(Side) / std::max(w, h);
+  const double scale = std::min(double(width) / w, double(height) / h);
   const int nw = std::max(1, int(std::nearbyint(w * scale)));
   const int nh = std::max(1, int(std::nearbyint(h * scale)));
-  Image image{w, h, (Side - nw) / 2, (Side - nh) / 2, float(scale), {}};
-  image.pixels.assign(3 * Side * Side, quantize[114]);
-  auto output = [&](int c, int y) {
-    return image.pixels.data() + (c * Side + y + image.top) * Side + image.left;
+  Image image{w, h, (width - nw) / 2, (height - nh) / 2, float(scale), {}};
+  image.pixels.assign(3 * width * height, quantize[114]);
+  // The bundled table subtracts 128. Selecting that path outside the
+  // pixel loop lets the Arm compiler vectorize all three channels.
+  bool centered = true;
+  for (int i = 0; i < 256; ++i)
+    centered &= quantize[i] == i - 128;
+  auto output = [&](int y, auto sample) {
+    auto *dst = image.pixels.data() + (y + image.top) * width + image.left;
+    auto store = [&](auto encode) {
+      for (int x = 0; x < nw; ++x)
+        for (int c = 0; c < 3; ++c)
+          dst[c * width * height + x] = encode(sample(c, x));
+    };
+    if (centered)
+      store([](int v) { return v - 128; });
+    else
+      store([&](int v) { return quantize[v]; });
   };
   std::vector<uint8_t> row(w * 3);
   auto readRow = [&] {
@@ -204,31 +190,27 @@ Image Detector::prepare(const char *path) const {
   if (w == nw && h == nh) {
     for (int y = 0; y < h; ++y) {
       readRow();
-      for (int c = 0; c < 3; ++c) {
-        auto *dst = output(c, y);
-        for (int x = 0; x < w; ++x)
-          dst[x] = quantize[row[3 * x + c]];
-      }
+      output(y, [&](int c, int x) { return row[3 * x + c]; });
     }
     return image;
   }
   const auto horizontal = filters(w, nw), vertical = filters(h, nh);
-  // Share each horizontal weight across RGB and store the channels side by side.
-  auto resizeRow = [&](uint8_t *dst) {
-    readRow();
+  // Rounding each normalized tap adds at most 0.5. At the 16,384-pixel
+  // limit, 255 * (Unit + 8192) + Unit/2 < 256 * Unit in either pass.
+  auto resizeRow = [&](uint8_t *dst, int taps) {
     for (int x = 0; x < nw; ++x) {
       const auto *src = row.data() + horizontal.first[x] * 3;
-      int r = Unit / 2, g = Unit / 2, b = Unit / 2;
-      for (int j = 0; j < horizontal.width; ++j) {
-        const int tap = horizontal.taps[x * horizontal.width + j];
+      unsigned r = Unit / 2, g = Unit / 2, b = Unit / 2;
+      for (int j = 0; j < taps; ++j) {
+        const unsigned tap = horizontal.taps[x * taps + j];
         r += src[0] * tap;
         g += src[1] * tap;
         b += src[2] * tap;
         src += 3;
       }
-      dst[x] = std::min(255, r / Unit);
-      dst[nw + x] = std::min(255, g / Unit);
-      dst[nw * 2 + x] = std::min(255, b / Unit);
+      dst[x] = r / Unit;
+      dst[nw + x] = g / Unit;
+      dst[nw * 2 + x] = b / Unit;
     }
   };
   // Each source row is read once. Keep just the rows covered by a vertical filter.
@@ -237,33 +219,40 @@ Image Detector::prepare(const char *path) const {
   int next = 0;
   for (int y = 0; y < nh; ++y) {
     // Keep the inner loop contiguous so the Arm compiler can vectorize it.
-    int sums[3 * Side];
+    unsigned sums[3 * MaxSide];
     std::fill_n(sums, 3 * nw, Unit / 2);
     for (int j = 0; j < window; ++j) {
       const int source = vertical.first[y] + j;
-      const int tap = vertical.taps[y * window + j];
+      const unsigned tap = vertical.taps[y * window + j];
       auto *src = resized.data() + (source % window) * nw * 3;
       if (source == next) {
-        resizeRow(src);
+        readRow();
+        // Let the compiler unroll upsampling and common 720p/1080p filters.
+        if (horizontal.width == 2)
+          resizeRow(src, 2);
+        else if (horizontal.width == 4)
+          resizeRow(src, 4);
+        else if (horizontal.width == 6)
+          resizeRow(src, 6);
+        else
+          resizeRow(src, horizontal.width);
         ++next;
       }
       for (int i = 0; i < 3 * nw; ++i)
         sums[i] += src[i] * tap;
     }
-    for (int c = 0; c < 3; ++c) {
-      auto *dst = output(c, y);
-      for (int x = 0; x < nw; ++x)
-        dst[x] = quantize[std::min(255, sums[c * nw + x] / Unit)];
-    }
+    output(y, [&](int c, int x) { return int(sums[c * nw + x] / Unit); });
   }
   return image;
 }
 
 std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena, float threshold) const {
   std::array<std::vector<Detection>, 80> candidates;
+  unsigned rank = 0;
   for (unsigned level = 0; level < 3; ++level) {
     const auto &head = heads[level];
-    const unsigned n = 80 >> level, plane = n * n;
+    const unsigned stride = 8U << level;
+    const unsigned n = width / stride, plane = n * (height / stride);
     // ORT's sigmoid can round just below zero. Bound the final FP32
     // product using both calibrated extrema, including threshold ties.
     auto [low, high] = std::minmax_element(head.probability, head.probability + 256);
@@ -317,28 +306,30 @@ std::vector<Detection> Detector::decode(const Image &image, const int8_t *arena,
         const float score = probability * head.probability[object];
         if (score < threshold)
           continue;
-        const float x = (head.probability[code(0)] * 2 + (i % n - .5f)) * (Side / n);
-        const float y = (head.probability[code(1)] * 2 + (i / n - .5f)) * (Side / n);
+        const float x = (head.probability[code(0)] * 2 + (i % n - .5f)) * stride;
+        const float y = (head.probability[code(1)] * 2 + (i / n - .5f)) * stride;
         const float w = head.size[anchor][0][code(2)] / 2;
         const float h = head.size[anchor][1][code(3)] / 2;
-        candidates[best].push_back({best, score, x - w, y - h, x + w, y + h});
+        candidates[best].push_back({best, score, x - w, y - h, x + w, y + h, rank++});
       }
     }
   }
+  // Match Python on equal scores. Classes stay in label order, and within
+  // each class the later anchor wins regardless of the score cutoff.
+  auto higher = [](const Detection &a, const Detection &b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.label == b.label ? a.rank > b.rank : a.label < b.label;
+  };
   std::vector<Detection> boxes;
   for (auto &group : candidates) {
-    orderScores(group.begin(), group.end());
+    std::sort(group.begin(), group.end(), higher);
     const size_t start = boxes.size();
-    for (auto it = group.rbegin(); it != group.rend(); ++it)
+    for (const auto &box : group)
       if (std::none_of(boxes.begin() + start, boxes.end(),
-              [&](const Detection &b) { return iou(*it, b) > .45f; })) {
-        it->rank = boxes.size();
-        boxes.push_back(*it);
-      }
+              [&](const Detection &b) { return iou(box, b) > .45f; }))
+        boxes.push_back(box);
   }
-  std::sort(boxes.begin(), boxes.end(), [](const Detection &a, const Detection &b) {
-    return a.score == b.score ? a.rank < b.rank : a.score > b.score;
-  });
+  std::sort(boxes.begin(), boxes.end(), higher);
   for (auto &box : boxes) {
     for (auto x : {&box.x0, &box.x1})
       *x = std::clamp((*x - image.left) / image.scale, 0.f, float(image.width));
