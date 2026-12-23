@@ -1,7 +1,9 @@
 # Compilation and inference
 
-`make build` compiles the model and the Arm XRT runner into `build/kv260/`.
-Rebuild after changing the host code. The detector runs on FLNT v1 firmware.
+`make build` runs the [MLIR compiler](compiler.md) and builds the Arm XRT
+runner in `build/kv260/`. The [host tools](../scripts/npu/host.py) extract
+the input quantizer and detection tables from the same ONNX model.
+Rebuild after changing the host code. The detector uses FLNT v1 firmware.
 
 | File | Purpose |
 | --- | --- |

@@ -1,5 +1,5 @@
 """FLINT v1 single-frame command stream. See docs/simulator.md."""
-from dataclasses import astuple, dataclass
+from dataclasses import dataclass
 from enum import IntEnum
 from struct import Struct
 
@@ -212,13 +212,6 @@ class Program:
                     raise ValueError("parameters cross residency boundary")
             except ValueError as e:
                 raise ValueError(f"command {pc}: {e}") from e
-
-    def encode(self):
-        self.check()
-        header = HEADER.pack(MAGIC, VERSION, self.sram, self.ddr, len(self.outputs),
-                             len(self.commands), len(self.constants), self.resident)
-        io = b"".join(BUFFER.pack(buf.addr, *buf.shape) for buf in (self.image, *self.outputs))
-        return header + io + b"".join(COMMAND.pack(*astuple(cmd)) for cmd in self.commands) + self.constants
 
     @classmethod
     def decode(cls, data):

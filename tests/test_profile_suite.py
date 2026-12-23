@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from native_engine import pack_fixture
 from scripts import profile_suite as suite
 from scripts.npu.isa import Buffer, Command, Op, Program
 
@@ -27,7 +28,7 @@ class TestProfileSuite(unittest.TestCase):
                                 "flint_npu_2,8.4\nm_axi_gmem0,42\nm_axi_gmem1,55\nm_axi_gmem2,1\n")
         program = Program(256 * 1024, 8, Buffer(0, 1, 1, 4), (Buffer(4, 1, 1, 4),),
                           (Command(Op.COPY, 0, 4, 1, 1, 4),), b"")
-        (self.folder / "program.flint").write_bytes(program.encode())
+        (self.folder / "program.flint").write_bytes(pack_fixture(program))
         (self.folder / "output.bin").write_bytes(b"verified")
         (self.folder / "plan.json").write_text(json.dumps(
             {"summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}))

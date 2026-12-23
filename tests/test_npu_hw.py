@@ -12,13 +12,12 @@ import numpy as np
 import onnx
 from PIL import Image
 
-from native_engine import BUILD, Engine
+from native_engine import BUILD, Engine, pack_fixture
 from scripts.npu import host, machine
 from scripts.npu.isa import CONV_PARAMS, SRAM, Buffer, Command, Op, Program
-from scripts.npu.lower import lower
+from scripts.npu.compiler import compile_graph, import_model
 from scripts.npu.pipeline import work
 from scripts.npu.reference import Reference
-from scripts.npu.schedule import schedule
 from scripts.yolo.postprocess_yolo import detections
 from scripts.yolo.preprocess_yolo import geometry, letterbox
 
@@ -28,16 +27,18 @@ class TestHardware(unittest.TestCase):
     def setUpClass(cls):
         model = onnx.load("models/yolov5n-int8.onnx")
         cls.model = model
-        cls.graph = lower(model)
+        cls.graph = import_model(model)
         cls.engines = {k: Engine(k) for k in (256, 512)}
         cls.widths = {8: Engine(256, 8), 16: cls.engines[256], 32: Engine(256, 32)}
-        cls.normal = schedule(cls.graph, 256 * 1024, 64).program
-        cls.pinned = schedule(cls.graph, 256 * 1024, 64, order="chain", pin=16384).program
+        normal = compile_graph(cls.graph, 256, 64)
+        pinned = compile_graph(cls.graph, 256, 64, order="chain", pin=16)
+        cls.normal, cls.normal_bytes = normal.program, normal.data
+        cls.pinned, cls.pinned_bytes = pinned.program, pinned.data
         image = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
         cls.source = image
         ref = Reference(model, cls.graph)
-        cls.image, cls.heads, cls.decoded = ref.check(cls.normal.encode(), image)
-        cls.other, cls.expected, _ = ref.check(cls.pinned.encode(), 1 - image)
+        cls.image, cls.heads, cls.decoded = ref.check(cls.normal_bytes, image)
+        cls.other, cls.expected, _ = ref.check(cls.pinned_bytes, 1 - image)
 
     def test_schedules(self):
         # Optional full sweep across both firmware sizes, schedules and tile heights.
@@ -49,20 +50,21 @@ class TestHardware(unittest.TestCase):
         ops = set()
         for kib, rows, order, alias, policy in plans:
             with self.subTest(kib=kib, rows=rows, order=order, alias=alias, policy=policy):
-                p = schedule(self.graph, kib * 1024, rows, order, alias, policy).program
-                ops.update(c.op for c in p.commands)
-                self.engines[max(kib, 256)].check(p, self.image, self.heads)
+                plan = compile_graph(self.graph, kib, rows, order, alias, policy)
+                ops.update(c.op for c in plan.program.commands)
+                self.engines[max(kib, 256)].check(plan.program, self.image, self.heads, binary=plan.data)
         self.assertEqual(ops, set(Op))
 
     def test_mac_width(self):
         # Count useful issue slots separately from feedback bubbles and stalls.
         for rows, stripes in ((0, 7374), (32, 7496), (64, 7491)):
-            program = schedule(self.graph, 256 * 1024, rows).program
+            plan = compile_graph(self.graph, 256, rows)
+            program = plan.program
             convs = [cmd for cmd in program.commands if cmd.op == Op.CONV]
             narrow = self.widths[8]
             for channels, engine in self.widths.items():
                 with self.subTest(rows=rows, channels=channels):
-                    engine.check(program, self.image, self.heads)
+                    engine.check(program, self.image, self.heads, binary=plan.data)
                     expected = sum(((cmd.m + channels - 1) // channels) * (cmd.oh * cmd.ow // 4)
                                    * (cmd.c * cmd.k * cmd.k // 4) for cmd in convs)
                     model = work(convs, channels)
@@ -164,9 +166,10 @@ class TestHardware(unittest.TestCase):
         e = self.engines[256]
         for rows in (0, 32, 64):
             with self.subTest(rows=rows):
-                p = schedule(self.graph, 256 * 1024, rows).program
-                e.check(p, self.image, self.heads)
-                logical = len(p.encode()) - len(p.constants) + machine.measure(p)["constants"]
+                plan = compile_graph(self.graph, 256, rows)
+                p = plan.program
+                e.check(p, self.image, self.heads, binary=plan.data)
+                logical = len(plan.data) - len(p.constants) + machine.measure(p)["constants"]
                 loaded = e.beats[0] * 32
                 self.assertGreaterEqual(loaded, logical)
                 self.assertLess(loaded, logical * 1.05)
@@ -188,7 +191,7 @@ class TestHardware(unittest.TestCase):
                 op = replace(conv, params=lane * 4)
                 p = Program(0, copy.output.end, Buffer(0, *image.shape),
                             (op.output, copy.output), (op, copy), constants)
-                expected = machine.run(p.encode(), image)
+                expected = machine.run(pack_fixture(p), image)
                 e.check(p, image, expected)
                 pinned = replace(p, sram=len(constants), resident=len(constants))
                 e.check(pinned, image, expected, tag=100 + lane)
@@ -219,7 +222,7 @@ class TestHardware(unittest.TestCase):
             with self.subTest(patch=patch):
                 status, _ = e.launch(p, self.image, patch=patch)
                 self.assertEqual(status[:2], (error, pc))
-        for truncate in (4, len(p.encode()) - 8):
+        for truncate in (4, len(self.normal_bytes) - 8):
             status, _ = e.launch(p, self.image, truncate=truncate)
             self.assertEqual(status[:2], (1, none))
 
@@ -270,7 +273,7 @@ class TestHardware(unittest.TestCase):
             p = Program(n, 5 * n, Buffer(0, 2, h, w), (Buffer(n, 2, h * 2, w * 2),),
                         (Command(Op.MAXPOOL, 0, SRAM, 2, h, w),
                          Command(Op.RESIZE, SRAM, n, 2, h, w)), b"")
-            e.check(p, image, machine.run(p.encode(), image))
+            e.check(p, image, machine.run(pack_fixture(p), image))
 
     def test_all_lookup_codes(self):
         # Every calibrated residual sees every signed INT8 pair, including
@@ -287,7 +290,7 @@ class TestHardware(unittest.TestCase):
             params = self.normal.constants[cmd.params:cmd.params + size]
             op = Command(cmd.op, 0, 2 * n, 1, 256, 256, b=n if cmd.op == Op.ADD else 0)
             p = Program(0, 3 * n, Buffer(0, 2, 256, 256), (op.output,), (op,), params)
-            self.engines[256].check(p, image, machine.run(p.encode(), image))
+            self.engines[256].check(p, image, machine.run(pack_fixture(p), image))
         self.assertEqual(len(seen), 11)
 
     def test_failed_launch_invalidates_prefix(self):
@@ -352,9 +355,9 @@ class TestHardware(unittest.TestCase):
 
             host.export(self.model, self.graph, folder)
             self.source.tofile(folder / "input.bin")
-            (folder / "program.flint").write_bytes(self.pinned.encode())
+            (folder / "program.flint").write_bytes(self.pinned_bytes)
             host.prepare(folder, folder, probe=True)
-            size = len(self.pinned.encode())
+            size = len(self.pinned_bytes)
             for cus in (1, 2):
                 probe = invoke(cus, "probe")
                 self.assertEqual(probe.stdout, "")
@@ -409,7 +412,7 @@ class TestHardware(unittest.TestCase):
             (folder / "heads.i8").write_bytes(b"bad")
             with self.assertRaisesRegex(ValueError, "head bytes"):
                 host.finish(folder, folder, probe=False)
-            code = np.frombuffer(self.normal.encode(), "<u4").copy()
+            code = np.frombuffer(self.normal_bytes, "<u4").copy()
             # Skip the producer by reading a valid but unwritten DDR region.
             code[8 + 4 * (1 + len(self.normal.outputs)) + 1] = self.normal.image.end
             (folder / "program.flint").write_bytes(code.tobytes())

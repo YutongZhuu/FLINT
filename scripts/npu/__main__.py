@@ -3,13 +3,13 @@ import argparse
 import csv
 import json
 from collections import Counter
-from dataclasses import asdict
 from itertools import product
 from pathlib import Path
 from shlex import quote
 
 import numpy as np
 
+from .compiler import compile_graph, import_model
 from .isa import Program, SRAM
 from .machine import measure, run, traffic
 
@@ -41,12 +41,12 @@ def summary(plan):
 def save(plan, directory):
     directory.mkdir(parents=True, exist_ok=True)
     p = plan.program
-    data = p.encode()
+    data = plan.data
     (directory / "program.flint").write_bytes(data)
     (directory / "commands.txt").write_text("\n".join(listing(p, plan.origins)) + "\n")
     report = dict(summary=summary(plan), opcodes=Counter(cmd.op.name for cmd in p.commands),
                   tiled=plan.tiled, aliases=plan.aliases,
-                  allocations={x: asdict(a) for x, a in plan.allocations.items()})
+                  allocations=plan.allocations)
     (directory / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
     with (directory / "traffic.csv").open("w", newline="") as file:
         cols = ["pc", "origin", "opcode", "macs", "ddr_read", "ddr_write", "constants",
@@ -67,9 +67,8 @@ def save_outputs(folder, heads):
 
 def load_model(path):
     import onnx
-    from .lower import lower
     model = onnx.load(path)
-    return model, lower(model)
+    return model, import_model(model)
 
 
 def print_plan(args, stats):
@@ -91,17 +90,16 @@ def print_plan(args, stats):
 
 def compile_program(args):
     from .reference import Reference
-    from .schedule import schedule
     model, graph = load_model(args.model)
-    plan = schedule(graph, args.kib * 1024, args.rows, args.order, not args.copy, args.policy,
-                    pin=args.pin * 1024)
+    plan = compile_graph(graph, args.kib, args.rows, args.order, not args.copy, args.policy,
+                         pin=args.pin, emit_dir=args.out if args.emit_mlir else None)
     data, stats = save(plan, args.out)
     print_plan(args, stats)
     if args.host:
         from .host import export
         export(model, graph, args.out)
     if args.verify:
-        shape = (1, *graph.shapes[graph.image])
+        shape = (1, *graph.shape)
         image = np.fromfile(args.verify, np.float32).reshape(shape)
         ref = Reference(model, graph)
         x, heads, decoded = ref.check(data, image)
@@ -114,11 +112,10 @@ def compile_program(args):
 
 def sweep(args):
     from .reference import Reference
-    from .schedule import schedule
     model, graph = load_model(args.model)
     if args.verify:
         ref = Reference(model, graph)
-        image = np.fromfile(args.verify, np.float32).reshape(1, *graph.shapes[graph.image])
+        image = np.fromfile(args.verify, np.float32).reshape(1, *graph.shape)
     args.out.mkdir(parents=True, exist_ok=True)
     results = []
     for kib in args.sizes:
@@ -126,9 +123,9 @@ def sweep(args):
         for order, policy, rows, pin in product(("graph", "chain"), ("first", "reuse"), args.tiles, args.pins):
             if pin > kib:
                 continue
-            plan = schedule(graph, kib * 1024, rows, order, not args.copy, policy, pin=pin * 1024)
+            plan = compile_graph(graph, kib, rows, order, not args.copy, policy, pin=pin)
             if args.verify:
-                ref.check(plan.program.encode(), image)
+                ref.check(plan.data, image)
             row = dict(kib=kib, pin=pin, order=order, policy=policy, rows=rows, **summary(plan))
             results.append(row)
             variants.append(row)
@@ -176,6 +173,7 @@ def main():
     build.add_argument("--rows", type=nonnegative, default=64, help="maximum tile height, 0 disables tiling")
     build.add_argument("--order", choices=["graph", "chain"], default="graph")
     build.add_argument("--policy", choices=["first", "reuse"], default="first")
+    build.add_argument("--emit-mlir", action="store_true", help="write logical and ISA MLIR modules")
     build.add_argument("--host", action="store_true",
                        help="export the input quantizer, output decoder and probe reference")
     build.set_defaults(action=compile_program)
