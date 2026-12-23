@@ -6,27 +6,27 @@ The default compute unit (CU) executes the stream in order with one
 activation arena in DDR, one on-chip scratchpad and one [16-channel
 MAC array](mac.md). A second CU is optional for independent frames.
 
-**Board validation is blocked.** The [KV260 report for `a36b22a`](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387)
-covers one CU with 256 KiB of SRAM, a 200 MHz NPU target, counters and
-Vitis 2024.2. Both widths synthesized after the SRAM fix. All nine
-convolution loops achieved II=1. That describes scheduling within each
-loop. It does not demonstrate that a transaction completes.
+## Verified KV260 configuration
 
-| Channels | Routed setup WNS | Hold WHS | Result |
-| ---: | ---: | ---: | --- |
-| 16 | +0.004 ns | +0.010 ns | Both hardware probes timed out after 60 seconds |
-| 32 | −0.118 ns | +0.006 ns | 581 failing setup endpoints, no deployable bitstream |
+The [Vitis 2024.2 build of `ad7bc8d`](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7984382022)
+used one 16-channel CU, 256 KiB of SRAM, a 200 MHz kernel and XRT counters.
+`MacLoop` achieved II=1. Routed setup and hold slack were +0.021 ns and
++0.007 ns. The design used 79,748 LUTs, 116,414 FFs, 83 BRAM36, 32 URAM
+and 363 DSPs. See the [build settings](workflow.md#retry-timing-closure).
 
-The 16-channel CU reached START on both the tiled 200-command program and
-the untiled 76-command program. The launch error followed the wait and
-abort. The verified PR #17 image subsequently ran both control frames.
-Keep that image active during RTL investigation. Neither width has a
-valid FPS result.
+The sample and its inverse matched all three raw heads and decoded outputs
+on each schedule. Host timings cover 50 frames after three warmups on the
+same bitstream, including input synchronization and dense output readback.
 
-The 32-channel implementation missed setup on 367 fixed 300 MHz AXI
-endpoints and 214 NPU endpoints. The worst paths involve the AXI
-downsizer and the SRAM enable respectively. Lowering the NPU clock
-alone leaves the AXI constraint unchanged.
+| Schedule | Commands | FPS | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 64 rows | 200 | 4.237 | 235.502 | 237.953 |
+| Untiled | 76 | 4.299 | 232.589 | 232.824 |
+| 64 rows, repeat | 200 | 4.247 | 235.396 | 235.690 |
+
+Use host elapsed times for latency. XRT's CU clock calibration differed
+from the host wait times on this board. The 32-channel configuration is
+experimental. Its [earlier build missed setup timing](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387).
 
 ## Run without Xilinx tools
 
@@ -51,15 +51,9 @@ Run `make mac-profile` locally for [stage counts and the CPU baseline](mac.md#co
 The native stream substitute checks for missing or extra packets. Its
 queues are unbounded because C simulation runs stages sequentially.
 
-The original RTL run reached 0 of 4 completed transactions at simulation
-time `128000` before the 45-minute wall limit. A partial waveform was
-retained. There was no explicit deadlock report. The first case used
-a DDR-only 1×1 convolution, bypassing the SRAM commit. The board probes
-start with a 6×6 convolution and the timeout does not identify the stalled
-command. The revised [kernel](mac.md#what-overlaps) ends the dataflow
-region at the staging RAM. It commits each batch to DDR or SRAM only
-after all input reads finish. This removes the concurrent arena reader
-and writer. The change awaits RTL and board validation.
+The [DDR-only RTL check](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7980798618)
+verified 6,435 output words in 23,507 cycles at 16 channels and 23,489
+cycles at 32 channels with `COSIM_CASE=original`.
 
 Start on the Vitis host with one 16-channel DDR convolution. No board or
 place-and-route job is needed. Use the repository root with the Vitis
@@ -69,12 +63,9 @@ environment loaded.
 make hls-cosim MAC_CHANNELS=16 COSIM_CASE=minimal
 ```
 
-The [script](../scripts/vitis/cosim.tcl) uses absolute source paths so that
-the generated C simulation makefile includes `Npu.cpp` after a directory
-change. Each run creates a new project under `build/` and prints its path.
-The [bench](../tests/npu/cosim.cpp) checks the status and every output byte.
-At 16 channels the minimal case has 32 input words, eight windows, four
-packets per result link and one commit of 64 staged words.
+Each [co-simulation](../scripts/vitis/cosim.tcl) creates a project under
+`build/` and prints its path. The [bench](../tests/npu/cosim.cpp) checks
+the status and every output byte.
 
 If the minimal case stalls, run `COSIM_CASE=copy` to check the control and
 memory path without convolution. If the minimal case passes, run
@@ -107,10 +98,8 @@ For blocked result writes, inspect `requantize` and the staging RAM.
 Check that `pipelineBatch` returns before `commitDDR` or `commitLocal`
 starts. For DDR, check write responses before the next batch begins.
 
-Finally run `make hls-cosim MAC_CHANNELS=16 COSIM_CASE=full` for the
-original four DDR and SRAM 1×1 and 3×3 transactions. This is still the
-default suite. Confirm RTL completion and correct outputs before another
-implementation or board run.
+`make hls-cosim` defaults to `COSIM_CASE=full`, four DDR and SRAM
+transactions covering 1×1 and 3×3 convolutions.
 
 ## Build and check on the KV260
 
@@ -137,13 +126,6 @@ above one. An unknown loop latency can result from a variable trip count.
 | `timing_summary.rpt`, `clocks.rpt` | Routed setup and hold slack and clock constraints |
 | `utilization.rpt`, `utilization_hierarchical.rpt`, `power.rpt` | Routed resource use, hierarchy and estimated power |
 | `compile.log`, `link.log`, `route.log` | Full output from each completed tool invocation |
-
-The two-CU design in PR #15 [used every CLB after placement](https://github.com/YutongZhuu/FLINT/pull/15#issuecomment-7936896890)
-and [failed placement with counters](https://github.com/YutongZhuu/FLINT/pull/15#issuecomment-7933055409).
-The [single-CU profile from PR #17](https://github.com/YutongZhuu/FLINT/pull/17#issuecomment-7971025526)
-used 62.24% of LUTs, 52.08% of BRAM tiles, 50% of URAM and 18.51% of DSPs.
-That 8-channel build closed timing with +0.012 ns setup and +0.010 ns hold
-slack. The small margins make routed timing a key check for the wider array.
 
 The default now puts all 16 output lanes on one frame. Check `FLINT_BUILD`
 for `cus=1` and `mac_channels=16`, then check that `MacLoop` achieves II=1,

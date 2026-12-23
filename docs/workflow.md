@@ -20,9 +20,9 @@ Values in `.env` take precedence over exported variables.
   `include/xrt/xrt_bo.h` (or `include/xrt/xrt/xrt_bo.h`) and
   `lib/libxrt_coreutil.so`. If it's a symlink, copy its target too.
 - **Vitis server** — Set `VITIS_SETTINGS`, `PLATFORM` and `DEVICE_TREE_REPO`
-  to absolute paths on the server for Vitis 2022.1's `settings64.sh`, the
-  [KV260 ispMipiRx_vcu_DP platform](https://github.com/Xilinx/kria-vitis-platforms/tree/xlnx_rel_v2022.1)
-  `.xpfm` and matching device-tree-xlnx checkout. The server also needs
+  to absolute paths on the server for `settings64.sh`, the KV260 platform
+  `.xpfm` and matching device-tree-xlnx checkout. The [validated build](npu-hardware.md#verified-kv260-configuration)
+  used Vitis 2024.2. The server also needs
   Vivado, XSCT, dtc, xclbinutil, bootgen, Python 3.6+ (standard library),
   `flock` and GNU coreutils.
 - **KV260** — Install the matching XRT runtime, `xmutil` and `xbutil`.
