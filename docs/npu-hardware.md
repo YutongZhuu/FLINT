@@ -209,7 +209,8 @@ Physical AXI traffic depends on burst packing and the memory controller.
 
 Try `make run-local COMPACT=1` or `make stream-local COMPACT=1`. Board
 runs need matching firmware. The verified #31 image rejects this option.
-Probe and benchmark always return dense heads.
+Use the default FPGA heads. `--arm-heads` removes the layers that perform
+compaction. Probe and benchmark return the original program outputs.
 
 The runner changes only the uploaded copy of the three terminal 1×1
 commands to `Detect` (opcode 9). All 60 convolutions stay on the FPGA.

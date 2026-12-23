@@ -114,6 +114,10 @@ def collect():
         common.extend(["--shape", settings["shape"]])
     if settings["copy"]:
         common.append("--copy")
+    arm_heads = settings.get("arm_heads", False)
+    if arm_heads:
+        common.append("--arm-heads")
+    boundary = "Arm projection inputs" if arm_heads else "dense heads"
     saved = [*common, "--rows", str(settings["rows"])]
     if settings["tile_mask"] is not None:
         saved.extend(["--tile-mask", str(settings["tile_mask"])])
@@ -130,8 +134,8 @@ def collect():
         f"firmware profile `{mode}` · XCLBIN `{firmware['xclbin_sha256'][:12]}`",
         f"Baseline `{shlex.join(saved)}`",
         "Health and probe passed. All decoded outputs matched the probe.",
-        f"Per frame · {plan.image.size:,} B in · {heads:,} B of heads · {kib} KiB SRAM budget",
-        "50 measured batches after 3 warmups. Latencies are per batch. DDR is modeled per frame.",
+        f"Per frame · {plan.image.size:,} B in · {heads:,} B of {boundary} · {kib} KiB SRAM budget",
+        "50 measured batches after 3 warmups. Timing ends at FPGA readback. DDR is modeled per frame.",
     ]
     table = [
         "| Run | CU | Frames | FPS | p50 ms | p95 ms | Commands | DDR MB | Useful MAC/byte |",
@@ -146,8 +150,11 @@ def collect():
         log = checked_log(folder)
         if (folder / "output.bin").read_bytes() != reference:
             raise ValueError(f"{label} output differs from the verified probe")
-        if not schedule and (folder / "program.flint").read_bytes() != program:
+        current = (folder / "program.flint").read_bytes()
+        if not schedule and current != program:
             raise ValueError(f"program changed during {label}")
+        if [b.shape for b in Program.decode(current).outputs] != [b.shape for b in plan.outputs]:
+            raise ValueError(f"FPGA output shapes changed during {label}")
         metrics = record(log, "FLINT_BENCHMARK")
         if [int(metrics[k]) for k in ("inflight", "runs", "warmup")] != [workers, frames, warmup]:
             raise ValueError(f"{label} settings changed. Check .env overrides.")

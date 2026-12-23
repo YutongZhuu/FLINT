@@ -31,9 +31,9 @@ class TestProfileSuite(unittest.TestCase):
         (self.folder / "program.flint").write_bytes(pack_fixture(program))
         (self.folder / "output.bin").write_bytes(b"verified")
         self.flags = ("--kib", "256", "--order", "chain", "--policy", "reuse", "--pin", "16",
-                      "--shape", "640x384", "--copy")
+                      "--shape", "640x384", "--copy", "--arm-heads")
         self.plan = {"schedule": dict(order="chain", policy="reuse", pin=16, copy=True,
-                                      shape="640x384", rows=64, tile_mask=1),
+                                      shape="640x384", rows=64, tile_mask=1, arm_heads=True),
                      "tiled": [["x", 2]],
                      "summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}
         (self.folder / "plan.json").write_text(json.dumps(self.plan))
@@ -92,6 +92,7 @@ class TestProfileSuite(unittest.TestCase):
         with patch.object(suite, "run", side_effect=self.run_board) as run:
             comment = suite.collect()
         run.assert_any_call("benchmark", *self.flags, "--rows", "0", ASYNC=0, RUNS=50, WARMUP=3)
+        self.assertIn("Arm projection inputs", comment)
         self.assertIn("--rows 64 --tile-mask 1`", comment)
         run.assert_any_call("profile", ASYNC=1, RUNS=12, WARMUP=1)
         self.assertIn("| Dual | 2 | 100 | 3.25 |", comment)
@@ -144,6 +145,18 @@ class TestProfileSuite(unittest.TestCase):
             return self.run_board(action, *args, **settings)
 
         with patch.object(suite, "run", side_effect=mismatch), self.assertRaisesRegex(ValueError, "differs"):
+            suite.collect()
+
+    def test_reject_changed_boundary(self):
+        def mismatch(action, *args, **settings):
+            folder = self.run_board(action, *args, **settings)
+            if args:
+                program = Program(256 * 1024, 8, Buffer(0, 1, 1, 4), (Buffer(4, 1, 2, 2),),
+                                  (Command(Op.COPY, 0, 4, 1, 1, 4),), b"")
+                (folder / "program.flint").write_bytes(pack_fixture(program))
+            return folder
+
+        with patch.object(suite, "run", side_effect=mismatch), self.assertRaisesRegex(ValueError, "output shapes"):
             suite.collect()
 
     def test_reports_require_matching_firmware(self):

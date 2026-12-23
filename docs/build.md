@@ -9,7 +9,7 @@ Rebuild after changing the host code or weights. The detector uses FLNT v1 firmw
 | --- | --- |
 | `program.flint` | Commands, I/O descriptors and packed model parameters |
 | `npu_runner` | Arm executable linked against the board's XRT version |
-| `detector.bin` | Calibrated RGB, probability and box-size tables plus labels |
+| `detector.bin` | RGB, probability and box-size tables, labels and optional Arm projections |
 | `quantize.onnx`, `decode.onnx`, `reference.onnx` | Independent dense verification on the Mac |
 | `commands.txt`, `plan.json`, `traffic.csv` | Instruction listing, placement and logical requests |
 
@@ -25,9 +25,10 @@ Calibration samples 16 images without labels and needs no firmware build.
 
 `make run IMAGE=photo.jpg` unpacks the image to original RGB pixels on the
 Mac. On the KV260, the [Arm detector](../driver/Detector.cpp) letterboxes
-to 640×640 by default, quantizes to INT8 and launches CU 1. The FPGA writes three
-dense heads. The CPU scans 25,200 objectness scores in the synchronized
-XRT buffer and skips candidates whose best possible score is below 0.25.
+to 640×640 unless a fixed size is selected, quantizes to INT8 and launches CU 1.
+By default the FPGA writes three dense heads. At 640×640 the CPU scans
+25,200 objectness scores in the synchronized XRT buffer and skips
+candidates whose best possible score is below 0.25.
 It applies class-wise NMS at IoU 0.45 and returns boxes in original pixels.
 Equal scores within a class favor the later anchor in model order.
 
@@ -50,6 +51,26 @@ and CU count from `build-info`. For a 256 KiB, single-CU image, run
 Both Make targets save the program, reports and `run.log` in the printed
 `build/run.*/` directory. The log includes stage timings and detections.
 
+### Conditional detection on the Arm CPU
+
+`make run-local SIM_ARGS='--arm-heads'` moves the last three 1×1 convolutions
+to the host. At 640×640 the FPGA returns 716,800 bytes of features in place of
+2,142,000 head bytes. The CPU computes objectness first and evaluates
+classes only where a detection is possible. It computes box coordinates
+only for scores above or equal to the threshold.
+
+Use the same flag with `make run`, `make stream` or `make probe`. The probe
+checks the features and independently reconstructs all predictions with
+ONNX Runtime. For direct board use, build with `make build SIM_ARGS='--arm-heads'`
+and keep its program and detector tables together. No firmware change is needed.
+`make profile-suite` keeps the compiled projection mode when varying tile height.
+Its timings end at FPGA readback. Use `make stream` to include CPU detection.
+
+The CPU reads the whole feature tensor. In a [30-frame KV260 replay](https://github.com/YutongZhuu/FLINT/pull/36#issuecomment-8002630245)
+with `--order chain --policy reuse`, ordered throughput rose from 5.981 to
+6.267 FPS and CPU decode grew from 3.879 to 9.621 ms. That run used the
+earlier model at `2569961` and the 200 MHz firmware. Dense heads remain the default.
+
 ## Replay RGB frames
 
 ```sh
@@ -60,8 +81,8 @@ make stream RUNS=30 PERIOD_MS=0
 
 The runner uploads the program once and warms CU 1. It replays the same
 inputs serially and then overlaps preparation and decoding with inference
-using two alternating XRT arenas. Both paths synchronize all three dense
-heads. Each delivered result must match the serial labels, scores and boxes
+using two alternating XRT arenas. Both paths synchronize all three output
+tensors. Each delivered result must match the serial labels, scores and boxes
 exactly. The stream log includes source indices, frame IDs and all drops.
 
 `FRAMES` selects a directory in filename order. By default each image runs

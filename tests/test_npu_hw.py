@@ -374,14 +374,15 @@ class TestHardware(unittest.TestCase):
         from scripts.npu.__main__ import load_model
 
         photo = Path("samples/bus.jpg")
-        for width, height in [(640, 384), (512, 640)]:
+        for width, height, arm in [(640, 384, False), (512, 640, False), (384, 640, True)]:
             shape = f"{width}x{height}"
-            with self.subTest(shape=shape), TemporaryDirectory() as tmp:
+            with self.subTest(shape=shape, arm=arm), TemporaryDirectory() as tmp:
                 folder = Path(tmp)
-                model, graph = load_model("models/yolov5n-int8.onnx", shape)
+                model, graph = load_model("models/yolov5n-int8.onnx", shape, arm_heads=arm)
                 plan = compile_graph(graph, 256)
                 self.assertEqual(graph.shape, (3, height, width))
-                self.assertEqual(plan.useful_macs, self.normal_macs * width * height // (640 * 640))
+                moved = 255 * sum(b.size for b in plan.program.outputs) if arm else 0
+                self.assertEqual(plan.useful_macs + moved, self.normal_macs * width * height // (640 * 640))
                 host.export(model, graph, folder)
                 (folder / "program.flint").write_bytes(plan.data)
                 host.prepare(folder, folder, photo, probe=True)
@@ -463,6 +464,69 @@ class TestHardware(unittest.TestCase):
                     boxes[:, 1::2] = np.clip((boxes[:, 1::2] - top) / scale, 0, h)
                     actual = np.frombuffer(data[self.image.size:], np.float32).reshape(-1, 6)
                     np.testing.assert_array_equal(actual, np.column_stack((labels, scores, boxes)))
+
+    def test_arm_heads(self):
+        graph = import_model(self.model, arm_heads=True)
+        plan = compile_graph(graph, 256, 64, order="chain", pin=16)
+        self.assertEqual([b.c for b in plan.program.outputs], [64, 128, 256])
+        self.assertEqual(graph.dense_outputs, self.graph.outputs)
+        layers = [c for c in self.normal.commands if c.op == Op.CONV and c.m == 255]
+        self.assertEqual(graph.projections, b"".join(
+            self.normal.constants[c.params:c.params + c.constant_bytes(self.normal.constants)]
+            for c in layers))
+        image, features, decoded = Reference(self.model, graph).check(plan.data, self.source)
+        np.testing.assert_array_equal(decoded, self.decoded)
+        self.engines[256].check(plan.program, image, features, binary=plan.data)
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            host.export(self.model, graph, folder)
+            tables = folder / "detector.bin"
+            dense = folder / "dense.bin"
+            dense.write_bytes(tables.read_bytes()[:-len(graph.projections)])
+            frame = folder / "sample.ppm"
+            with Image.open("samples/bus.jpg") as sample:
+                sample.save(frame)
+
+            def compare(heads, inputs, threshold):
+                expected = subprocess.check_output([BUILD / "detector", dense, frame, threshold],
+                                                   input=b"".join(x.tobytes() for x in heads))
+                actual = subprocess.check_output([BUILD / "detector", tables, frame, threshold, "--arm-heads"],
+                                                 input=b"".join(x.tobytes() for x in inputs))
+                self.assertEqual(actual, expected)
+                return actual
+
+            for threshold in (".01", ".25", ".50", "1"):
+                compare(self.heads, features, threshold)
+
+            # Halfway coordinates, biases beyond int32 after accumulation,
+            # and a finite scale whose product overflows binary32.
+            inputs, heads, records = [], [], []
+            for cmd, scale in zip(layers, (.5, 1.5, np.finfo(np.float32).max)):
+                x = np.full((cmd.c, cmd.h, cmd.w), -128, np.int8)
+                x[0, cmd.h // 2, cmd.w // 2] = x[0, -1, -1] = 19
+                weights = np.ones((255, cmd.c), np.int8)
+                weights[:7, 0] = 2
+                weights[4, 0] = 127
+                bias = np.full(255, -(2**31), np.int32)
+                bias[:6] = [-5, -3, 3, 5, 0, 2**31 - 1]
+                params = CONV_PARAMS.pack(17, 1, 7, 0, scale) + weights.tobytes() + bias.tobytes()
+                records.append(params)
+                inputs.append(x)
+                with np.errstate(over="ignore"):
+                    heads.append(machine.conv(replace(cmd, params=0), x, params))
+            tables.write_bytes(dense.read_bytes() + b"".join(records))
+            self.assertGreater(len(compare(heads, inputs, ".25")), self.image.size)
+
+            program = folder / "program.flint"
+            for data, args, error in [
+                    (plan.data, [dense], "truncated detection projection"),
+                    (self.normal_bytes, [tables], "disagree with program outputs"),
+                    (plan.data, [tables, "--compact"], "compact output requires FPGA")]:
+                program.write_bytes(data)
+                failed = subprocess.run([BUILD / "runner", "mock.xclbin", program, frame, "256", "1",
+                                         "run", *args], capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(error, failed.stderr)
 
     def test_stream(self):
         from scripts.yolo.preprocess_yolo import frames
