@@ -15,7 +15,7 @@ import onnx
 
 from native_engine import Engine, pack_fixture
 from scripts.npu import machine
-from scripts.npu.isa import ADD_PARAMS, COMMAND, SRAM, Buffer, Command, Op, Program
+from scripts.npu.isa import ADD_PARAMS, COMMAND, CONV_PARAMS, SRAM, Buffer, Command, Op, Program
 from scripts.npu.compiler import COMPILER, compile_graph, import_model
 from scripts.npu.reference import Reference
 
@@ -90,6 +90,30 @@ class TestMachine(unittest.TestCase):
         for commands in (p.commands[1:], p.commands[:2]):
             with self.assertRaisesRegex(ValueError, "read before write"):
                 machine.run(pack_fixture(replace(p, commands=commands)), self.image)
+
+    def test_device_limits(self):
+        p = self.program
+        outputs = tuple(Buffer(16 + 4 * i, 1, 1, 4) for i in range(17))
+        replace(p, ddr=128, outputs=outputs[:16]).check()
+        for bad in (replace(p, sram=9), replace(p, ddr=33), replace(p, constants=b"x"),
+                    replace(p, ddr=128, outputs=outputs)):
+            with self.assertRaisesRegex(ValueError, "program dimensions"):
+                bad.check()
+
+        dst = 1 << 19
+        params = CONV_PARAMS.pack(0, 0, 0, 0, 1) + bytes(1200)
+        point = Command(Op.CONV, 0, dst, 4, 1, 4, m=4, oh=1, ow=4, k=1, stride=1)
+        spatial = replace(point, c=128, h=3, w=80, m=1, ow=80, k=3, left=1)
+        stem = replace(point, h=6, w=680, m=1, ow=340, k=6, left=2, stride=2)
+        for valid in (point, spatial, stem):
+            valid.check(0, 2 * dst, params)
+        for cmd in (replace(point, c=1), replace(point, w=32768, ow=32768),
+                    replace(spatial, w=84, ow=84), replace(stem, w=688, ow=344),
+                    Command(Op.MAXPOOL, 0, dst, 1, 2, 6), Command(Op.RESIZE, 0, dst, 1, 1, 1028),
+                    Command(Op.COPY, 0, dst, 65536, 1, 4),
+                    Command(Op.COPY, 0, dst, 2, 1, 3, pitch=4, b=4)):
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                cmd.check(0, 2 * dst, params)
 
     def test_add_codes(self):
         x, y = np.meshgrid(np.arange(-128, 128, dtype=np.int8),

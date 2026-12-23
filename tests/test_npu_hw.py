@@ -16,7 +16,7 @@ from native_engine import BUILD, Engine, pack_fixture
 from scripts.npu import host, machine
 from scripts.npu.isa import CONV_PARAMS, SRAM, Buffer, Command, Op, Program
 from scripts.npu.compiler import compile_graph, import_model
-from scripts.npu.pipeline import work
+from scripts.npu.pipeline import layer_work, work
 from scripts.npu.reference import Reference
 from scripts.yolo.postprocess_yolo import detections
 from scripts.yolo.preprocess_yolo import geometry, letterbox
@@ -85,6 +85,9 @@ class TestHardware(unittest.TestCase):
                     expected = sum(((cmd.m + channels - 1) // channels) * (cmd.oh * cmd.ow // 4)
                                    * (cmd.c * cmd.k * cmd.k // 4) for cmd in convs)
                     model = work(convs, channels)
+                    layers = layer_work(plan, channels)
+                    self.assertEqual(len(layers), 60)
+                    self.assertEqual(sum(layer["floor"] for layer in layers.values()), model["floor"])
                     self.assertEqual(model["issues"], expected)
                     self.assertEqual(model["stripes"], engine.stripes.value)
                     self.assertEqual(model["bubbles"], engine.bubbles.value)
@@ -110,13 +113,12 @@ class TestHardware(unittest.TestCase):
             self.assertEqual(self.widths[16].iterations.value * 2, narrow.iterations.value)
 
     def test_pipeline_model(self):
-        # One batch is limited by pointwise inputs, the other by draining
-        # 33 channels. Both commits happen outside the pipeline.
+        # Four words per channel. The first final sums arrive with the
+        # last input channel, then each group is received and requantized.
         point = Command(Op.CONV, 0, 1024, 64, 1, 16, m=16, oh=1, ow=16, k=1, stride=1)
         drain = replace(point, c=4, m=33)
         counts = work([point, drain], 16)
-        self.assertEqual(counts["floor"], (64 + 16) * 4 + (33 + 3 + 33) * 4)
-        self.assertEqual(counts["old_starts"], 17)
+        self.assertEqual(counts["floor"], (63 + 1 + 16 + 16) * 4 + (3 + 3 + 33 + 33) * 4)
         self.assertEqual(counts["stripes"], 2)
         # One DDR run per channel covers four stripes. Only the last
         # three need to be replayed from the line banks.
@@ -124,10 +126,15 @@ class TestHardware(unittest.TestCase):
         counts = work([wide], 16)
         self.assertEqual(counts["point_reads"], 16)
         self.assertEqual(counts["prepare"], 64 * 16 + 3 * 16 * 4)
-        self.assertEqual(work([replace(wide, a=SRAM)], 16)["prepare"], 64 * 16)
+        # Draining four stripes starts at channel 15 of the first run.
+        self.assertEqual(counts["floor"], 15 * 64 + 64 * (17 + 16))
+        local = work([replace(wide, a=SRAM)], 16)
+        self.assertEqual(local["prepare"], 64 * 16)
+        self.assertEqual(local["floor"], 15 * 16 + 64 * (17 + 16))
         spatial = replace(point, c=16, k=3, left=1, top=1)
         counts = work([spatial], 16)
-        self.assertEqual(counts["floor"], 16 * 4 + 4 * 9 * 4 + 16 * 4)
+        # Row fill, 35 reductions before the final one, drain and commit.
+        self.assertEqual(counts["floor"], (16 + 35 + 17 + 16) * 4)
         self.assertEqual(counts["issues"], 4 * 9 * 4)
 
         # The first batch is drain-limited. The last word reuses the same
@@ -137,7 +144,8 @@ class TestHardware(unittest.TestCase):
             counts = work([replace(tail, dst=dst)], 16)
             self.assertEqual(counts["batches"], 2)
             self.assertEqual(counts["loads"], 1028)
-            self.assertEqual(counts["floor"], 256 * 17 + 4 * 9 + 257 * 16)
+            # Each batch needs eight reductions before it can drain.
+            self.assertEqual(counts["floor"], 1028 + 8 * (16 + 4) + 257 * (17 + 16))
 
     def test_output_batches(self):
         # Fill every staging pitch, then force a one-word tail. Check the
