@@ -76,11 +76,13 @@ class TestHardware(unittest.TestCase):
                     self.assertEqual(engine.stages[2:], [model["stores"], model["ddr_commits"],
                                                          model["sram_commits"]])
                     self.assertEqual(engine.batches.value, model["batches"])
+                    self.assertEqual(engine.point_reads.value, model["point_reads"])
                     self.assertEqual(engine.stages[:], narrow.stages[:])
                     self.assertEqual(engine.words[:], narrow.words[:])
                     self.assertEqual(engine.beats[:], narrow.beats[:])
                     if rows == 0:
                         self.assertEqual(engine.stages[:2], [4761600, 3027200])
+                        self.assertEqual(engine.point_reads.value, 56608)
             self.assertEqual(self.widths[16].iterations.value * 2, narrow.iterations.value)
 
     def test_pipeline_model(self):
@@ -92,6 +94,13 @@ class TestHardware(unittest.TestCase):
         self.assertEqual(counts["floor"], (64 + 16) * 4 + (33 + 3 + 33) * 4)
         self.assertEqual(counts["old_starts"], 17)
         self.assertEqual(counts["stripes"], 2)
+        # One DDR run per channel covers four stripes. Only the last
+        # three need to be replayed from the line banks.
+        wide = replace(point, c=16, w=256, ow=256, dst=4096)
+        counts = work([wide], 16)
+        self.assertEqual(counts["point_reads"], 16)
+        self.assertEqual(counts["prepare"], 64 * 16 + 3 * 16 * 4)
+        self.assertEqual(work([replace(wide, a=SRAM)], 16)["prepare"], 64 * 16)
         spatial = replace(point, c=16, k=3, left=1, top=1)
         counts = work([spatial], 16)
         self.assertEqual(counts["floor"], 16 * 4 + 4 * 9 * 4 + 16 * 4)
@@ -111,6 +120,9 @@ class TestHardware(unittest.TestCase):
         # rolling rows across batches, a second filter block, and pinned data.
         rng = np.random.default_rng(207)
         for k, stride, c, h, w, m, pad in ((1, 1, 8, 1, 68, 257, 0),
+                                           (1, 1, 128, 1, 500, 64, 0),
+                                           (1, 1, 256, 1, 388, 64, 0),
+                                           (1, 1, 512, 1, 124, 255, 0),
                                            (3, 1, 4, 3, 68, 257, 1),
                                            (3, 1, 4, 3, 132, 128, 1),
                                            (3, 1, 4, 3, 260, 64, 1),
@@ -139,7 +151,9 @@ class TestHardware(unittest.TestCase):
                         self.assertEqual(engine.batches.value, (3 if m == 257 else 2) * oh)
                         self.assertEqual(engine.stages[0], image.nbytes * conv.passes // 4)
                         self.assertEqual(engine.stages[2:], [words, 0, words] if dst else [words, words, 0])
-                        self.assertEqual(engine.batches.value, work([op], channels)["batches"])
+                        counts = work([op], channels)
+                        self.assertEqual(engine.batches.value, counts["batches"])
+                        self.assertEqual(engine.point_reads.value, counts["point_reads"])
 
     def test_pin_lifetime(self):
         e, p = self.engines[256], self.pinned
