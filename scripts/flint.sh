@@ -72,7 +72,7 @@ FLINT_SETUP"
     exec ssh -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
       -- "$KV260_HOST" 'timeout -k 3s 30s python3 -u -' < scripts/kv260/health.py
     ;;
-  run-local|build) ;;
+  run-local|stream-local|build) ;;
   hls-build|hls-relink)
     [[ ${SRAM_KIB:-256} =~ ^(256|512)$ && ${CUS:-1} =~ ^[12]$ ]] ||
       fail 2 "Use SRAM_KIB=256 or 512 and CUS=1 or 2."
@@ -89,7 +89,7 @@ FLINT_SETUP"
     [[ $strategy =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || fail 2 "Invalid Vivado implementation strategy."
     ;;
   hls-logs|hls-fetch) require VITIS_HOST ;;
-  hls-deploy|probe|run|benchmark|profile) require KV260_HOST ;;
+  hls-deploy|probe|run|stream|benchmark|profile) require KV260_HOST ;;
   *) fail 2 "Unknown action. See make help." ;;
 esac
 
@@ -205,11 +205,19 @@ case "$action" in
     mv "$tmp/runtime" build/kv260
     echo "FLINT_OUTPUT stage=build path=build/kv260"
     ;;
-  run-local|probe|run|benchmark|profile)
+  run-local|stream-local|probe|run|stream|benchmark|profile)
     [[ ${CPU:-0} == 0 ]] || fail 2 "Use make run-local for native inference."
     warmup=${WARMUP:-1}
     runs=${RUNS:-10}
     workers=1
+    source_count=0
+    period=0
+    mode=${action%-local}
+    if [[ $mode == stream ]]; then
+      period=${PERIOD_MS:-200}
+      [[ $period =~ ^(0|[1-9][0-9]{0,3})$ && $runs =~ ^[1-9][0-9]{0,5}$ ]] ||
+        fail 2 "Use PERIOD_MS=0..9999 and RUNS=1..999999."
+    fi
     if [[ $action == benchmark || $action == profile ]]; then
       [[ $warmup =~ ^[0-9]{1,6}$ && $runs =~ ^[1-9][0-9]{0,5}$ && ${ASYNC:-0} =~ ^[01]$ ]] ||
         fail 2 "Use WARMUP=0..999999, RUNS=1..999999 and ASYNC=0 or 1."
@@ -219,11 +227,11 @@ case "$action" in
       fi
     fi
     bundle=$PWD/build/kv260
-    if [[ $action != run-local && ! -x $bundle/npu_runner ]]; then
+    if [[ $action != *-local && ! -x $bundle/npu_runner ]]; then
       fail 2 "Run make build to compile the program and Arm runner."
     fi
     # An explicit schedule overrides the compiled program just for this run.
-    if [[ $action == run-local || $# -gt 0 ]]; then
+    if [[ $action == *-local || $# -gt 0 ]]; then
       bundle="$tmp/program"
       compile_bundle "$bundle" "$@"
     fi
@@ -232,22 +240,31 @@ case "$action" in
     cp "$bundle"/{program.flint,commands.txt,plan.json,traffic.csv} "$result/"
     image=${IMAGE:-samples/bus.jpg}
     options=()
-    if [[ $action == run || $action == run-local ]]; then
+    if [[ $mode == run || $mode == stream ]]; then
       [[ -s $bundle/detector.bin ]] || fail 2 "Run make build to refresh the Arm detector."
-      .venv/bin/python scripts/yolo/preprocess_yolo.py --ppm "$image" "$tmp/input.ppm"
-      inputs=(-C "$tmp" input.ppm -C "$bundle" detector.bin)
+      if [[ $mode == stream ]]; then
+        input=frames
+        source_count=$(.venv/bin/python scripts/yolo/preprocess_yolo.py --frames "${RUNS:-999999}" "${FRAMES:-$image}" "$tmp/$input")
+        if [[ -n ${FRAMES:-} && -z ${RUNS:-} ]]; then runs=$source_count; fi
+        options=("$source_count" "$runs" "$period")
+      else
+        input=input.ppm
+        .venv/bin/python scripts/yolo/preprocess_yolo.py --ppm "$image" "$tmp/$input"
+      fi
+      inputs=(-C "$tmp" "$input" -C "$bundle" detector.bin)
     else
       .venv/bin/python scripts/yolo/preprocess_yolo.py "$image" "$result/input.bin"
       if [[ $action == probe ]]; then options+=(--probe); fi
       .venv/bin/python -m scripts.npu.host prepare "$bundle" "$result" ${options[@]+"${options[@]}"}
       inputs=(images.i8)
     fi
-    if [[ $action == run-local ]]; then
+    if [[ $action == *-local ]]; then
       runner=$PWD/build/npu/runner
-      "$runner" native "$result/program.flint" "$tmp/input.ppm" 512 1 run "$bundle/detector.bin" 2>&1 |
+      "$runner" native "$result/program.flint" "$tmp/$input" 512 1 "$mode" "$bundle/detector.bin" \
+        ${options[@]+"${options[@]}"} 2>&1 |
         tee "$result/run.log" | sed '/^FLINT_DETECTION/d' >&2
     else
-      printf '%s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" > "$tmp/request"
+      printf '%s %s %s %s %s %s\n' "$action" "$warmup" "$runs" "$workers" "$source_count" "$period" > "$tmp/request"
       tar -czf - -C scripts/kv260 run.sh xrt-host-profile.ini xrt-counters.ini xrt-profile.ini \
         -C "$PWD/build/kv260" npu_runner -C "$result" program.flint "${inputs[@]}" -C "$tmp" request |
         ssh -- "$KV260_HOST" 'set -e
@@ -257,7 +274,12 @@ case "$action" in
           tar -xzf -
           bash run.sh' | tar -xzf - -C "$result"
     fi
-    if [[ $action == run || $action == run-local ]]; then
+    if [[ $mode == stream ]]; then
+      grep -qx "FLINT_VERIFY stage=stream status=pass frames=$runs sources=$source_count" "$result/run.log" ||
+        fail 1 "Missing verified stream results."
+      exit 0
+    fi
+    if [[ $mode == run ]]; then
       grep -q '^FLINT_DETECTIONS count=' "$result/run.log" || fail 1 "Missing detector results."
       grep '^FLINT_DETECTION' "$result/run.log"
       exit 0
