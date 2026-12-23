@@ -169,7 +169,7 @@ class TestYOLO(unittest.TestCase):
             self.assertNotIn('"flint.', physical)
             self.assertEqual(physical.count('"flint_isa.'), 1 + len(plan.program.commands))
             for name in ("flint.mlir", "flint_isa.mlir"):
-                subprocess.check_output([COMPILER, out / name, "--out", out])
+                subprocess.check_output([COMPILER, out / name, "--rows", "64", "--out", out])
                 self.assertEqual((out / "program.flint").read_bytes(), plan.data)
             # Changing the physical source address must be caught by the assembler.
             bad = out / "invalid.mlir"
@@ -260,7 +260,12 @@ module {
             # Disassembly is a data stream and must remain free of log records.
             listing = subprocess.check_output([*cli, "disasm", out / "program.flint"], text=True)
             self.assertEqual(len(listing.splitlines()), stats["commands"])
-            self.assertTrue(listing.startswith("0000 LOAD"))
+            self.assertTrue(listing.startswith("0000 CONV"))
+            self.assertEqual(records["FLINT_PLAN"]["rows"], "0")
+            self.assertEqual(stats["pairs"], 0)
+            self.assertEqual(stats["commands"], 76)
+            subprocess.check_output([COMPILER, "models/yolov5n-int8.onnx", "--out", out / "native"])
+            self.assertEqual((out / "native/program.flint").read_bytes(), (out / "program.flint").read_bytes())
 
     def test_native_tiled(self):
         plan = compile_graph(self.graph, 256, 64)

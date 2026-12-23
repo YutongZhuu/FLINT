@@ -104,10 +104,29 @@ def collect():
     plan = Program.decode(program)
     kib = plan.sram // 1024
     heads = sum(buf.size for buf in plan.outputs)
+    baseline = json.loads((probe / "plan.json").read_text())
+    settings = baseline.get("schedule")
+    if not settings:
+        raise ValueError("Missing schedule in plan.json. Run make build before profiling.")
+    common = ["--kib", str(kib), "--order", settings["order"], "--policy", settings["policy"],
+              "--pin", str(settings["pin"])]
+    if settings["copy"]:
+        common.append("--copy")
+    saved = [*common, "--rows", str(settings["rows"])]
+    if settings["tile_mask"] is not None:
+        saved.extend(["--tile-mask", str(settings["tile_mask"])])
+    # Compare the saved program with unmasked alternative tile limits.
+    rows = settings["rows"] if baseline["tiled"] else 0
+    controls = [r for r in (0, 64, 32) if r != rows][:2]
+
+    def label(limit):
+        return f"{limit}-row tiles" if limit else "Untiled"
+
     report = [
         "## FLINT · KV260 profile",
         f"Commit `{revision}` · {cus} CU · {firmware['sram_kib']} KiB/CU · "
         f"firmware profile `{mode}` · XCLBIN `{firmware['xclbin_sha256'][:12]}`",
+        f"Baseline `{shlex.join(saved)}`",
         "Health and probe passed. All decoded outputs matched the probe.",
         f"Per frame · {plan.image.size:,} B in · {heads:,} B of heads · {kib} KiB SRAM budget",
         "50 measured batches after 3 warmups. Latencies are per batch. DDR is modeled per frame.",
@@ -140,7 +159,7 @@ def collect():
                          f"{stats['useful_mac_per_byte']:.3f} |")
 
     measure("Baseline", "benchmark", 1, 50, 3)
-    measure("Untiled", "benchmark", 1, 50, 3, "--kib", str(kib), "--rows", "0")
+    measure(label(controls[0]), "benchmark", 1, 50, 3, *common, "--rows", str(controls[0]))
     if cus == 2:
         measure("Dual", "benchmark", 2, 50, 3)
     measure("Repeat", "benchmark", 1, 50, 3)
@@ -152,8 +171,8 @@ def collect():
         measure("Baseline", "profile", workers, batches, warmup)
     if mode in ("1", "counters"):
         # Compare program-port reads on one CU with the same firmware.
-        for label, rows in (("Untiled", "0"), ("32-row tiles", "32")):
-            measure(label, "profile", 1, batches, warmup, "--kib", str(kib), "--rows", rows)
+        for limit in controls:
+            measure(label(limit), "profile", 1, batches, warmup, *common, "--rows", str(limit))
     report.append(build_summary(firmware["xclbin_sha256"]))
     return "\n\n".join(report) + "\n"
 
