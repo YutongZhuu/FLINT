@@ -115,6 +115,30 @@ class TestMachine(unittest.TestCase):
             with self.subTest(cmd=cmd), self.assertRaises(ValueError):
                 cmd.check(0, 2 * dst, params)
 
+    def test_sram_fragmentation(self):
+        # The second 200-byte tensor stays live across an 800-byte resize.
+        # Against the high edge they fit in 1 KiB. With 2 KiB first fit ties.
+        small, large = "tensor<1x10x20xi8>", "tensor<1x20x40xi8>"
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "fork.mlir"
+            path.write_text(f"""
+module {{
+  %0 = "flint.input"() <{{tensor = "x"}}> : () -> {small}
+  %1 = "flint.maxpool"(%0) <{{tensor = "a"}}> : ({small}) -> {small}
+  %2 = "flint.maxpool"(%1) <{{tensor = "b"}}> : ({small}) -> {small}
+  %3 = "flint.resize"(%2) <{{tensor = "c"}}> : ({small}) -> {large}
+  %4 = "flint.maxpool"(%2) <{{tensor = "d"}}> : ({small}) -> {small}
+  %5 = "flint.maxpool"(%3) <{{tensor = "e"}}> : ({large}) -> {large}
+  "flint.output"(%4, %5) : ({small}, {large}) -> ()
+}}
+""")
+            for kib, offset in [(1, 824), (2, 200)]:
+                subprocess.check_output([COMPILER, path, "--kib", str(kib), "--out", folder])
+                program = Program.decode((path.parent / "program.flint").read_bytes())
+                self.assertEqual(program.commands[1].dst, SRAM + offset)
+                stats = machine.measure(program)
+                self.assertEqual(stats["spill_read"] + stats["spill_write"], 0)
+
     def test_identity_chain(self):
         # Keep the input and output distinct. Two middle identities may share
         # storage even when an earlier value feeds another branch.
