@@ -29,7 +29,7 @@ logical memory requests. No board is required.
 | `program.flint` | All instructions, constants and memory requirements |
 | `commands.txt` | Disassembly with originating graph values |
 | `plan.json` | Allocations, inclusive layer lifetimes, channel slices, tiled pairs and totals |
-| `traffic.csv` | Per-command MACs and byte counts |
+| `traffic.csv` | Per-command MACs, byte counts and estimated activation read requests |
 | `image.i8`, `head0.i8` to `head2.i8`, `output.bin` | Quantized input, simulated outputs and host-decoded FP32 detections |
 | `sweep.csv` | One row per schedule from `make sim-sweep` |
 
@@ -86,6 +86,14 @@ are the intermediate activation portions of DDR reads and writes. The
 totals exclude CPU processing, the program upload, padding to bus bursts,
 controller latency and contention. They cannot predict clock rate, FPS,
 or whether a configuration fits after routing.
+
+`gmem1_reads` estimates DDR activation read requests per frame on the
+16-channel kernel. It splits contiguous runs at 64 words and 4 KiB page
+boundaries and accounts for the conditional single-word pool reads.
+`make profile-suite` scales the estimate to the number of launches per CU
+for comparison with XRT. It matches the three [measured schedules](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
+with their original addresses. Moving buffers can change the count while
+leaving logical bytes unchanged.
 
 ## Lowering and scheduling
 
@@ -146,7 +154,7 @@ After `make build`, run `make tile-suite` on a free KV260. One SSH session
 times all 16 masks at 256 KiB with row limits of 64 and 8, then repeats
 in reverse order. Each trial uses CU 1 and verifies all raw heads against
 the same ONNX-checked sample. `tiles.csv` records each trial’s p50/p95,
-halo MACs, parameter bytes and mean contiguous tile DMA length in words.
+halo MACs, parameter bytes, `gmem1_reads` and mean tile DMA length in words.
 Physical AXI bursts can be shorter.
 
 The suite selects pairs that lower mean p50 at 64 rows and evaluates that
