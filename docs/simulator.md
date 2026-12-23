@@ -50,25 +50,22 @@ every schedule and check both the raw heads and the decoded output.
 
 Each frame uploads 1,228,800 image bytes and downloads 2,142,000 bytes
 across the three heads. The modeled **3,370,800 host bytes** exclude the
-one-time program upload. This boundary is the same across schedules. The runner
-also reads 16 bytes of status per frame. The previous per-layer
-implementation required 10,743,600 warm host bytes on the same graph.
+one-time program upload. The runner also reads 16 bytes of status per frame.
 
-The table reports **logical DDR requests** in decimal MB per frame for the
-new instruction stream. Each entry is the lowest traffic in the indicated
-search on the supplied INT8 model. Each worker has its own SRAM budget.
+The table reports the lowest **logical DDR traffic** in decimal MB per frame
+for the supplied INT8 model. Each worker has its own SRAM budget.
 The existing MAC weight, line and accumulator buffers are separate.
 
 | SRAM (KiB) | Whole tensors | With tiling allowed | Order | Placement | Row cap |
 | ---: | ---: | ---: | --- | --- | ---: |
-| 0 | 40.968 | 40.968 | graph | first | 0 |
-| 64 | 40.558 | 35.890 | chain | reuse | 16 |
-| 128 | 37.998 | 31.778 | graph | first | 32 |
+| 0 | 40.558 | 40.558 | graph | first | 0 |
+| 64 | 40.148 | 35.481 | chain | reuse | 16 |
+| 128 | 37.588 | 31.368 | graph | first | 32 |
 | 256 | 32.520 | 27.192 | chain | reuse | 64 |
-| 512 | 24.635 | 20.159 | chain | first | 32 |
-| 1,024 | 15.931 | 12.919 | chain | first | 16 |
+| 512 | 24.635 | 20.158 | chain | first | 32 |
+| 1,024 | 15.931 | 12.918 | chain | first | 16 |
 | 2,048 | 7.739 | 5.319 | chain | reuse | 64 |
-| 4,096 | 5.282 | 5.282 | graph | first | 0 |
+| 4,096 | 5.281 | 5.281 | graph | first | 0 |
 
 At 256 KiB, `--order chain --policy reuse` keeps the three max pools and
 the input to a four-pass convolution in SRAM. Untiled, the model uses
@@ -104,11 +101,9 @@ one or more `flint_isa.conv` instructions. Run
 `make simulate SIM_ARGS='--emit-mlir'` to inspect both modules.
 
 1. [ONNX import](../compiler/Import.cpp) and [SiLU fusion](../compiler/Dialects.cpp)
-   preserve the original convolution quantizer and 49 SiLU tables. Four
-   unary maps cover two requantizations and two calibrations of a shared
-   SiLU. Seven residual operations each fold in one more SiLU. All 57
-   activations therefore execute in the simulated stream. Pooling and
-   nearest resize use INT8.
+   preserve the original convolution quantizer and 49 SiLU tables. Three
+   maps cover one requantization and two calibrations of a shared SiLU.
+   Seven residuals each fold in one more SiLU, preserving all 57 activations.
 2. [Scheduling](../compiler/Lower.cpp) follows graph order or
    prioritizes a ready sole consumer (`--order chain`). At a fork, chain
    runs a pointwise map early so that its source can die before the
@@ -120,7 +115,9 @@ one or more `flint_isa.conv` instructions. Run
    values by estimated DDR read requests saved per SRAM byte per live
    layer. It counts input passes, up to 256 bytes per burst, row limits
    on spatial reads and single-word pool reads. Both policies use first
-   fit over closed live intervals.
+   fit over closed live intervals. When all 256 lookup entries preserve
+   their input, the planner shares eligible DDR storage or emits a transfer.
+   This keeps the four-pass convolution's input in SRAM at 256 KiB.
 4. `--rows N` caps the final output height of each tile. The default is
    zero because [untiled inference was faster on the KV260](npu-hardware.md#verified-kv260-configuration).
    For adjacent convolutions with a single-use DDR intermediate,
