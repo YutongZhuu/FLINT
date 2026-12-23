@@ -8,9 +8,9 @@ import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
-from scripts.kv260 import deploy, health
+from scripts.kv260 import camera, deploy, health
 
 
 def bundle(extra=None, corrupt=False):
@@ -111,6 +111,22 @@ class TestDeployment(unittest.TestCase):
 
 
 class TestWorkflow(unittest.TestCase):
+    def test_camera_boxes(self):
+        cv, frame = Mock(), object()
+        cv.imencode.return_value = True, b"P6\n1 1\n255\nabc"
+        runner = Mock(stdin=BytesIO(), stdout=BytesIO(
+            b"FLINT_DETECTIONS count=1\n"
+            b"FLINT_DETECTION class_id=9 label='traffic light' score=0.92 box_xyxy=1.1,2.7,5.0,8.1\n"
+            b"FLINT_DETECTIONS count=0\nFLINT_DETECTIONS count=1\n"))
+        self.assertIs(camera.detect(cv, runner, frame), frame)
+        cv.imencode.assert_called_once_with(".ppm", frame)
+        self.assertEqual(runner.stdin.getvalue(), cv.imencode.return_value[1])
+        camera.detect(cv, runner, object())
+        self.assertEqual(cv.rectangle.call_count, 1)
+        self.assertEqual(cv.rectangle.call_args.args[:3], (frame, (1, 3), (5, 8)))
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            camera.detect(cv, runner, object())
+
     def test_detector_bundle_survives_concurrent_build(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

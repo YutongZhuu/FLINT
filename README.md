@@ -47,6 +47,8 @@ schedule. That run used the earlier INT8 weights and measured prepared
 INT8 input through dense head readback.
 
 Complete the [one-time setup](docs/workflow.md#one-time-setup).
+For a camera and monitor attached to the board, run
+[`python3 camera.py`](docs/build.md#live-camera) from the KV260 desktop.
 Trusted board administrators can optionally run
 [`make hls-deploy-setup`](docs/workflow.md#optional-passwordless-firmware-deployment)
 to enable passwordless firmware deployment.

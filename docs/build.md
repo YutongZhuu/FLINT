@@ -10,6 +10,7 @@ Rebuild after changing the host code or weights. The detector uses FLNT v1 firmw
 | `program.flint` | Commands, I/O descriptors and packed model parameters |
 | `npu_runner` | Arm executable linked against the board's XRT version |
 | `detector.bin` | RGB, probability and box-size tables, labels and optional Arm projections |
+| `camera.py` | Live OpenCV window on the KV260 desktop |
 | `quantize.onnx`, `decode.onnx`, `reference.onnx` | Independent dense verification on the Mac |
 | `commands.txt`, `plan.json`, `traffic.csv` | Instruction listing, placement and logical requests |
 
@@ -51,6 +52,23 @@ and CU count from `build-info`. For a 256 KiB, single-CU image, run
 Both Make targets save the program, `run.log` and `detections.svg` in the
 printed `build/run.*/` directory. The Mac draws confidence labels and boxes
 over the original RGB pixels after the runner finishes.
+
+### Live camera
+
+Connect the camera and monitor to the KV260. After `make build`, copy
+`camera.py`, `npu_runner`, `program.flint` and `detector.bin` from
+`build/kv260/` into one directory on the board. With FLNT v1 firmware
+active, open a terminal in that directory on the KV260 desktop and run
+
+```sh
+sudo apt install python3-opencv
+python3 camera.py
+```
+
+Use `python3 camera.py 1` for the second camera. Press **Q** or **Esc**
+to exit. The runner loads the model once. Each window update shows boxes
+on the exact frame that produced them. Intermediate captures are skipped
+while the FPGA is busy. No frames are saved or sent over SSH.
 
 ### Compare CPU and FPGA detection
 
