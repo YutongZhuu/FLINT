@@ -17,11 +17,18 @@ Rebuild after changing the host code. The detector uses FLNT v1 firmware.
 
 `make run IMAGE=photo.jpg` unpacks the image to original RGB pixels on the
 Mac. On the KV260, the [Arm detector](../driver/Detector.cpp) letterboxes
-to 640×640, quantizes to INT8 and launches CU 1. The FPGA writes three
+to 640×640 by default, quantizes to INT8 and launches CU 1. The FPGA writes three
 dense heads. The CPU scans 25,200 objectness scores in the synchronized
 XRT buffer and skips candidates whose best possible score is below 0.25.
 It applies class-wise NMS at IoU 0.45 and returns boxes in original pixels.
 Equal scores within a class favor the later anchor in model order.
+
+For a 16:9 camera, try `make run-local IMAGE=frame.jpg SIM_ARGS='--shape 640x384'`.
+Use `make build SIM_ARGS='--shape 640x384'` to rebuild the program and Arm
+runner for that size on the same firmware. This removes 40% of the MACs
+and leaves 15,120 anchors. For 4:3 use `640x512`. Portrait equivalents are
+`384x640` and `512x640`. Choose one size per stream. A mismatched shape
+can shrink image detail, and even changing padding can affect detections.
 
 To run directly on the KV260, copy the first three files above and an
 8-bit RGB PPM (P6, LF header, no comments). Use the installed SRAM size
@@ -72,10 +79,10 @@ age from 819 ms (ordered) to 420 ms.
 `make probe` checks the image and its inverse against the simulator and
 ONNX Runtime. Probe, benchmark and profile runs retain `input.bin` (FP32),
 `images.i8`, `heads.i8` and `output.bin` (decoded FP32 predictions). The
-probe also saves `inverse.bin`. To compare the first frame again, substitute
-the printed run directory for `DIR`.
+probe also saves `inverse.bin`. For a probe of the saved build, substitute
+the printed run directory for `DIR` to check the first frame again.
 
 ```sh
-.venv/bin/python tests/compare_onnx_output.py models/yolov5n-int8.onnx \
+.venv/bin/python tests/compare_onnx_output.py build/kv260/reference.onnx \
   DIR/input.bin DIR/output.bin --max-abs 0 --min-detection-iou 0.999
 ```

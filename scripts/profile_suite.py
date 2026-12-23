@@ -110,6 +110,8 @@ def collect():
         raise ValueError("Missing schedule in plan.json. Run make build before profiling.")
     common = ["--kib", str(kib), "--order", settings["order"], "--policy", settings["policy"],
               "--pin", str(settings["pin"])]
+    if settings.get("shape"):
+        common.extend(["--shape", settings["shape"]])
     if settings["copy"]:
         common.append("--copy")
     saved = [*common, "--rows", str(settings["rows"])]
