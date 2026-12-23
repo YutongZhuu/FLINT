@@ -347,14 +347,20 @@ class TestHardware(unittest.TestCase):
             e.check(p, image, result, tag=40)
 
     def test_compact_limits(self):
-        # Two batches, all classes tied. Exercise no accepted anchors,
-        # every anchor exactly on the cutoff, and an invalid cutoff.
+        # Only the last anchor of the four-pixel tail has positive
+        # objectness. All class scores tie.
         image = np.zeros((4, 1, 68), np.int8)
+        image[0, 0, -1] = 1
+        weights = np.zeros((255, 4), np.int8)
+        weights[2 * 85 + 4, 0] = 1
         cmd = Command(Op.CONV, 0, image.size, *image.shape, m=255, oh=1, ow=68, k=1, stride=1)
-        params = CONV_PARAMS.pack(0, 0, 0, 0, 1.) + bytes((4 + 4) * 255)
+        params = CONV_PARAMS.pack(0, 0, 0, 0, 1.) + weights.tobytes() + bytes(4 * 255)
         p = Program(0, image.size + cmd.output.size, Buffer(0, *image.shape), (cmd.output,), (cmd,), params)
-        for engine in self.widths.values():
-            for cutoff, n in [(129, 0), (128, 204), (257, None)]:
+        expected = np.arange(204, dtype=np.uint32)
+        expected[-1] |= 1 << 24
+        for lanes, engine in self.widths.items():
+            for cutoff, n, replay in [(130, 0, 0), (129, 1, 1), (128, 204, 17),
+                                      (0, 204, 17), (257, None, 0)]:
                 status, arena = engine.launch(p, image, patch={16: 9, 22: cutoff})
                 if n is None:
                     self.assertEqual(status[:2], (4, 0))
@@ -362,9 +368,13 @@ class TestHardware(unittest.TestCase):
                 self.assertEqual(status[0], 0)
                 data = arena[image.size:].view("<u4")
                 self.assertEqual(data[0], n)
+                # One screen group per input word, then all groups for
+                # surviving words. A zero cutoff needs no screen.
+                self.assertEqual(engine.iterations.value, (17 if cutoff else 0) + replay * (256 // lanes))
+                self.assertEqual(engine.words[0] * 4, image.size)
                 self.assertEqual(engine.words[3], 1 + 3 * n)
                 records = data[1:1 + 3 * n].reshape(-1, 3)
-                np.testing.assert_array_equal(np.sort(records[:, 0]), np.arange(n))
+                np.testing.assert_array_equal(np.sort(records[:, 0]), expected[204 - n:])
                 np.testing.assert_array_equal(records[:, 1:], 0)
                 np.testing.assert_array_equal(data[1 + 3 * n:].view(np.int8), -31)
 
