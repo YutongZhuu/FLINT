@@ -70,8 +70,7 @@ four idle line banks. SRAM inputs keep streaming one stripe at a time.
 The untiled program reads 2,406,400 pointwise DDR words in 56,608
 contiguous loops, down from 203,968 loops in
 [`ad7bc8d`](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7984382022).
-Replay adds 1.54 ms to the 16-channel ideal time. On the
-[200 MHz KV260](npu-hardware.md#verified-kv260-configuration), untiled
+On the [200 MHz KV260](npu-hardware.md#verified-kv260-configuration), untiled
 throughput rose from 4.299 to 5.399 FPS (+25.6%) with the same width,
 clock and SRAM budget. Across eight 64-row launches,
 [XRT counters](https://github.com/YutongZhuu/FLINT/pull/31#issuecomment-7986557269)
@@ -79,23 +78,25 @@ recorded 1,082,912 `gmem1` reads, down from 2,144,928. Mean transfer size
 doubled from 0.054 to 0.108 KB. These counts cover the whole port.
 
 Run `make mac-profile` to reproduce the [stage work model](../scripts/npu/pipeline.py).
-For each batch it takes the maximum of the four stages' issue counts
-and adds one cycle per word committed to DDR or SRAM. Preparation includes
-line fills, spatial gathers and pointwise replay. The drain includes receiving and converting
-sums. For the untiled frame the kernel reads 4,761,600 activation words,
+`build/mac-layers.csv` groups tiles by convolution. Sort by `floor` for
+ideal cycles per layer, including writeback.
+For each stripe, the MAC waits for fresh spatial rows or the fourth
+pointwise channel. It emits results during the last reduction. The drain
+receives and converts each result group in order. Each batch then commits
+one word per cycle. For the untiled frame the kernel reads 4,761,600 activation words,
 produces 3,027,200 windows and stages 3,492,300 output words across 2,693
 batches. At 200 MHz the model allows 14.13 ms for 2,826,700 DDR writes
 and 3.33 ms for 665,600 SRAM writes. Staging adds no external transfers.
 
 | Channels | Useful lanes during issue | MAC alone at 200 MHz | Ideal convolution pipeline at 200 MHz |
 | ---: | ---: | ---: | ---: |
-| 8 | 99.968% | 87.30 ms | 107.40 ms |
-| 16 | 99.968% | 43.65 ms | 70.32 ms |
-| 32 | 89.238% | 24.45 ms | 58.81 ms |
+| 8 | 99.968% | 87.30 ms | 126.41 ms |
+| 16 | 99.968% | 43.65 ms | 86.07 ms |
+| 32 | 89.238% | 24.45 ms | 71.45 ms |
 
-These optimistic cycle counts assume II=1 and perfect overlap. They omit
-weight setup, pipeline fill, burst gaps, stalls, vector commands and host
-work. Lane fill measures useful arithmetic during active iterations.
+These optimistic counts assume II=1, zero arithmetic latency and unbounded
+FIFOs. They omit weight setup, burst gaps, stalls, vector commands and
+host work. Lane fill measures useful arithmetic during active iterations.
 Only [RTL and board profiling](npu-hardware.md#profile-the-pipeline)
 can show how often those iterations issue. The gap at 32 channels makes
 the input and output rates important even with ideal overlap.

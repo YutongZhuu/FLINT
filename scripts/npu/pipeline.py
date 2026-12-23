@@ -1,5 +1,6 @@
 """Count convolution work per stage and time the same INT8 graph on the local CPU."""
 from collections import Counter
+import csv
 import platform
 from time import perf_counter_ns
 
@@ -26,8 +27,31 @@ def batches(cmd, stripe):
             loaded = end
 
 
+def batch_cycles(words, stripe, depth, groups, active, loads, point_step):
+    """Earliest completion of window generation and the pipeline, ignoring stalls."""
+    # Spatial windows start after the rolling rows are filled.
+    ready = 0 if point_step else loads
+    mac = drained = 0
+    for x in range(0, words, stripe):
+        width = min(stripe, words - x)
+        first, gap = ready, width
+        if point_step and x % point_step == 0:
+            # The first stripe streams as channel four arrives. Replayed
+            # stripes and spatial gathers supply one window every cycle.
+            span = min(point_step, words - x)
+            first += 3 * span
+            gap = 4 * span
+        ready += depth * gap
+        period = max(4, width * groups)
+        # The final reduction waits for both its windows and the MAC.
+        last = max(mac + (depth - 1) * period, first + (depth - 1) * max(gap, period))
+        mac = last + period
+        drained = max(drained, last) + width * (groups + active)
+    return ready, max(ready, mac, drained)
+
+
 def work(commands, channels):
-    """Best-case issue cycles at II=1, with perfect overlap inside each batch."""
+    """Best-case issue cycles at II=1, with zero FIFO and arithmetic latency."""
     counts = Counter()
     for cmd in commands:
         if cmd.op != Op.CONV:
@@ -35,6 +59,7 @@ def work(commands, channels):
         depth = cmd.c * cmd.k * cmd.k // 4
         for active, stripe, step in cmd.mac_blocks():
             groups = (active + channels - 1) // channels
+            point_step = (stripe if cmd.a & SRAM else step) if cmd.k == 1 else 0
             for words, loads in batches(cmd, stripe):
                 full, tail = divmod(words, stripe)
                 stripes = full + bool(tail)
@@ -42,21 +67,24 @@ def work(commands, channels):
                 windows = words * depth
                 issues = windows * groups
                 stores = words * active
-                # The first pointwise stripe streams through. Later stripes
-                # in the same DDR run need a separate pass over the line store.
-                prepare = loads + (windows if cmd.k != 1 else 0)
+                prepare, elapsed = batch_cycles(words, stripe, depth, groups, active, loads, point_step)
                 if cmd.k == 1 and not cmd.a & SRAM:
-                    runs = range(0, words, step)
-                    direct = sum(min(stripe, words - x) for x in runs)
-                    prepare += (words - direct) * depth
-                    counts.update(point_reads=len(runs) * cmd.c, point_words=loads)
+                    counts.update(point_reads=len(range(0, words, step)) * cmd.c, point_words=loads)
                 drain = stores + words * groups
                 counts["sram_commits" if cmd.dst & SRAM else "ddr_commits"] += stores
                 counts.update(loads=loads, windows=windows, prepare=prepare, issues=issues,
                               bubbles=bubbles, drain=drain, stores=stores, stripes=stripes,
-                              old_starts=stripes * depth, macs=windows * active * 16,
-                              batches=1, floor=max(prepare, issues + bubbles, drain) + stores)
+                              macs=windows * active * 16, batches=1, floor=elapsed + stores)
     return counts
+
+
+def layer_work(plan, channels):
+    """Combine the tiles of each convolution under its original tensor name."""
+    layers = {}
+    for name, cmd in zip(plan.origins, plan.program.commands):
+        if cmd.op == Op.CONV:
+            layers.setdefault(name, Counter()).update(work([cmd], channels))
+    return layers
 
 
 def cpu(model, graph, image, heads):
@@ -86,13 +114,20 @@ def main():
     model = onnx.load("models/yolov5n-int8.onnx")
     graph = import_model(model)
     plans = {rows: compile_graph(graph, 256, rows) for rows in (0, 32, 64)}
-    for rows, plan in plans.items():
-        for width in (8, 16, 32):
-            c = work(plan.program.commands, width)
-            fill = c["macs"] / (c["issues"] * width * 16)
-            fields = " ".join(f"{k}={v}" for k, v in c.items())
-            print(f"FLINT_PIPELINE rows={rows} channels={width} lane_fill_pct={100*fill:.3f} "
-                  f"{fields} ideal_conv_ms_at_200mhz={c['floor']/200000:.3f}")
+    with open("build/mac-layers.csv", "w", newline="") as file:
+        writer = csv.writer(file)
+        columns = "macs batches loads prepare issues bubbles drain stores floor".split()
+        writer.writerow(["rows", "channels", "origin", *columns])
+        for rows, plan in plans.items():
+            for width in (8, 16, 32):
+                c = Counter()
+                for name, layer in layer_work(plan, width).items():
+                    writer.writerow([rows, width, name, *(layer[k] for k in columns)])
+                    c.update(layer)
+                fill = c["macs"] / (c["issues"] * width * 16)
+                fields = " ".join(f"{k}={v}" for k, v in c.items())
+                print(f"FLINT_PIPELINE rows={rows} channels={width} lane_fill_pct={100*fill:.3f} "
+                      f"{fields} ideal_conv_ms_at_200mhz={c['floor']/200000:.3f}")
     source = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
     image, heads, _ = Reference(model, graph).check(plans[0].data, source)
     cpu(model, graph, image, heads)
