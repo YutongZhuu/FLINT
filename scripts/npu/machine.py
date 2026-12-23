@@ -27,15 +27,19 @@ def traffic(cmd, constants, resident=0):
 
 def measure(program):
     counts = Counter()
+    # The planner reuses the image only after its last read, including
+    # pitched halo reads. Only the final contents of each head survive.
+    image_live = True
+    image_reads = 0
     for cmd in program.commands:
         counts.update(traffic(cmd, program.constants, program.resident))
-        for x in cmd.inputs:
-            if not x.addr & SRAM and not program.image.overlaps(x):
-                counts["spill_read"] += x.size * cmd.passes
-        if not cmd.dst & SRAM and not any(y.overlaps(cmd.output) for y in program.outputs):
-            counts["spill_write"] += cmd.output.size
+        if image_live:
+            image_reads += sum(x.size * cmd.passes for x in cmd.inputs if program.image.overlaps(x))
+            image_live = not program.image.overlaps(cmd.output)
     counts["host_input"] = program.image.size
     counts["host_output"] = sum(x.size for x in program.outputs)
+    counts["spill_read"] = counts["ddr_read"] - image_reads
+    counts["spill_write"] = counts["ddr_write"] - counts["host_output"]
     counts["ddr_total"] = sum(counts[k] for k in ("ddr_read", "ddr_write", "constants", "command_bytes"))
     counts["ddr_cold"] = counts["ddr_total"] + program.resident
     return counts

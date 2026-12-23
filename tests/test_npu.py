@@ -54,6 +54,18 @@ class TestMachine(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Program.decode(bad)
 
+    def test_spills_in_reused_io(self):
+        p = self.program
+        # Read one input strip twice, then reuse both I/O ranges as scratch.
+        cmds = (p.commands[0], *p.commands, Command(Op.COPY, 16, 0, 2, 2, 4),
+                Command(Op.COPY, 0, 16, 2, 2, 4))
+        program = replace(p, commands=cmds)
+        out, = machine.run(pack_fixture(program), self.image)
+        np.testing.assert_array_equal(out, self.image)
+        counts = machine.measure(program)
+        self.assertEqual((counts["ddr_read"], counts["ddr_write"]), (56, 48))
+        self.assertEqual((counts["spill_read"], counts["spill_write"]), (32, 32))
+
     def test_invalid_accesses(self):
         p = self.program
         for cmd in (replace(p.commands[0], dst=SRAM + 4), replace(p.commands[0], pitch=2),
