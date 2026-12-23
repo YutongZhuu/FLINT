@@ -1,6 +1,7 @@
 """Write one annotated MP4 per timed pass with the measured frame timestamps."""
 from math import isfinite
 from pathlib import Path
+from shlex import quote
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -55,7 +56,8 @@ def encode(folder, name, times, period):
     subprocess.run([get_ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror",
                     "-f", "concat", "-safe", "0", "-i", "frames.txt",
                     "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
-                    "-c:v", "libx264", "-bf", "0", "-fps_mode", "vfr",
+                    # Use a normal nominal rate for AVC level selection. Timestamps stay in ms.
+                    "-c:v", "libx264", "-x264-params", "fps=30/1", "-bf", "0", "-fps_mode", "vfr",
                     "-movflags", "+faststart", name], check=True, cwd=folder)
 
 
@@ -85,7 +87,7 @@ def render(source, directory, period):
             encode(folder, name, times, period)
         for name, rate in zip(names, rates):
             path = (folder / name).replace(directory / name)
-            print(f"FLINT_OUTPUT stage=video-report fps={rate} path={path}")
+            print(f"FLINT_OUTPUT stage=video-report fps={rate} path={quote(str(path))}")
 
 
 if __name__ == "__main__":
