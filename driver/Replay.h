@@ -14,20 +14,28 @@ namespace flint {
 // outputs are disjoint, so the CPU tasks can share the inactive mapping.
 template<class Infer>
 void replay(const Detector &detector, const std::string &dir, unsigned sources,
-            unsigned runs, unsigned period, int8_t *front, int8_t *back, Infer infer) {
+            unsigned runs, unsigned period, int8_t *firstArena, int8_t *secondArena,
+            Infer infer, int8_t *cpuArena = nullptr) {
   using Clock = std::chrono::steady_clock;
   using Ms = std::chrono::duration<double, std::milli>;
   auto prepare = [&](unsigned id, int8_t *arena) {
     return detector.prepare((dir + "/" + std::to_string(id % sources) + ".ppm").c_str(), arena);
   };
-  prepare(0, front);
-  infer(front); // exclude first launch and pinned parameter fill
+  prepare(0, firstArena);
+  infer(firstArena); // exclude first launch and pinned parameter fill
+  if (cpuArena) {
+    prepare(0, cpuArena);
+    infer(cpuArena);
+  }
   std::vector<std::vector<Detection>> reference(std::min(sources, runs));
   // Use the shortest measured launch so a stall cannot schedule a long sleep.
   double fastest = std::numeric_limits<double>::max();
-  for (const std::string mode : {"serial", "ordered", "latest"}) {
-    if (!period && mode == "latest") break; // on-demand input has no backlog
-    const bool overlap = mode != "serial";
+  for (const std::string mode : {cpuArena ? "cpu" : "serial", "ordered", "latest"}) {
+    // Video compares every frame in order, at a common arrival rate.
+    if (mode == "latest" && (cpuArena || !period)) break;
+    auto *front = mode == "cpu" ? cpuArena : firstArena;
+    auto *back = secondArena;
+    const bool overlap = mode == "ordered" || mode == "latest";
     const auto policy = overlap ? std::launch::async : std::launch::deferred;
     std::vector<double> ages;
     unsigned queue = 0, refreshed = 0;
@@ -93,7 +101,7 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
         if (!overlap && frame.id < sources)
           gold = boxes;
         else if (boxes != gold)
-          throw std::runtime_error("serial mismatch at frame " + std::to_string(frame.id));
+          throw std::runtime_error("detection mismatch at frame " + std::to_string(frame.id));
         for (unsigned i = frame.first; i < frame.id; ++i)
           std::fprintf(stderr, "FLINT_DROP mode=latest id=%u arrival_ms=%.3f\n", i, double(i) * period);
         queue = std::max(queue, frame.waiting);
@@ -105,7 +113,7 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
             "prepare_ms=%.3f batch_ms=%.3f decode_ms=%.3f age_ms=%.3f\n", mode.c_str(),
             frame.id, source, frame.arrival, frame.waiting, frame.ready - frame.start,
             completed - submit, done - start, ages.back());
-        detector.report(boxes);
+        if (!cpuArena) detector.report(boxes);
       });
       if (!overlap) output.get();
     }
@@ -119,6 +127,10 @@ void replay(const Detector &detector, const std::string &dir, unsigned sources,
         mode.c_str(), period, n, runs - n, queue, n + refreshed, total, 1000 * n / total, ages[(n - 1) / 2],
         ages[(95 * n - 1) / 100], cpuPct, prep / n, batch / n, decode / n);
   }
-  std::fprintf(stderr, "FLINT_VERIFY stage=stream status=pass frames=%u sources=%u\n", runs, sources);
+  // Emit the shared boxes once, outside both timed video passes.
+  if (cpuArena)
+    for (const auto &boxes : reference) detector.report(boxes);
+  std::fprintf(stderr, "FLINT_VERIFY stage=%s status=pass frames=%u sources=%u\n",
+      cpuArena ? "video" : "stream", runs, sources);
 }
 } // namespace flint

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 from pathlib import Path
+import shutil
+import subprocess
 
 import numpy as np
 from PIL import Image
@@ -62,6 +64,26 @@ def frames(path, folder, limit):
     return min(3, limit)
 
 
+def video(path, folder, limit, period):
+    if limit < 2 or period < 1:
+        raise ValueError("video needs a positive frame period and at least two frames")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        ffmpeg = get_ffmpeg_exe()
+    folder.mkdir()
+    # Resample by presentation time and bound RGB staging on the board.
+    filters = (f"setpts=PTS-STARTPTS,fps=1000/{period}:round=up,"
+               "scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease")
+    subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-i", str(path.resolve(strict=True)),
+                    "-an", "-vf", filters, "-frames:v", str(limit), "-start_number", "0",
+                    str(folder / "%d.ppm")], check=True)
+    count = len(list(folder.glob("*.ppm")))
+    if count < 2:
+        raise ValueError("video yielded fewer than two frames, try a shorter PERIOD_MS")
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("image", type=Path)
@@ -69,7 +91,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ppm", action="store_true", help="pass original RGB pixels to the Arm runner")
     mode.add_argument("--frames", type=int, metavar="LIMIT", help="stage a numbered RGB sequence")
+    mode.add_argument("--video", type=int, nargs=2, metavar=("LIMIT", "PERIOD_MS"))
     args = parser.parse_args()
+    if args.video:
+        print(video(args.image, args.output, *args.video))
+        return
     if args.frames is not None:
         print(frames(args.image, args.output, args.frames))
         return
@@ -83,5 +109,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"FLINT_ERROR stage=preprocess {exc}") from exc

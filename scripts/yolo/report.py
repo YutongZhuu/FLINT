@@ -43,10 +43,10 @@ def label_position(box, canvas, width, placed):
     return best[1:]
 
 
-def annotate(image, boxes):
+def annotate(image, boxes, encoding="png"):
     w, h = image.size
     data = BytesIO()
-    image.save(data, format="PNG")
+    image.save(data, format=encoding, quality=88)
     pixels = base64.b64encode(data.getvalue()).decode()
     scale = min(w / 810, h / 480)
     if len(boxes) > 6:
@@ -74,7 +74,7 @@ def annotate(image, boxes):
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
             f'viewBox="0 0 {w} {h}" role="img">'
             f'<title>{len(boxes)} detections on the original RGB image</title>'
-            f'<image width="{w}" height="{h}" href="data:image/png;base64,{pixels}"/>'
+            f'<image width="{w}" height="{h}" href="data:image/{encoding};base64,{pixels}"/>'
             f'<g>{"".join(marks)}<g transform="scale({scale})" font-family="monospace" '
             f'font-size="22" font-weight="bold" fill="#071e25">{"".join(tags)}</g></g></svg>')
 

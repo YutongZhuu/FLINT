@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FLINT · CPU vs $second</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#0b141b; color:#f2f7fa; font:14px system-ui,sans-serif; font-variant-numeric:tabular-nums }
+main { max-width:1320px; margin:auto; padding:clamp(14px,3vw,36px) }
+header,nav,footer,section,aside,label { display:flex; align-items:center; gap:14px }
+header,footer { color:#a8bdc9; flex-wrap:wrap }
+header { margin-bottom:22px }
+header b { font-size:20px; letter-spacing:.15em; color:white }
+header strong { margin-left:auto; color:#88e8d1; text-transform:uppercase; font-size:12px; letter-spacing:.1em }
+div { display:grid; grid-template-columns:1fr 1fr; gap:18px }
+article { min-width:0; border-radius:15px; background:#172630; overflow:hidden; --accent:#ffb273 }
+article + article { --accent:#54e4bf }
+section,aside { padding:15px 18px; justify-content:space-between }
+section { font-size:clamp(16px,1.6vw,22px); font-weight:650; letter-spacing:-.025em }
+section b { color:var(--accent); font-size:.88em }
+figure { background:#060e13; margin:0; position:relative }
+svg { width:100%; max-height:59vh; height:auto; display:block }
+.waiting svg > g,.clean svg > g,.boxes svg > g > g { display:none }
+.waiting::after { content:'Processing first frame'; display:grid; place-items:center; position:absolute; inset:0; background:#060e137a; font-weight:600 }
+aside { color:#bcd0db; gap:6px; flex-wrap:wrap }
+aside b { color:var(--accent) }
+i { display:block; background:var(--accent); height:3px; width:0 }
+nav { margin:20px 0; flex-wrap:wrap }
+button,select,input { cursor:pointer; accent-color:#54e4bf; font:inherit }
+button,select { padding:9px 12px; border-radius:8px; border:1px solid #384a56; background:#172630; color:inherit }
+button { min-width:84px; font-weight:650; color:#0b141b; background:#64e6c6; border:0 }
+input { flex:1; min-width:100px }
+label { color:#c4d6df; gap:8px }
+output { min-width:122px; text-align:center }
+footer { justify-content:space-between; gap:8px; font-size:13px }
+footer b { color:#93e9d3 }
+@media (max-width:760px) {
+  main { padding:12px }
+  header,nav,div { gap:9px; margin-bottom:12px }
+  header,aside,nav { font-size:12px }
+  section,aside { padding:10px }
+  section { flex-direction:column; align-items:flex-start; font-size:clamp(14px,4vw,16px); gap:4px }
+  aside span { width:100% }
+  button,select { padding:8px; min-width:0 }
+  input { flex-basis:35% }
+  label { gap:4px }
+}
+</style>
+<main class="boxes">
+  <header><b>FLINT</b> YOLOv5n INT8 · $shape <strong>$target</strong></header>
+  <div>
+    <article><section>CPU only <b></b></section><figure></figure><aside><b></b><span></span></aside><i></i></article>
+    <article><section>$second <b></b></section><figure></figure><aside><b></b><span></span></aside><i></i></article>
+  </div>
+  <nav>
+    <button id="play">Play</button>
+    <input type="range" id="seek" min="0" step="1" value="0" aria-label="Replay time">
+    <output></output>
+    <label>Playback <select id="rate"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
+    <select id="overlay" aria-label="Overlay"><option value="boxes">Boxes</option><option value="labels">Boxes + labels</option><option value="clean">No overlay</option></select>
+  </nav>
+  <footer><b>✓ Detections matched on all $count frames</b><span>Input · $rate FPS</span>
+  <span>Separate runs on one clock. $note</span></footer>
+</main>
+<template id="frames">$screens</template>
+<script>
+const get = id => document.getElementById(id);
+const tracks = $tracks, period = $period, count = $count;
+const panels = document.querySelectorAll('article'), frames = get('frames').content.children;
+const seek = get('seek'), play = get('play'), rate = get('rate');
+const end = Math.ceil(Math.max(...tracks.map(times => times[count-1])));
+seek.max = end;
+let time = 0, last = 0, timer;
+const seconds = ms => (ms/1000).toFixed(2) + ' s';
+function show(ms) {
+  time = Math.min(ms, end);
+  seek.value = time;
+  document.querySelector('output').textContent = seconds(time) + ' / ' + seconds(end);
+  const arrived = Math.min(count, Math.floor(time / period) + 1);
+  panels.forEach((panel, i) => {
+    const times = tracks[i];
+    let done = times.findIndex(t => t > time);
+    if (done < 0) done = count;
+    panel.querySelector('span').textContent = done === count ? 'Finished in ' + seconds(times[count-1]) : (arrived - done) + ' pending';
+    if (panel.dataset.done === String(done)) return;
+    panel.dataset.done = done;
+    const figure = panel.querySelector('figure');
+    figure.classList.toggle('waiting', !done);
+    figure.replaceChildren(frames[Math.max(done-1, 0)].cloneNode(true));
+    panel.querySelector('section b').textContent = (1000 * count / times[count-1]).toFixed(2) + ' FPS';
+    panel.querySelector('aside b').textContent = 'Frame ' + done + ' / ' + count;
+    panel.querySelector('i').style.width = 100 * done / count + '%';
+  });
+}
+function pause() {
+  cancelAnimationFrame(timer);
+  timer = null;
+  play.textContent = time >= end ? 'Replay' : 'Play';
+}
+function tick(now) {
+  show(time + Math.max(0, now - last) * Number(rate.value));
+  last = now;
+  if (time >= end) pause();
+  else timer = requestAnimationFrame(tick);
+}
+play.onclick = () => {
+  if (timer != null) return pause();
+  if (time >= end) show(0);
+  play.textContent = 'Pause';
+  last = performance.now();
+  timer = requestAnimationFrame(tick);
+};
+seek.oninput = () => { show(Number(seek.value)); pause() };
+get('overlay').onchange = e => document.querySelector('main').className = e.target.value;
+document.onvisibilitychange = () => { if (document.hidden) pause() };
+show(0);
+play.click();
+</script>
+</html>

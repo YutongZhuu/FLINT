@@ -8,6 +8,7 @@ from xml.etree import ElementTree
 from PIL import Image
 
 from scripts.yolo.report import render
+from scripts.yolo import video
 
 
 class TestReport(unittest.TestCase):
@@ -66,3 +67,34 @@ class TestReport(unittest.TestCase):
                          ("ratio=2", "ratio=3"), ("post_ms=1", "post_ms=5"), ("pass", "fail")]:
             with self.subTest(old=old), self.assertRaises(ValueError):
                 self.run_log(hardware.replace(old, new))
+
+    def test_video(self):
+        frames = self.path / "frames"
+        frames.mkdir()
+        for i in range(2):
+            self.image.save(frames / f"{i}.ppm")
+        log = ("FLINT_VIDEO engine=simulation\n"
+               "FLINT_FRAME mode=cpu id=0 source=0 arrival_ms=0 age_ms=250\n"
+               "FLINT_FRAME mode=cpu id=1 source=1 arrival_ms=100 age_ms=400\n"
+               "FLINT_STREAM mode=cpu period_ms=100 delivered=2 dropped=0 total_ms=500 fps=4\n"
+               "FLINT_FRAME mode=ordered id=0 source=0 arrival_ms=0 age_ms=80\n"
+               "FLINT_FRAME mode=ordered id=1 source=1 arrival_ms=100 age_ms=100\n"
+               "FLINT_STREAM mode=ordered period_ms=100 delivered=2 dropped=0 total_ms=200 fps=10\n"
+               "FLINT_DETECTIONS count=0\nFLINT_DETECTIONS count=1\n"
+               "FLINT_DETECTION class_id=0 score=0.75 box_xyxy=10,20,75,80\n"
+               "FLINT_VERIFY stage=video status=pass frames=2 sources=2\n")
+        self.assertEqual(video.timeline(log, 2, 100)[1], [[250, 500], [80, 200]])
+        for engine, title in [("simulation", "FPGA simulation"), ("fpga", "FPGA pipeline")]:
+            (self.path / "run.log").write_text(log.replace("simulation", engine))
+            video.render(frames, self.path, 100)
+            page = (self.path / "video.html").read_text()
+            self.assertIn(title, page)
+            self.assertEqual(page.count("data:image/jpeg;base64,"), 2)
+            self.assertEqual(page.count("person 75%"), 1)
+        for old, new in [("id=0", "id=1"), ("source=0", "source=1"), ("age_ms=400", "age_ms=nan"),
+                         ("age_ms=400", "age_ms=5"), ("arrival_ms=100", "arrival_ms=200"),
+                         ("delivered=2", "delivered=1"), ("dropped=0", "dropped=1"), ("fps=4", "fps=5"),
+                         ("pass", "fail"), ("count=0\nFLINT_DETECTIONS count=1", "count=1\nFLINT_DETECTIONS count=0")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                (self.path / "run.log").write_text(log.replace(old, new))
+                video.render(frames, self.path, 100)
