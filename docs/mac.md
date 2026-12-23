@@ -66,6 +66,13 @@ channel (32 above 128 channels, 16 above 256). The first stripe streams
 directly to the MAC. `PointReplay` reads the rest in MAC order from the
 four idle line banks. SRAM inputs keep streaming one stripe at a time.
 
+For 3×3 DDR inputs, each half of the line store can hold three rows when
+`3 × (C/4) × ceil(W/8) ≤ 512` entries fit per bank. Each channel then
+reads three consecutive rows, alternating halves so the two previous
+rows remain available. The untiled spatial read loops fall from 35,200
+to 13,200. Wider tensors, SRAM inputs and the stem still load one row at
+a time. The counts below model the current source.
+
 ## Pointwise reads and pipeline cost
 
 The untiled program reads 2,406,400 pointwise DDR words in 56,608
@@ -92,9 +99,9 @@ at a 4 KiB boundary or after 64 words.
 
 | Channels | Useful lanes during issue | MAC alone at 200 MHz | Ideal convolution pipeline at 200 MHz |
 | ---: | ---: | ---: | ---: |
-| 8 | 99.968% | 87.30 ms | 107.40 ms |
-| 16 | 99.968% | 43.65 ms | 70.32 ms |
-| 32 | 89.238% | 24.45 ms | 58.81 ms |
+| 8 | 99.968% | 87.30 ms | 107.52 ms |
+| 16 | 99.968% | 43.65 ms | 70.82 ms |
+| 32 | 89.238% | 24.45 ms | 59.12 ms |
 
 These optimistic cycle counts assume II=1 and perfect overlap. They omit
 weight setup, pipeline fill, burst gaps, stalls, vector commands and host
@@ -117,7 +124,7 @@ prepares these four reduction operands on chip for each pixel.
 | Layer | Four lanes per reduction step | Activation reuse |
 | --- | --- | --- |
 | 1×1 | Four input channels | Flatten the plane into stripes of 16, 32 or 64 pixels |
-| 3×3 | Four input channels at one of nine offsets | Keep three rows per channel across stripes and output rows |
+| 3×3 | Four input channels at one of nine offsets | Keep three or six rows per channel across stripes and output rows |
 | 6×6 | One 2×2 subwindow of one input channel | Keep three pairs of rows and visit nine subwindows |
 
 Each CU has 128 KiB of weights. The 8- and 16-channel arrays use eight

@@ -15,7 +15,7 @@ import onnx
 
 from native_engine import Engine, pack_fixture
 from scripts.npu import machine
-from scripts.npu.isa import ADD_PARAMS, COMMAND, SRAM, Buffer, Command, Op, Program
+from scripts.npu.isa import ADD_PARAMS, COMMAND, CONV_PARAMS, SRAM, Buffer, Command, Op, Program
 from scripts.npu.compiler import COMPILER, compile_graph, import_model
 from scripts.npu.reference import Reference
 
@@ -68,7 +68,8 @@ class TestMachine(unittest.TestCase):
 
     def test_activation_bursts(self):
         def reads(cmd):
-            return machine.traffic(cmd, b"")["gmem1_reads"]
+            constants = CONV_PARAMS.pack(0, 0, 0, 0, 1) + bytes(cmd.weights + 4 * cmd.m)
+            return machine.traffic(cmd, constants)["gmem1_reads"]
 
         # A page cut adds a request only if the split cannot fit in the
         # existing 64-word transfers. The second plane starts a new loop.
@@ -78,6 +79,11 @@ class TestMachine(unittest.TestCase):
         self.assertEqual(reads(replace(copy, a=4096 - 32)), 3)
         self.assertEqual(reads(replace(copy, c=2, w=32, b=64)), 2)
         self.assertEqual(reads(replace(copy, op=Op.STORE, a=SRAM)), 0)
+        # Three rows, three rows, one row per channel. Split the first run
+        # at a page boundary without merging across channel planes.
+        spatial = Command(Op.CONV, 0, 8192, 4, 7, 4, m=8, oh=7, ow=4, k=3, stride=1, left=1, top=1)
+        self.assertEqual(reads(spatial), 12)
+        self.assertEqual(reads(replace(spatial, a=4096 - 4)), 13)
         self.assertEqual(machine.measure(self.program)["gmem1_reads"], 4)
 
     def test_invalid_accesses(self):
@@ -282,7 +288,7 @@ module {
         self.assertLess(tiled["ddr_total"], whole["ddr_total"])
         self.assertGreater(tiled["macs"], whole["macs"])
         self.assertGreater(tiled["constants"], whole["constants"])
-        self.assertEqual((whole["gmem1_reads"], tiled["gmem1_reads"]), (153856, 133148))
+        self.assertEqual((whole["gmem1_reads"], tiled["gmem1_reads"]), (134664, 121374))
 
     def test_window_reuse(self):
         plan = compile_graph(self.graph, 256, order="chain", policy="reuse")
@@ -298,7 +304,7 @@ module {
         self.assertEqual(len(commands), len(base.commands))
         stats = machine.measure(plan.program)
         self.assertLess(stats["ddr_total"], machine.measure(base)["ddr_total"])
-        self.assertEqual(stats["gmem1_reads"], 100248)
+        self.assertEqual(stats["gmem1_reads"], 87760)
 
     def test_resident_constants(self):
         plan = compile_graph(self.graph, 256, 64, order="chain", pin=16)

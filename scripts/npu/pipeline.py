@@ -17,9 +17,11 @@ def batches(cmd, pitch):
     rows = 1 if cmd.k == 1 else cmd.oh
     row_words = cmd.oh * cmd.ow // (4 * rows)
     packed = max(1, pitch // row_words)
+    group = cmd.prefetch_rows
     loaded = 0
     for y in range(rows):
-        end = min(cmd.h, y * cmd.stride - cmd.top + cmd.k)
+        needed = y * cmd.stride - cmd.top + cmd.k
+        end = min(cmd.h, (needed + group - 1) // group * group)
         for x in range(0, row_words, pitch):
             words = min(pitch, row_words - x)
             loads = cmd.c * words if cmd.k == 1 else (end - loaded) * cmd.c * cmd.w // 4
@@ -54,6 +56,8 @@ def work(commands, channels):
                     direct = sum(min(stripe, words - x) for x in runs)
                     prepare += (words - direct) * depth
                     counts.update(point_reads=len(runs) * cmd.c, point_words=loads)
+                elif loads and not cmd.a & SRAM:
+                    counts["spatial_reads"] += cmd.c if cmd.prefetch_rows > 1 else loads * 4 // cmd.w
                 drain = stores + words * groups
                 counts["sram_commits" if cmd.dst & SRAM else "ddr_commits"] += stores
                 counts.update(loads=loads, windows=windows, prepare=prepare, issues=issues,

@@ -11,7 +11,7 @@
 
 #ifdef FLINT_MAC_TEST_IO
 extern "C" uint64_t mac_iterations, mac_stripes, mac_bubbles;
-extern "C" uint64_t mac_stages[5], mac_batches, mac_point_reads, mac_write_runs;
+extern "C" uint64_t mac_stages[5], mac_batches, mac_point_reads, mac_spatial_reads, mac_write_runs;
 #define COUNT_STAGE(stage) (++mac_stages[stage])
 #define COUNT_WORD(port) (++mac_words[port])
 #else
@@ -107,6 +107,7 @@ struct Batch {
   int c, h, w, k, left, stride;
   int rowWords, stripe, step, depth, active, groups;
   int x0, firstY, beginRow, endRow, stagePitch, stageOffset;
+  bool prefetch;
   int width(int x) const { return rowWords - x < stripe ? rowWords - x : stripe; }
 };
 
@@ -117,9 +118,9 @@ static void loadInputs(const uint32_t *arena, const uint32_t *sram,
 #pragma HLS INLINE off
   const bool point = b.k == 1;
   const int plane = b.h * b.w / 4;
-  const int step = b.step;
-  const int begin = point ? b.x0 : b.beginRow * step;
-  const int end = point ? b.x0 + b.rowWords : b.endRow * step;
+  const int step = b.prefetch ? 3 * b.step : b.step;
+  const int begin = point ? b.x0 : b.beginRow * b.step;
+  const int end = point ? b.x0 + b.rowWords : b.endRow * b.step;
   for (int offset = begin; offset < end; offset += step) {
     const int count = end - offset < step ? end - offset : step;
     for (int ic = 0; ic < b.c; ++ic) {
@@ -134,6 +135,7 @@ static void loadInputs(const uint32_t *arena, const uint32_t *sram,
       } else {
 #ifdef FLINT_MAC_TEST_IO
         if (point) ++mac_point_reads;
+        else ++mac_spatial_reads;
 #endif
       LoadWords:
         for (int i = 0; i < count; ++i) {
@@ -211,29 +213,44 @@ static void pointWindows(WordStream &inputs, Windows &windows,
   }
 }
 
+// Each half-bank holds a group of three rows. Alternate halves so a new
+// group never overwrites the previous group's two live halo rows.
+static int lineBase(unsigned y, int channels, int group, int pitch, bool stem, bool prefetch) {
+#pragma HLS INLINE
+  const unsigned row = stem ? y / 2 : y;
+  const int half = prefetch && ((row / 3) & 1) ? FLINT_LINE_DEPTH / 2 : 0;
+  return half + (int(row % 3) * channels + group) * pitch;
+}
+
 // Keep the fill pipeline running across channels. If the last 64-bit
 // entry is short, zero its upper word without reading past the row.
-static void fillLine(WordStream &inputs, uint64_t lines[R][FLINT_LINE_DEPTH],
-    int y, int c, int words, int pitch, bool stem) {
+static void fillLines(WordStream &inputs, uint64_t lines[R][FLINT_LINE_DEPTH],
+    int first, Batch b, int pitch, bool stem) {
 #pragma HLS INLINE
-  const int slot = stem ? (y / 2) % 3 : y % 3;
-  const int base = slot * (stem ? c : c / R) * pitch;
+  const int words = b.w / 4;
+  const int count = b.prefetch ? b.endRow - first : 1;
+  const int channels = stem ? b.c : b.c / R;
+  const int base = lineBase(first, channels, 0, pitch, stem, b.prefetch);
   uint32_t low = 0;
-  int ic = 0, word = 0;
+  int ic = 0, word = 0, row = 0;
 FillLine:
-  for (int i = 0; i < c * words; ++i) {
+  for (int i = 0; i < b.c * words * count; ++i) {
 #pragma HLS PIPELINE II=1
     const uint32_t value = inputs.read();
     if (!(word & 1))
       low = value;
     if ((word & 1) || word + 1 == words) {
-      const int bank = stem ? y % 2 : ic % R;
-      const int pos = base + (stem ? ic : ic / R) * pitch + word / 2;
+      const int bank = stem ? first % 2 : ic % R;
+      const int group = stem ? ic : row * channels + ic / R;
+      const int pos = base + group * pitch + word / 2;
       lines[bank][pos] = (word & 1) ? low | ((uint64_t)value << 32) : low;
     }
     if (++word == words) {
       word = 0;
-      ++ic;
+      if (++row == count) {
+        row = 0;
+        ++ic;
+      }
     }
   }
 }
@@ -251,20 +268,18 @@ static uint64_t span(const uint64_t *line, int base, int pitch, int col) {
   return shift ? (lo >> shift) | (hi << (64 - shift)) : lo;
 }
 
-// Spatial inputs use three rolling rows per bank. For 3x3, bank selects
-// channel modulo four. For 6x6, banks zero and one hold even and odd rows,
-// and each of nine taps consumes a 2x2 subwindow of the same channel.
+// For 3x3, bank selects channel modulo four. For 6x6, banks zero and one
+// hold even and odd rows. Each tap consumes a 2x2 subwindow of one channel.
 static void gatherWord(const uint64_t lines[R][FLINT_LINE_DEPTH],
     Window &window, int pitch, int channels,
-    int group, int row, int start, int h, int w, int sw, bool stem, int x_zero) {
+    int group, int row, int start, int h, int w, int sw, bool stem, bool prefetch, int x_zero) {
 #pragma HLS INLINE
   int bases[R];
 #pragma HLS ARRAY_PARTITION variable=bases complete
   for (int bank = 0; bank < R; ++bank) {
 #pragma HLS UNROLL
     const int y = stem ? row + ((row & 1) ^ (bank & 1)) : row;
-    const int slot = stem ? (y / 2) % 3 : y % 3;
-    bases[bank] = y >= 0 && y < h ? (slot * channels + group) * pitch : -1;
+    bases[bank] = y >= 0 && y < h ? lineBase(y, channels, group, pitch, stem, prefetch) : -1;
   }
   uint64_t spans[R];
 #pragma HLS ARRAY_PARTITION variable=spans complete
@@ -306,8 +321,8 @@ static void formWindows(WordStream &inputs, Windows &windows, Batch b, int x_zer
   const int pitch = (b.w + 7) / 8;
   const int channels = stem ? b.c : b.c / R;
   const int step = stem ? 2 : 1;
-  for (int iy = b.beginRow; iy < b.endRow; ++iy)
-    fillLine(inputs, lines, iy, b.c, b.w / 4, pitch, stem);
+  for (int iy = b.beginRow; iy < b.endRow; iy += b.prefetch ? 3 : 1)
+    fillLines(inputs, lines, iy, b, pitch, stem);
   for (int x = 0; x < b.rowWords; x += b.stripe) {
     const int words = b.width(x);
     int group = 0, tap = 0, word = 0;
@@ -318,7 +333,7 @@ static void formWindows(WordStream &inputs, Windows &windows, Batch b, int x_zer
       Window window;
       gatherWord(lines, window, pitch, channels, group, b.firstY + step * (tap / 3),
           (b.x0 + x + word) * P * b.stride - b.left + step * (tap % 3),
-          b.h, b.w, b.stride, stem, x_zero);
+          b.h, b.w, b.stride, stem, b.prefetch, x_zero);
       COUNT_STAGE(1);
       windows.write(window);
       if (++word == words) {
@@ -642,11 +657,14 @@ OutputBlocks:
     // and preserve the direct streaming path for on-chip sources.
     const int span = c <= 128 ? 64 : c <= 256 ? 32 : 16;
     const int step = !point ? w / 4 : input.local() ? stripe : span;
+    // Load three consecutive rows per channel when two groups fit.
+    const bool prefetch = k == 3 && !input.local() && 6 * (c / R) * ((w + 7) / 8) <= FLINT_LINE_DEPTH;
     const uint32_t offset = output.word() + m0 * output_words;
     int loaded = 0, pending = 0;
     for (int y = 0; y < rows; ++y) {
       const int first = y * stride - (int)cmd.top;
-      const int end = first + k < h ? first + k : h;
+      const int needed = prefetch ? loaded + (first + k > loaded ? 3 : 0) : first + k;
+      const int end = needed < h ? needed : h;
       for (int x0 = 0; x0 < row_words; x0 += batchWidth) {
         const int words = row_words - x0 < batchWidth ? row_words - x0 : batchWidth;
 #ifndef __SYNTHESIS__
@@ -654,7 +672,7 @@ OutputBlocks:
 #endif
         const Batch b{c, h, w, k, (int)cmd.left, stride, words, stripe, step, depth,
                       active, groups, x0, first, loaded, end,
-                      output.local() ? words : batchWidth, pending};
+                      output.local() ? words : batchWidth, pending, prefetch};
 #ifdef FLINT_MAC_TEST_IO
         ++mac_batches;
 #endif
