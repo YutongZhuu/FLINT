@@ -320,8 +320,12 @@ case "$action" in
         fail 1 "Missing verified comparison. Run make build to refresh the runner."
     fi
     if [[ $mode == run || $mode == compare ]]; then
-      grep -q '^FLINT_DETECTIONS count=' "$result/run.log" || fail 1 "Missing detector results."
+      .venv/bin/python -m scripts.yolo.report "$tmp/$input" "$result" "$mode"
       grep '^FLINT_DETECTION' "$result/run.log"
+      printf 'FLINT_OUTPUT stage=detections path=%q\n' "$result/detections.svg"
+      if [[ $mode == compare ]]; then
+        printf 'FLINT_OUTPUT stage=comparison path=%q\n' "$result/comparison.html"
+      fi
       exit 0
     fi
     if [[ $action == benchmark || $action == profile ]]; then
