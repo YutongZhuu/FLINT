@@ -121,6 +121,32 @@ class TestMachine(unittest.TestCase):
             with self.subTest(cmd=cmd), self.assertRaises(ValueError):
                 cmd.check(0, 2 * dst, params)
 
+    def test_identity_chain(self):
+        # Keep the input and output distinct. Two middle identities may share
+        # storage even when an earlier value feeds another branch.
+        values = np.arange(-128, 128, dtype=np.int8)
+        mapped = values.copy()
+        mapped[-1] = -128
+        t = "tensor<1x8x32xi8>"
+        ops = [f'%0 = "flint.input"() <{{tensor = "x"}}> : () -> {t}']
+        for i, (src, table) in enumerate([(i, values) for i in range(4)] + [(1, mapped)], 1):
+            ops.append(f'%{i} = "flint.map"(%{src}) <{{tensor = "v{i}", table = '
+                       f'dense<"0x{table.tobytes().hex()}"> : tensor<256xi8>}}> : ({t}) -> {t}')
+        ops.append(f'"flint.output"(%4, %5) : ({t}, {t}) -> ()')
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "identity.mlir"
+            path.write_text("module {\n" + "\n".join(ops) + "\n}")
+            image = values.reshape(1, 8, 32)
+            for options, count in [([], 3), (["--copy"], 5)]:
+                subprocess.check_output([COMPILER, path, "--kib", "0", "--out", folder, *options])
+                data = (path.parent / "program.flint").read_bytes()
+                program = Program.decode(data)
+                self.assertEqual(len(program.commands), count)
+                self.assertEqual(program.constants, mapped.tobytes())
+                out = machine.run(data, image)
+                np.testing.assert_array_equal(np.array(out).reshape(2, 256), [values, mapped])
+                Engine(256).check(program, image, out)
+
     def test_add_codes(self):
         x, y = np.meshgrid(np.arange(-128, 128, dtype=np.int8),
                            np.arange(-128, 128, dtype=np.int8), indexing="ij")
@@ -237,11 +263,11 @@ module {
     def test_program_digests(self):
         # FLNT v1 programs for the checked-in model, including DDR placement.
         for options, digest in [
-                ((256, 64), "e4e24c9a1dd34c7f520d5be113fc95007b8c4eeb63c6fad99a504e86b8be8abc"),
+                ((256, 64), "f497e31030e384f8d70570783bebbe11c0e073410fee548f189a1f3d2a5bde87"),
                 ((256, 64, "chain", True, "first", 16),
-                 "2fc1b610a52470fb625515b986caf811c3b4c610b537b43b6344a58d93c32f64"),
+                 "b01a73957f5a08933f944084515c5152ff82498dbfb09010e4b1fad2fe25d96e"),
                 ((128, 8, "graph", False, "reuse"),
-                 "81a2344bd9667f6c49c645f402503200f0b86c51798915a66f68a430e70d71ad")]:
+                 "c4ee8d3b12cd48b6d8459bba3320559c1630b28e8d6e8c67171e7e262434502b")]:
             with self.subTest(options=options):
                 data = compile_graph(self.graph, *options).data
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
@@ -276,7 +302,9 @@ module {
     def test_native_tiled(self):
         plan = compile_graph(self.graph, 256, 64)
         self.assertTrue(plan.tiled)
-        self.assertFalse(any(c.op in (Op.LOAD, Op.STORE, Op.COPY) for c in plan.program.commands))
+        transfers = [(c.op, c.c, c.h, c.w, c.pitch, c.b) for c in plan.program.commands
+                     if c.op in (Op.LOAD, Op.STORE, Op.COPY)]
+        self.assertEqual(transfers, [(Op.STORE, 128, 40, 40, 0, 0)])  # Identity calibration only.
         self.assertEqual(len(plan.program.commands), 106)
         native = NativeMAC()
         with patch.object(machine, "conv", native):
@@ -312,9 +340,9 @@ module {
         ddr = measure(0)
         whole = measure(256)
         tiled = measure(256, 64)
-        self.assertEqual(ddr["commands"], 60 + 7 + 4 + 3 + 2)
+        self.assertEqual(ddr["commands"], 60 + 7 + 3 + 3 + 2)
         self.assertEqual(ddr["macs"], 2_234_060_800)
-        self.assertEqual(ddr["constants"], 1_896_500 + 60 * 20 + 7 * 1032 + 4 * 256)
+        self.assertEqual(ddr["constants"], 1_896_500 + 60 * 20 + 7 * 1032 + 3 * 256)
         self.assertLess(whole["ddr_total"], ddr["ddr_total"])
         self.assertLess(tiled["ddr_total"], whole["ddr_total"])
         self.assertGreater(tiled["macs"], whole["macs"])

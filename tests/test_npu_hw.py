@@ -357,7 +357,7 @@ class TestHardware(unittest.TestCase):
             op = Command(cmd.op, 0, 2 * n, 1, 256, 256, b=n if cmd.op == Op.ADD else 0)
             p = Program(0, 3 * n, Buffer(0, 2, 256, 256), (op.output,), (op,), params)
             self.engines[256].check(p, image, machine.run(pack_fixture(p), image))
-        self.assertEqual(len(seen), 11)
+        self.assertEqual(len(seen), 7 + 3)  # residuals and non-identity maps
 
     def test_failed_launch_invalidates_prefix(self):
         # A failed fill must never publish the new tag or leave a previous tag live.
@@ -403,6 +403,15 @@ class TestHardware(unittest.TestCase):
                                                     path, str(threshold)],
                                                    input=b"".join(x.tobytes() for x in heads))
                     np.testing.assert_array_equal(np.frombuffer(data, np.int8, codes.size), codes.ravel())
+                    if (w, h) in ((810, 1080), (640, 640)):
+                        # A different input calibration must also remap the padding.
+                        tables = bytearray((folder / "detector.bin").read_bytes())
+                        tables[4:260] = bytes(v ^ 255 for v in tables[4:260])
+                        mapped = folder / "mapped.bin"
+                        mapped.write_bytes(tables)
+                        other = subprocess.check_output([BUILD / "detector", mapped, path, str(threshold)],
+                                                        input=b"".join(x.tobytes() for x in heads))
+                        np.testing.assert_array_equal(np.frombuffer(other, np.int8, codes.size), ~codes.ravel())
                     feeds = {i.name: x[None] for i, x in zip(decoder.get_inputs(), heads)}
                     prediction, = decoder.run(None, feeds)
                     labels, scores, boxes = detections(prediction, threshold)
