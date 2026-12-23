@@ -109,6 +109,7 @@ struct Batch {
   int c, h, w, k, left, stride;
   int rowWords, stripe, step, depth, active, groups;
   int x0, firstY, beginRow, endRow;
+  bool screen, replay;
   int width(int x) const { return rowWords - x < stripe ? rowWords - x : stripe; }
 };
 
@@ -122,6 +123,8 @@ static void loadInputs(const uint32_t *arena, const uint32_t *sram,
   const int step = b.step;
   const int begin = point ? b.x0 : b.beginRow * step;
   const int end = point ? b.x0 + b.rowWords : b.endRow * step;
+  if (b.replay)
+    return;
   for (int offset = begin; offset < end; offset += step) {
     const int count = end - offset < step ? end - offset : step;
     for (int ic = 0; ic < b.c; ++ic) {
@@ -162,16 +165,18 @@ static void pointWindows(WordStream &inputs, Windows &windows,
     int word = 0, lane = 0, base = 0;
     uint32_t low = 0;
   PointLoop:
-    for (int i = 0; i < span * b.c; ++i) {
+    for (int i = 0; i < (b.replay ? 0 : span * b.c); ++i) {
 #pragma HLS PIPELINE II=1
       const uint32_t value = inputs.read();
-      if (word >= b.stripe) {
+      // Retain the first stripe too when a second pass may need it.
+      if (b.screen || word >= b.stripe) {
         if (!(word & 1)) low = value;
         if ((word & 1) || word + 1 == span)
           lines[lane][base + word / 2] = (word & 1) ? low | ((uint64_t)value << 32) : low;
-      } else if (lane < R - 1) {
+      }
+      if (word < b.stripe && lane < R - 1) {
         held[lane][word] = value;
-      } else {
+      } else if (word < b.stripe) {
         Window window;
         for (int r = 0; r < R - 1; ++r) {
 #pragma HLS UNROLL
@@ -189,7 +194,7 @@ static void pointWindows(WordStream &inputs, Windows &windows,
         }
       }
     }
-    for (int start = b.stripe; start < span; start += b.stripe) {
+    for (int start = b.replay ? 0 : b.stripe; start < span; start += b.stripe) {
       const int words = span - start < b.stripe ? span - start : b.stripe;
       base = start / 2;
       word = 0;
@@ -535,6 +540,30 @@ CommitWords:
   }
 }
 
+// Interleave anchors in the weight banks with objectness first, then
+// four coordinates and 80 classes. The program keeps its OIHW layout.
+static int anchorRow(int row) {
+#pragma HLS INLINE
+  const int anchor = row >= 170 ? 2 : row >= 85 ? 1 : 0;
+  const int field = row - 85 * anchor;
+  const int slot = field < 4 ? field + 1 : field == 4 ? 0 : field;
+  return 3 * slot + anchor;
+}
+
+static bool hasCandidate(const uint32_t staged[BatchWords], int words, int cutoff) {
+#pragma HLS INLINE off
+  bool any = false;
+  for (int i = 0; i < 3 * words; ++i) {
+#pragma HLS PIPELINE II=1
+    const uint32_t object = staged[i];
+    for (int p = 0; p < 4; ++p) {
+#pragma HLS UNROLL
+      any |= int(int8_t(object >> (8 * p))) + 128 >= cutoff;
+    }
+  }
+  return any;
+}
+
 // Compact 255 channels staged for up to 64 pixels. Read each objectness
 // word once. Only survivors need class and coordinate reads.
 static int emitCandidates(const uint32_t staged[BatchWords], uint32_t *arena,
@@ -546,10 +575,10 @@ static int emitCandidates(const uint32_t staged[BatchWords], uint32_t *arena,
 #pragma HLS BIND_STORAGE variable=rows type=ram_1p impl=bram
   int count = 0;
   for (int a = 0; a < 3; ++a) {
-    const int base = a * 85 * words;
+    const int base = a * words;
     for (int i = 0; i < words; ++i) {
 #pragma HLS LOOP_TRIPCOUNT min=1 max=16
-      const uint32_t obj = staged[base + 4 * words + i];
+      const uint32_t obj = staged[base + i];
       for (int p = 0; p < 4; ++p) {
         const int shift = 8 * p;
         const int8_t q = (int8_t)(obj >> shift);
@@ -560,7 +589,7 @@ static int emitCandidates(const uint32_t staged[BatchWords], uint32_t *arena,
       FindClass:
         for (int c = 0; c < 80; ++c) {
 #pragma HLS PIPELINE II=1
-          const int8_t score = (int8_t)(staged[base + (5 + c) * words + i] >> shift);
+          const int8_t score = (int8_t)(staged[base + 3 * (5 + c) * words + i] >> shift);
           if (score > best) {
             best = score;
             label = c;
@@ -569,7 +598,7 @@ static int emitCandidates(const uint32_t staged[BatchWords], uint32_t *arena,
         uint32_t coords = 0;
         for (int j = 0; j < 4; ++j) {
 #pragma HLS PIPELINE II=1
-          uint32_t code = (staged[base + j * words + i] >> shift) & 255;
+          uint32_t code = (staged[base + 3 * (1 + j) * words + i] >> shift) & 255;
           coords |= code << (8 * j);
         }
         const unsigned rank = a * plane + 4 * (first + i) + p;
@@ -640,6 +669,8 @@ static void runMac(uint32_t *arena, const flint::ProgramBeat *program,
 #pragma HLS BIND_STORAGE variable=weights type=ram_1p impl=uram
 #endif
 
+  const bool detect = cmd.op == flint::Detect;
+  const bool screen = detect && cmd.b != 0;
   int emitted = 0;
 OutputBlocks:
   for (int m0 = 0; m0 < m; m0 += block) {
@@ -652,7 +683,7 @@ OutputBlocks:
   CacheBiases:
     for (int local = 0; local < active; ++local) {
 #pragma HLS PIPELINE II=1
-      biases[local] = (int32_t)biasBlock.parameter(sram, local);
+      biases[detect ? anchorRow(local) : local] = (int32_t)biasBlock.parameter(sram, local);
     }
     // Keep the eight-filter burst buffer independent of compute width. A
     // wide group takes two or four fills, some of which may be all padding.
@@ -660,7 +691,6 @@ OutputBlocks:
     for (int group = 0; group < groups * Links; ++group) {
       const int remaining = active - group * Filters;
       const int valid = remaining <= 0 ? 0 : remaining < Filters ? remaining : Filters;
-      const int base = (group * Filters / WeightBanks) * depth;
       FilterGroup filters;
       if (valid) {
         const int offset = (m0 + group * Filters) * depth;
@@ -669,7 +699,10 @@ OutputBlocks:
       }
     CacheLanes:
       for (int f = 0; f < Filters; ++f) {
-        const int lane = (group * Filters) % WeightBanks + f;
+        const int row = group * Filters + f;
+        const int slot = detect && row < 255 ? anchorRow(row) : row;
+        const int lane = slot % WeightBanks;
+        const int base = (slot / WeightBanks) * depth;
         const int start = f * depth;
         if (f >= valid) {
         PadWeights:
@@ -708,16 +741,30 @@ OutputBlocks:
 #ifndef __SYNTHESIS__
         assert(words * active <= BatchWords);
 #endif
-        const Batch b{c, h, w, k, (int)cmd.left, stride, words, stripe, step, depth,
-                      active, groups, x0, first, loaded, end};
+        // Screen up to 64 pixels in one stripe. Only batches with a
+        // survivor need a second pass through all 255 output channels.
+        bool keep = true;
+        for (int pass = 0; pass < (screen ? 2 : 1); ++pass) {
+          const bool objectness = screen && pass == 0;
+          const Batch b{c, h, w, k, (int)cmd.left, stride, words,
+                        objectness ? batchWidth : stripe, screen ? batchWidth : step, depth,
+                        objectness ? 3 : active, objectness ? 1 : groups,
+                        x0, first, loaded, end, objectness, pass != 0};
 #ifdef FLINT_MAC_TEST_IO
-        ++mac_batches;
+          ++mac_batches;
 #endif
-        pipelineBatch(arena, sram, staged, input.word(), input.local(), b,
-            weights, biases, lut, x_zero, w_zero, y_zero, silu, multiplier);
+          pipelineBatch(arena, sram, staged, input.word(), input.local(), b,
+              weights, biases, lut, x_zero, w_zero, y_zero, silu, multiplier);
+          if (objectness && !hasCandidate(staged, words, cmd.b)) {
+            keep = false;
+            break;
+          }
+        }
+        if (!keep)
+          continue;
         loaded = end;
         const uint32_t start = offset + y * row_words + x0;
-        if (cmd.op == flint::Detect)
+        if (detect)
           emitted += emitCandidates(staged, arena, offset + 1 + 3 * emitted, oh * ow,
               x0, words, cmd.b);
         else if (output.local())
@@ -727,7 +774,7 @@ OutputBlocks:
       }
     }
   }
-  if (cmd.op == flint::Detect) {
+  if (detect) {
     arena[output.word()] = emitted;
     COUNT_WORD(3);
     COUNT_STAGE(3);

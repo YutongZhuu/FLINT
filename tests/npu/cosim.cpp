@@ -73,7 +73,7 @@ static int run(const Case &t) {
   const bool compact = !std::strcmp(t.name, "compact");
   if (compact) {
     raw[16] = Detect;
-    raw[22] = 128 + 10;
+    raw[22] = 128 + 90;
   }
   // Unit weights. Eight identical input planes scale exactly by 1/8.
   // The cropped stem has three planes of ones and uses unit scale.
@@ -94,10 +94,12 @@ static int run(const Case &t) {
 #endif
   }
   auto pixels = reinterpret_cast<unsigned char *>(arena);
-  for (unsigned i = 0; i < dst; ++i)
-    pixels[i] = pixel(t, i % (t.h * t.w));
+  for (unsigned i = 0; i < dst; ++i) {
+    const unsigned pos = i % (t.h * t.w);
+    pixels[i] = compact && pos < 64 ? 0x80 : pixel(t, pos);
+  }
 
-  std::printf("FLINT_CSIM case=%s commands=%u output_words=%u\n", t.name, n, compact ? 493 : outputs / 4);
+  std::printf("FLINT_CSIM case=%s commands=%u output_words=%u\n", t.name, n, compact ? 49 : outputs / 4);
   std::fflush(stdout);
   flint_npu(program, arena, status, 4 * (data + constants), sizeof(arena), 0);
   if (status[0] || status[1] != n || status[2] || status[3] != FLINT_NPU_KIB * 1024) {
@@ -105,23 +107,21 @@ static int run(const Case &t) {
     return 1;
   }
   if (compact) {
-    // Two batches, including a short tail. Saturated classes tie at
-    // 127, so the earliest saturated class wins.
+    // At -128 the highest objectness is 174 - 128 = 46. Skip that
+    // batch. The tail passes anchors 1 and 2, including a tie at 90.
     auto *out = arena + dst / 4;
-    if (out[0] != 164) return 1;
+    if (out[0] != 16) return 1;
     unsigned j = 1;
-    for (unsigned start : {0U, 64U})
-      for (unsigned a = 0; a < 3; ++a)
-        for (unsigned i = start; i < std::min(start + 64, t.ow); ++i) {
-          auto value = [&](unsigned c) { return std::min(127U, a * 85 + c + pixel(t, i)); };
-          if (value(4) < 10) continue;
-          unsigned label = 0;
-          while (value(5 + label) < value(84)) ++label;
-          unsigned first = a * t.ow + i + (label << 16) + (value(4) << 24);
-          unsigned coords = value(0) + (value(1) << 8) + (value(2) << 16) + (value(3) << 24);
-          if (out[j++] != first || out[j++] != coords || out[j++] != value(84)) return 1;
-        }
-    return j != 493 || out[j] != 0;
+    for (unsigned a = 1; a < 3; ++a)
+      for (unsigned i = 64; i < t.ow; ++i) {
+        auto value = [&](unsigned c) { return std::min(127U, a * 85 + c + pixel(t, i)); };
+        unsigned label = 0;
+        while (value(5 + label) < value(84)) ++label;
+        unsigned first = a * t.ow + i + (label << 16) + (value(4) << 24);
+        unsigned coords = value(0) + (value(1) << 8) + (value(2) << 16) + (value(3) << 24);
+        if (out[j++] != first || out[j++] != coords || out[j++] != value(84)) return 1;
+      }
+    return j != 49 || out[j] != 0;
   }
   for (unsigned i = 0; i < outputs; ++i) {
     const unsigned pos = i % (t.oh * t.ow);
