@@ -43,12 +43,13 @@ cmp build/npu/head0.i8 build/npu/replay/head0.i8
 ```
 
 The default sweep scores 192 combinations without executing the arithmetic.
-Add `SIM_ARGS='--verify build/bus-input.bin'` to `make sim-sweep` to replay
+Add `SIM_ARGS='--verify samples/bus.jpg'` to `make sim-sweep` to replay
 every schedule and check both the raw heads and the decoded output.
+`--verify` also accepts a matching FP32 NCHW `.bin` file.
 
 ## What changes the memory traffic?
 
-Each frame uploads 1,228,800 image bytes and downloads 2,142,000 bytes
+Each default 640×640 frame uploads 1,228,800 image bytes and downloads 2,142,000 bytes
 across the three heads. The modeled **3,370,800 host bytes** exclude the
 one-time program upload. The runner also reads 16 bytes of status per frame.
 

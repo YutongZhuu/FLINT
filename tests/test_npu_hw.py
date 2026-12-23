@@ -18,7 +18,7 @@ from scripts.npu.isa import CONV_PARAMS, SRAM, Buffer, Command, Op, Program
 from scripts.npu.compiler import compile_graph, import_model
 from scripts.npu.pipeline import layer_work, work
 from scripts.npu.reference import Reference
-from scripts.yolo.postprocess_yolo import detections
+from scripts.yolo.postprocess_yolo import detections, report
 from scripts.yolo.preprocess_yolo import geometry, letterbox
 
 
@@ -33,6 +33,7 @@ class TestHardware(unittest.TestCase):
         normal = compile_graph(cls.graph, 256, 64)
         pinned = compile_graph(cls.graph, 256, 64, order="chain", pin=16)
         cls.normal, cls.normal_bytes = normal.program, normal.data
+        cls.normal_macs = normal.useful_macs
         cls.pinned, cls.pinned_bytes = pinned.program, pinned.data
         image = np.fromfile("build/bus-input.bin", np.float32).reshape(1, 3, 640, 640)
         cls.source = image
@@ -345,11 +346,44 @@ class TestHardware(unittest.TestCase):
             self.assertEqual(status[:3], (6, 0, p.resident))
             e.check(p, image, result, tag=40)
 
+    def test_rectangular_detector(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from scripts.npu.__main__ import load_model
+
+        photo = Path("samples/bus.jpg")
+        for width, height in [(640, 384), (512, 640)]:
+            shape = f"{width}x{height}"
+            with self.subTest(shape=shape), TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                model, graph = load_model("models/yolov5n-int8.onnx", shape)
+                plan = compile_graph(graph, 256)
+                self.assertEqual(graph.shape, (3, height, width))
+                self.assertEqual(plan.useful_macs, self.normal_macs * width * height // (640 * 640))
+                host.export(model, graph, folder)
+                (folder / "program.flint").write_bytes(plan.data)
+                host.prepare(folder, folder, photo, probe=True)
+                if width == 512:
+                    # The portrait sample keeps every resized pixel and loses 64 pad columns per side.
+                    pixels = np.fromfile(folder / "input.bin", np.float32)
+                    np.testing.assert_array_equal(pixels, self.source[:, :, :, 64:-64].ravel())
+                runner = [BUILD / "runner", "mock.xclbin", "program.flint"]
+                subprocess.run([*runner, "images.i8", "512", "1", "probe"],
+                               cwd=tmp, check=True, capture_output=True)
+                size = host.finish(folder, folder, probe=True)
+                with redirect_stdout(StringIO()) as reference:
+                    report(photo, folder / "output.bin", size)
+                with Image.open(photo) as image:
+                    image.save(folder / "frame.ppm")
+                run = subprocess.run([*runner, "frame.ppm", "512", "1", "run", "detector.bin"],
+                                     cwd=tmp, check=True, capture_output=True, text=True)
+                self.assertIn(reference.getvalue(), run.stderr)
+
     def test_tied_detections(self):
         # Two overlapping boxes tie. Admitting 15 weaker candidates must
         # preserve which one survives, even across sort algorithm cutoffs.
-        pred = np.zeros((25200, 85), np.float32)
-        pred[:17, :6] = [10, 10, 8, 8, .1, 1]
+        pred = np.zeros((17, 85), np.float32)
+        pred[:, :6] = [10, 10, 8, 8, .1, 1]
         pred[:2, 4] = .9
         pred[1, 0] = 11
         for threshold in (.25, .05):
@@ -451,9 +485,8 @@ class TestHardware(unittest.TestCase):
                 return subprocess.run(args, cwd=d, check=check, capture_output=True, text=True)
 
             host.export(self.model, self.graph, folder)
-            self.source.tofile(folder / "input.bin")
             (folder / "program.flint").write_bytes(self.pinned_bytes)
-            host.prepare(folder, folder, probe=True)
+            host.prepare(folder, folder, Path("samples/bus.jpg"), probe=True)
             size = len(self.pinned_bytes)
             for cus in (1, 2):
                 probe = invoke(cus, "probe")
@@ -485,7 +518,7 @@ class TestHardware(unittest.TestCase):
             self.assertIn("truncated PPM", invoke(*detect, input_path="input.ppm", check=False).stderr)
             # The benchmark retains full head readback for comparison with the probe.
             (folder / "reference.onnx").unlink()
-            host.prepare(folder, folder, probe=False)
+            host.prepare(folder, folder, Path("samples/bus.jpg"), probe=False)
             for cus, *tail in [(2, "benchmark", "0", "3", "2"), (1, "benchmark", "1", "1", "1")]:
                 result = invoke(cus, *tail)
                 self.assertEqual(result.stdout, "")
