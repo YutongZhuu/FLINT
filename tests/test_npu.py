@@ -195,9 +195,9 @@ module {
         for options, digest in [
                 ((256, 64), "e2a2a3786bc459bc6b2ccf6e2513ab768b133edc40ac15dd73a0b44662404025"),
                 ((256, 64, "chain", True, "first", 16),
-                 "a85c1c83dbc39239004375f13e47ea8e1d4fc043432f0e2e6488affcbc7bca8b"),
+                 "984804ce5f3b198c50bc0ff5a43b2630d56658ec94707b59836859223b78f455"),
                 ((128, 8, "graph", False, "reuse"),
-                 "3db789dbed31ef3fdc84789980063ea2052fa3e58d464e2a9fde34f307e573eb")]:
+                 "479835bc3a2c4414082895c7f7e1b46b80aaa1ef43dfa8923bbfda9c7e5be64d")]:
             with self.subTest(options=options):
                 data = compile_graph(self.graph, *options).data
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
@@ -267,6 +267,20 @@ module {
         self.assertLess(tiled["ddr_total"], whole["ddr_total"])
         self.assertGreater(tiled["macs"], whole["macs"])
         self.assertGreater(tiled["constants"], whole["constants"])
+
+    def test_window_reuse(self):
+        plan = compile_graph(self.graph, 256, order="chain", policy="reuse")
+        self.ref.check(plan.data, self.image)
+        commands = plan.program.commands
+        pools = [c for c in commands if c.op == Op.MAXPOOL]
+        self.assertEqual(len(pools), 3)
+        self.assertTrue(all(c.a & c.dst & SRAM for c in pools))
+        repeated = [c for c in commands if c.passes == 4]
+        self.assertEqual(len(repeated), 1)
+        self.assertTrue(repeated[0].a & SRAM)
+        base = compile_graph(self.graph, 256).program
+        self.assertEqual(len(commands), len(base.commands))
+        self.assertLess(machine.measure(plan.program)["ddr_total"], machine.measure(base)["ddr_total"])
 
     def test_resident_constants(self):
         plan = compile_graph(self.graph, 256, 64, order="chain", pin=16)

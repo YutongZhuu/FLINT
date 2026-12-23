@@ -62,26 +62,21 @@ The existing MAC weight, line and accumulator buffers are separate.
 | SRAM (KiB) | Whole tensors | With tiling allowed | Order | Placement | Row cap |
 | ---: | ---: | ---: | --- | --- | ---: |
 | 0 | 40.968 | 40.968 | graph | first | 0 |
-| 64 | 40.558 | 35.942 | chain | reuse | 16 |
+| 64 | 40.558 | 35.890 | chain | reuse | 16 |
 | 128 | 37.998 | 31.778 | graph | first | 32 |
-| 256 | 33.237 | 27.588 | graph | first | 64 |
-| 512 | 26.222 | 21.788 | chain | reuse | 32 |
-| 1,024 | 16.187 | 13.175 | graph | reuse | 16 |
-| 2,048 | 7.739 | 7.739 | graph | first | 0 |
+| 256 | 32.520 | 27.192 | chain | reuse | 64 |
+| 512 | 24.635 | 20.159 | chain | first | 32 |
+| 1,024 | 15.931 | 12.919 | chain | first | 16 |
+| 2,048 | 7.739 | 5.319 | chain | reuse | 64 |
 | 4,096 | 5.282 | 5.282 | graph | first | 0 |
 
-At 256 KiB, tiling four pairs cuts external requests by 17.0%. The number of
-commands rises from 76 to 200. Recomputing halo rows costs 9,175,040 MACs
-(0.41% more). Useful MACs per external byte rise from 67.22 to 80.98.
-The numerator stays at 2,234,060,800 model MACs so recomputation gets no
-credit. The three detection heads remain live until the program completes.
-
-For a **fixed 256 KiB budget**, reserving 16 KiB for whole convolution
-constant records yielded 27.507 MB with 282 commands, only 0.29% less
-traffic than the default. Reserving 64 KiB raised the minimum to 30.253 MB.
-At 512 KiB the best sampled result used the full budget for activations.
-The default keeps that simpler allocation. If hardware resources allow,
-test the 512 KiB schedule next to the 256 KiB baseline.
+At 256 KiB, `--order chain --policy reuse` keeps the three max pools and
+the input to a four-pass convolution in SRAM. Untiled, the model uses
+76 commands. A 64-row cap cuts logical traffic by 16.4% but raises the
+count to 166 commands and adds 7,864,320 halo MACs. Reserving 16 KiB
+for constants lowers traffic to 27.072 MB with 280 commands. Compare
+[board timings](npu-hardware.md#verified-kv260-configuration) only for
+the same order, placement and tile settings.
 
 The [traffic model](../scripts/npu/machine.py) counts activation reads
 including output-channel passes, writes, constant fetches, tile halos
@@ -107,14 +102,17 @@ one or more `flint_isa.conv` instructions. Run
    activations therefore execute in the simulated stream. Pooling and
    nearest resize use INT8.
 2. [Scheduling](../compiler/Lower.cpp) follows graph order or
-   prioritizes a ready sole consumer (`--order chain`). It places channel
+   prioritizes a ready sole consumer (`--order chain`). At a fork, chain
+   runs a pointwise map early so that its source can die before the
+   branches rejoin. The planner places channel
    branches at consecutive offsets of a shared allocation spanning all
    uses of the slices. This eliminates 13 joins on this model. `--copy`
    emits explicit transfers to compare the cost.
-3. `--policy first` allocates whole values by first use. `reuse` tries
-   more frequently referenced values per live layer first. Both use
-   first fit over closed live intervals. Long-lived or oversized values
-   can use device DDR directly.
+3. `--policy first` allocates whole values by first use. `reuse` ranks
+   values by estimated DDR read requests saved per SRAM byte per live
+   layer. It counts input passes, up to 256 bytes per burst, row limits
+   on spatial reads and single-word pool reads. Both policies use first
+   fit over closed live intervals.
 4. `--rows N` caps the final output height of each tile. Zero disables
    tiling. For adjacent convolutions with a single-use DDR intermediate,
    the scheduler looks for scratch space free over both calls. It works

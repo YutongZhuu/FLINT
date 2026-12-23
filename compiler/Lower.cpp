@@ -129,6 +129,14 @@ struct Planner {
           auto *user = *prev.getUsers().begin();
           if (!isa<OutputOp>(user) && available(user))
             next = llvm::find(pending, user);
+        } else {
+          // Materialize a fork's conversion now so the original can die
+          // after its other consumer, before the branches join.
+          auto map = llvm::find_if(pending, [&](Operation *op) {
+            return isa<MapOp>(op) && op->getOperand(0) == prev;
+          });
+          if (map != pending.end())
+            next = map;
         }
       }
       require(next != pending.end() && available(*next), "unscheduled operand");
@@ -144,6 +152,43 @@ struct Planner {
   }
   Region buffer(Value x) const {
     return region(x, alloc.lookup(root(x)).addr + aliases.lookup(x).second);
+  }
+
+  static unsigned inputPasses(const Command &c) {
+    if (c.op != Conv)
+      return 1;
+    unsigned depth = c.c * c.k * c.k / 4;
+    unsigned block = depth <= 128 ? 256 : depth <= 256 ? 128 : 64;
+    return (c.m + block - 1) / block;
+  }
+
+  // Estimate read requests saved per byte of SRAM per live layer. The
+  // activation port bursts up to 64 words. Spatial loaders stop at row
+  // boundaries and the padded pool loop reads one word at a time.
+  void prioritizeReads() {
+    llvm::DenseMap<Value, uint64_t> reads;
+    for (auto *op : layers) {
+      if (joined.contains(op->getResult(0)))
+        continue;
+      unsigned span = 256, passes = 1;
+      if (isa<ConvOp>(op)) {
+        auto c = compute(op);
+        passes = inputPasses(c);
+        if (c.k > 1)
+          span = std::min(span, c.w);
+      } else if (isa<PoolOp>(op)) {
+        span = 4;
+      } else if (isa<ResizeOp>(op)) {
+        span = std::min(span, region(op->getOperand(0)).w);
+      }
+      for (Value v : op->getOperands())
+        reads[root(v)] += uint64_t(passes) * ((region(v).size() + span - 1) / span);
+    }
+    auto score = [&](Value x) {
+      const auto &a = alloc[x];
+      return double(reads.lookup(x)) / a.size / (a.stop - a.start + 1);
+    };
+    llvm::stable_sort(roots, [&](Value x, Value y) { return score(x) > score(y); });
   }
 
   void place() {
@@ -169,11 +214,10 @@ struct Planner {
         offset += region(x).size();
       }
     }
-    llvm::DenseMap<Value, unsigned> uses;
     for (unsigned i = 0; i < layers.size(); ++i) {
       auto touch = [&](Value v) {
         auto x = root(v);
-        if (!uses[x]++) {
+        if (!alloc.count(x)) {
           roots.push_back(x);
           alloc[x] = {i, i, 0, region(x).size()};
         }
@@ -183,12 +227,8 @@ struct Planner {
       for (Value v : layers[i]->getOperands())
         touch(v);
     }
-    if (opts.reuse) {
-      auto score = [&](Value x) {
-        return double(uses[x]) / (alloc[x].stop - alloc[x].start + 1);
-      };
-      llvm::stable_sort(roots, [&](Value x, Value y) { return score(x) > score(y); });
-    }
+    if (opts.reuse)
+      prioritizeReads();
     for (Value x : roots) {
       auto &a = alloc[x];
       if (external.contains(x)) {
@@ -244,15 +284,10 @@ struct Planner {
   uint64_t cost(ArrayRef<Command> steps) const {
     uint64_t bytes = 64 * steps.size();
     for (auto &c : steps) {
-      unsigned passes = 1;
-      if (c.op == Conv) {
-        unsigned depth = c.c * c.k * c.k / 4;
-        unsigned block = depth <= 128 ? 256 : depth <= 256 ? 128 : 64;
-        passes = (c.m + block - 1) / block;
+      if (c.op == Conv)
         bytes += params.sizes.lookup(c.params);
-      }
       if (!c.input().local())
-        bytes += uint64_t(c.input().size()) * passes;
+        bytes += uint64_t(c.input().size()) * inputPasses(c);
       if (!c.output().local())
         bytes += c.output().size();
     }
