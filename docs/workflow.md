@@ -48,11 +48,11 @@ permits only that helper with no arguments.
 Setup leaves the active firmware alone. Rerun it to update the helper.
 
 `make hls-deploy` then streams the archive to the helper using `sudo -n`.
-SSH authentication still applies. Boards without the helper keep the
-interactive sudo prompt. The helper checks the FLINT file list, metadata
-and SHA-256 manifest before unloading the FPGA. It ignores the archive's
-interactive installer. If activation fails it attempts to reload the
-previous FLINT image.
+SSH authentication still applies. Boards without the installed helper
+run the same code from the checkout with an interactive sudo prompt.
+Both paths check the six firmware files, metadata and SHA-256 manifest
+before unloading the FPGA. If activation fails, the helper attempts to
+reload the previous FLINT image.
 
 **Only grant this to an account you trust to program the FPGA and load
 device tree overlays.** The manifest detects corruption. Anyone who can
