@@ -14,17 +14,22 @@ fetch() {
   printf '%s  %s\n' "$sum" "$file" | shasum -a 256 --check
 }
 
-if [[ ! -x toolchains/mlir/bin/mlir-tblgen || ! -f toolchains/mlir/lib/libonnx.dylib ]]; then
+if [[ ! -x toolchains/mlir/bin/mlir-tblgen || ! -f toolchains/mlir/lib/libonnx.dylib ||
+      ! -x toolchains/mlir/bin/ld.lld ]]; then
+  action=create
   if [[ -e toolchains/mlir ]]; then
-    echo 'Existing toolchains/mlir is incomplete. See docs/compiler.md for custom prefixes.' >&2
-    exit 1
+    if [[ -L toolchains/mlir || ! -d toolchains/mlir/conda-meta ]]; then
+      echo 'Existing toolchains/mlir is incomplete. See docs/compiler.md for custom prefixes.' >&2
+      exit 1
+    fi
+    action=install
   fi
   fetch build/micromamba.tar.bz2 9288bb5412a65b1f71ee0651292750fe53c91bd49561707a5d4d164d6afdeb6f \
     https://micro.mamba.pm/api/micromamba/osx-arm64/2.10.0
   tar -xjf build/micromamba.tar.bz2 -C build bin/micromamba
-  build/bin/micromamba create --yes --no-rc --root-prefix "$PWD/build/mamba" \
+  build/bin/micromamba "$action" --yes --no-rc --root-prefix "$PWD/build/mamba" \
     --prefix "$PWD/toolchains/mlir" -c conda-forge \
-    mlir=20.1.8 llvmdev=20.1.8 libonnx=1.24.0
+    mlir=20.1.8 llvmdev=20.1.8 lld=20.1.8 libonnx=1.24.0
 fi
 
 # Use the official CPU kernels for parity with the Python reference wheel.

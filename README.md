@@ -22,6 +22,9 @@ make run-local IMAGE=path/to/photo.jpg
 ```
 
 The local runner executes the HLS C++ source behind a mock XRT interface.
+`make arm-check` also cross-links the Linux Arm runner against Ubuntu's
+XRT packages without needing Vitis, a board or SSH. Its output stays in
+`build/arm-check/`. Use `make build` with the board's XRT for deployment.
 Use `make simulate` for the Python interpreter and `make sim-sweep` to
 compare memory schedules. `make mac-profile` compares stage work across
 8, 16 and 32 channels and benchmarks the INT8 graph on the local CPU.
