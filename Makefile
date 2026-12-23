@@ -10,7 +10,7 @@ help:
 	  'make test            Run local compiler, kernel, host and runner checks (SWEEP=1 for 120 more schedules)' \
 	  'make run-local       Run the native kernel and print detections (IMAGE=path)' \
 	  'make mac-profile     Compare pipeline work and local ONNX Runtime CPU latency' \
-	  'make hls-cosim       Profile stage stalls locally on a Vitis HLS host (MAC_CHANNELS=16)' \
+	  'make hls-cosim       Run RTL on the Vitis host (COSIM_CASE=minimal, diagnose or full)' \
 	  'make simulate        Verify a program against ONNX Runtime (SIM_ARGS=...)' \
 	  'make sim-sweep       Compare placement and tiling schedules' \
 	  '' \
@@ -41,7 +41,8 @@ build $(inference): .venv/.onnxruntime
 test: build/bus-input.bin .venv/.onnxruntime build/npu/engine256.so build/npu/engine512.so \
       build/npu/engine256x8.so build/npu/engine256x32.so build/npu/runner build/npu/runner-dual \
       build/npu/cosim
-	@build/npu/cosim
+	@build/npu/cosim full
+	@build/npu/cosim diagnose
 	@.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 
 simulate: build/bus-input.bin .venv/.onnxruntime
@@ -51,7 +52,11 @@ sim-sweep: .venv/.onnxruntime
 	@.venv/bin/python -m scripts.npu sweep $(SIM_ARGS)
 
 hls-cosim:
-	@vitis_hls -f scripts/vitis/cosim.tcl
+	@if command -v vitis-run >/dev/null 2>&1; then \
+	  vitis-run --mode hls --tcl scripts/vitis/cosim.tcl; \
+	else \
+	  vitis_hls -f scripts/vitis/cosim.tcl; \
+	fi
 
 mac-profile: build/bus-input.bin .venv/.onnxruntime
 	@.venv/bin/python -m scripts.npu.pipeline

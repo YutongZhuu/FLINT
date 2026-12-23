@@ -26,12 +26,17 @@ See `make help` for the full list.
 
 ## Run on the KV260
 
+**Hardware validation is blocked.** At 200 MHz the [16-channel probes timed
+out and the 32-channel build missed timing](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387).
+Keep the working PR #17 image on the board while running the
+[16-channel RTL diagnostic](docs/npu-hardware.md#profile-the-pipeline).
+
 Complete the [one-time setup](docs/workflow.md#one-time-setup).
 Trusted board administrators can optionally run
 [`make hls-deploy-setup`](docs/workflow.md#optional-passwordless-firmware-deployment)
 to enable passwordless firmware deployment.
 
-The following sequence builds the firmware and host software, then checks
+After RTL validation, the following sequence builds firmware and host software, then checks
 two frames and prints sample detections. **Deployment interrupts
 anyone using the FPGA.**
 
@@ -41,8 +46,7 @@ make hls-deploy health probe run
 make benchmark
 ```
 
-The wide array has native coverage. Synthesis, fit, timing and board
-throughput still need verification. See the [build options](docs/workflow.md#configuration)
+See the [build options](docs/workflow.md#configuration)
 for other array widths and the optional dual-CU design.
 
 - [Build and run](docs/workflow.md) explains deployment, benchmarking and profiling.

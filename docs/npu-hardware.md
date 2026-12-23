@@ -6,9 +6,27 @@ The default compute unit (CU) executes the stream in order with one
 activation arena in DDR, one on-chip scratchpad and one [16-channel
 MAC array](mac.md). A second CU is optional for independent frames.
 
-**Validation status** — The pipelined kernel and runner have been exercised
-natively. Synthesis, timing, resource fit and board execution for this
-design still need verification.
+**Board validation is blocked.** The [KV260 report for `a36b22a`](https://github.com/YutongZhuu/FLINT/pull/18#issuecomment-7979264387)
+covers one CU with 256 KiB of SRAM, a 200 MHz NPU target, counters and
+Vitis 2024.2. Both widths synthesized after the SRAM fix. All nine
+convolution loops achieved II=1. That describes scheduling within each
+loop. It does not demonstrate that a transaction completes.
+
+| Channels | Routed setup WNS | Hold WHS | Result |
+| ---: | ---: | ---: | --- |
+| 16 | +0.004 ns | +0.010 ns | Both hardware probes timed out after 60 seconds |
+| 32 | −0.118 ns | +0.006 ns | 581 failing setup endpoints, no deployable bitstream |
+
+The 16-channel CU reached START on both the tiled 200-command program and
+the untiled 76-command program. The launch error followed the wait and
+abort. The verified PR #17 image subsequently ran both control frames.
+Keep that image active during RTL investigation. Neither width has a
+valid FPS result.
+
+The 32-channel implementation missed setup on 367 fixed 300 MHz AXI
+endpoints and 214 NPU endpoints. The worst paths involve the AXI
+downsizer and the SRAM enable respectively. Lowering the NPU clock
+alone leaves the AXI constraint unchanged.
 
 ## Run without Xilinx tools
 
@@ -33,30 +51,63 @@ Run `make mac-profile` locally for [stage counts and the CPU baseline](mac.md#co
 The native stream substitute checks for missing or extra packets. Its
 queues are unbounded because C simulation runs stages sequentially.
 
-For cycle and stall measurements, run the following **on a Vitis 2022.1
-host** from this checkout with the Vitis environment loaded.
+The original RTL run reached 0 of 4 completed transactions at simulation
+time `128000` before the 45-minute wall limit. A partial waveform was
+retained. There was no explicit deadlock report. The first case used
+a DDR-only 1×1 convolution, bypassing the SRAM commit. The board probes
+start with a 6×6 convolution and the timeout does not identify the stalled
+command.
+
+Start on the Vitis host with one 16-channel DDR convolution. No board or
+place-and-route job is needed. Use the repository root with the Vitis
+environment loaded.
 
 ```sh
-make hls-cosim MAC_CHANNELS=16
-make hls-cosim MAC_CHANNELS=32
+make hls-cosim MAC_CHANNELS=16 COSIM_CASE=minimal
 ```
 
-The [Tcl script](../scripts/vitis/cosim.tcl) recreates `build/cosim-<width>`
-for the [KV260 part](https://xilinx.github.io/xup_high_level_synthesis_design_flow/index.html)
-at a 5 ns target period. The [test bench](../tests/npu/cosim.cpp) checks
-four launches covering pointwise and spatial convolution in DDR and SRAM.
-A 260-pixel spatial row forces a second SRAM batch containing one word
-per channel. Check the `CommitWords` interval outside the dataflow region
-alongside the five processes inside it. The co-simulation uses
-the kernel's bounded FIFOs and enables
-[dataflow profiling](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/cosim_design).
-Open `pipelineBlock` in the project's
-[Dataflow Viewer](https://docs.amd.com/r/2022.1-English/ug1399-vitis-hls/Dataflow-Viewer).
-Record each process's latency, interval, time blocked on reads and writes,
-and peak channel occupancy. If `macStripes` waits for windows, inspect
-`loadInputs` and `formWindows`. If result writes block, inspect `requantize`
-and `storeOutputs`. These short cases check the pipeline under simulated
-memory timing. Use the board for whole-frame latency.
+The [script](../scripts/vitis/cosim.tcl) uses absolute source paths so that
+the generated C simulation makefile includes `Npu.cpp` after a directory
+change. Each run creates a new project under `build/` and prints its path.
+The [bench](../tests/npu/cosim.cpp) checks the status and every output byte.
+At 16 channels the minimal case has 32 input words, eight windows, four
+packets per result link and 64 output words. These totals fit inside
+their respective FIFOs.
+
+If the minimal case stalls, run `COSIM_CASE=copy` to check the control and
+memory path without convolution. If the minimal case passes, run
+`COSIM_CASE=diagnose`. Each name below also selects one transaction.
+
+| RTL transaction | Case | What it exercises at 16 channels |
+| ---: | --- | --- |
+| 1 | `copy` | Four DDR bytes, no MAC pipeline |
+| 2 | `minimal` | One 1×1 output group |
+| 3 | `partial` | 33 filters, partial final group |
+| 4 | `results` | 48 packets per 32-entry result FIFO, 528 output words |
+| 5 | `codes` | 2,112 words through the 2,048-entry output FIFO |
+| 6 | `local` | Small 1×1 with SRAM load, commit and store |
+| 7 | `stem-ddr` | Cropped 6×6 stem with 640-pixel input rows in DDR |
+| 8 | `stem-sram` | Same stem in SRAM, second batch reuses the line buffer |
+| 9 | `original` | First transaction of the original four-case test |
+
+Total traffic can exceed FIFO capacity as the consumer drains it. Check
+actual occupancy and blocked reads or writes. Use the simulator's completed
+RTL transactions and advancing simulation time. C test labels can appear
+before RTL starts. Save the last kernel start/done transitions, outstanding
+AXI reads and write responses, and any deadlock report.
+
+`COSIM_TRACE=port` is the default. Set `COSIM_TRACE=all` for internal
+handshakes in a small stalled case. The [trace options](https://docs.amd.com/r/2024.2-English/ug1399-vitis-hls/cosim_design)
+also accept `none`. Multi-transaction runs enable
+[Dataflow Viewer profiling](https://docs.amd.com/r/2024.2-English/ug1399-vitis-hls/Dataflow-Viewer).
+Inspect `loadInputs` and `formWindows` when the MAC waits for input.
+For blocked result writes, inspect `requantize`, `storeOutputs` and AXI
+responses. Inspect `CommitWords` outside the pipeline for local outputs.
+
+Finally run `make hls-cosim MAC_CHANNELS=16 COSIM_CASE=full` for the
+original four DDR and SRAM 1×1 and 3×3 transactions. This is still the
+default suite. Confirm RTL completion and correct outputs before another
+implementation or board run.
 
 ## Build and check on the KV260
 
