@@ -1,6 +1,10 @@
 """Exercise the comment generator with synthetic run directories and XRT outputs."""
+import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -27,7 +31,7 @@ class TestProfileSuite(unittest.TestCase):
         (self.folder / "output.bin").write_bytes(b"verified")
         (self.folder / "plan.json").write_text(json.dumps(
             {"summary": {"commands": 200, "ddr_total": 27587668, "useful_mac_per_byte": 80.98}}))
-        self.firmware = dict(profile="counters", cus="2", sram_kib="256", xclbin_sha256="abcd")
+        self.firmware = dict(profile="counters", abi="npu-v1", cus="2", sram_kib="256", xclbin_sha256="abcd")
         build = patch.object(suite, "BUILD", self.root)
         build.start()
         self.addCleanup(build.stop)
@@ -35,11 +39,48 @@ class TestProfileSuite(unittest.TestCase):
     def run_board(self, action, *args, **settings):
         if action == "health":
             return self.firmware
+        log = "FLINT_FIRMWARE " + " ".join(f"{k}={v}" for k, v in self.firmware.items()) + "\n"
         if action != "probe":
-            (self.folder / "run.log").write_text(
-                f"FLINT_BENCHMARK runs={settings['RUNS']} warmup={settings['WARMUP']} "
-                f"inflight={1 + settings['ASYNC']} fps=3.25 batch_p50_ms=307 batch_p95_ms=310\n")
+            log += (f"FLINT_BENCHMARK runs={settings['RUNS']} warmup={settings['WARMUP']} "
+                    f"inflight={1 + settings['ASYNC']} fps=3.25 batch_p50_ms=307 batch_p95_ms=310\n")
+        (self.folder / "run.log").write_text(log)
         return self.folder
+
+    def test_reject_changed_firmware(self):
+        for change_at in ("probe", "benchmark", "profile"):
+            def swap(action, *args, **settings):
+                folder = self.run_board(action, *args, **settings)
+                if action == change_at:
+                    log = folder / "run.log"
+                    log.write_text(log.read_text().replace("xclbin_sha256=abcd", "xclbin_sha256=ef01"))
+                return folder
+
+            with self.subTest(action=change_at), patch.object(suite, "run", side_effect=swap):
+                with self.assertRaisesRegex(ValueError, "Firmware changed"):
+                    suite.collect()
+
+    def test_board_loads_hashed_copy(self):
+        # Replace the active image just before the stand-in runner opens its path.
+        active = self.root / "active"
+        active.mkdir()
+        (active / "build-info").write_text("counters npu-v1 256 1\n")
+        (active / "flint.xclbin").write_bytes(b"original")
+        (self.root / "request").write_text("probe 1 1 1\n")
+        script = Path("scripts/kv260/run.sh").read_text()
+        (self.root / "run.sh").write_text(script.replace("/lib/firmware/xilinx/flint", '"$runtime/active"'))
+        runner = self.root / "npu_runner"
+        runner.write_text('#!/bin/bash\nset -e\necho replacement > ../active/flint.xclbin\ncat "$1" > loaded\n')
+        runner.chmod(0o755)
+        if not shutil.which("sha256sum"):
+            tool = self.root / "sha256sum"
+            tool.write_text('#!/bin/bash\nexec shasum -a 256 "$@"\n')
+            tool.chmod(0o755)
+        subprocess.run(["bash", "run.sh"], cwd=self.root, capture_output=True, check=True,
+                       env=dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}"))
+        results = self.root / "results"
+        self.assertEqual((results / "loaded").read_bytes(), b"original")
+        logged = suite.record((results / "run.log").read_text(), "FLINT_FIRMWARE")
+        self.assertEqual(logged["xclbin_sha256"], hashlib.sha256(b"original").hexdigest())
 
     def test_two_cus(self):
         with patch.object(suite, "run", side_effect=self.run_board) as run:

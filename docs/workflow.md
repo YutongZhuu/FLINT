@@ -181,6 +181,7 @@ and a human-readable message.
 | `FLINT_CPU` | Host OS, CPU architecture, ONNX Runtime thread setting and warm INT8 graph latency |
 | `FLINT_PLAN`, `FLINT_COMPUTE`, `FLINT_SWEEP` | Schedule, MAC count and useful MACs per modeled DDR byte |
 | `FLINT_MEMORY`, `FLINT_TRAFFIC`, `FLINT_DDR`, `FLINT_SPILL`, `FLINT_SRAM` | Compiler estimates per frame. DDR totals include commands and constants. |
+| `FLINT_FIRMWARE` | Profile, ABI, SRAM, CU count and SHA-256 digest of the XCLBIN at health check or launch |
 | `FLINT_PROGRAM`, `FLINT_IO` | One-time program upload and per-frame input, head and status sizes |
 | `FLINT_CU`, `FLINT_BATCH` | Per-CU status and elapsed time for the cold batch and the probe's second batch |
 | `FLINT_VERIFY`, `FLINT_DETECTIONS`, `FLINT_DETECTION` | Correctness checks, detection count and individual boxes in original image pixels |
@@ -222,6 +223,12 @@ size in KB and by 1,000, then divide by the expected launches per active
 CU shown in that section (eight for counters, two for trace). The average
 size can be rounded. The top-transfer table can select a different port between runs.
 Compare host latency separately from these port measurements.
+
+Before timing each invocation, the board copies the active XCLBIN into the
+run directory on the board, hashes that copy and gives the same file to XRT.
+The suite checks the digest and firmware metadata in every probe, benchmark
+and profile log against the initial health check. If any differ, the suite
+stops. Repeat the full suite after selecting one firmware image.
 
 The report labels modeled DDR traffic and includes selected XRT summary
 rows. Missing counter labels are flagged for review. Local synthesis and

@@ -8,7 +8,11 @@ read -r mode abi kib cus < "$fw/build-info"
   { echo "FLINT_ERROR stage=runner Expected FLNT v1 firmware. Build and deploy it first." >&2; exit 2; }
 unset XCL_EMULATION_MODE XRT_INI_PATH
 read -r action warmup runs workers < request
-command=("$runtime/npu_runner" "$fw/flint.xclbin" "$runtime/program.flint" "$runtime/images.i8" "$kib" "$cus")
+# A deployment can replace the active path between suite calls. Hash and
+# load the same private copy, outside the measured interval.
+cp "$fw/flint.xclbin" "$runtime/flint.xclbin"
+digest=$(sha256sum flint.xclbin)
+command=("$runtime/npu_runner" "$runtime/flint.xclbin" "$runtime/program.flint" "$runtime/images.i8" "$kib" "$cus")
 case "$action" in
   run|probe) command+=("$action") ;;
   benchmark|profile)
@@ -34,7 +38,11 @@ if [[ $action == profile ]]; then
   mkdir profile
   cd profile
 fi
-"${command[@]}" 2>&1 | tee "$runtime/results/run.log" >&2
+{
+  printf 'FLINT_FIRMWARE profile=%s abi=%s sram_kib=%s cus=%s xclbin_sha256=%s\n' \
+    "$mode" "$abi" "$kib" "$cus" "${digest%% *}"
+  "${command[@]}"
+} 2>&1 | tee "$runtime/results/run.log" >&2
 if [[ $action == profile ]]; then
   mv heads.i8 ..
   [[ -s xrt.run_summary && ( -s summary.csv || -s profile_summary.csv ) ]] ||
