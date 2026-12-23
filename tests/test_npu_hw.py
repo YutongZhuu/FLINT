@@ -411,7 +411,10 @@ class TestHardware(unittest.TestCase):
                     (987, 645, synthetic, np.nextafter(np.float32(.25), np.float32(1))),
                     (640, 640, self.heads, 1), (640, 371, self.heads, .25),
                     (3, 41, self.heads, .25), (1, 16384, self.heads, .25),
-                    (16384, 1, self.heads, .25), (1920, 1080, self.heads, .25)]:
+                    (16384, 1, self.heads, .25), (2, 1280, self.heads, .25),
+                    (9, 1920, self.heads, .25), (1280, 720, self.heads, .25),
+                    (1920, 1080, self.heads, .25), (2560, 91, self.heads, .25),
+                    (3840, 119, self.heads, .25)]:
                 with self.subTest(width=w, height=h, threshold=threshold):
                     rgb = np.random.default_rng(w).integers(0, 256, (h, w, 3), np.uint8)
                     path = folder / "frame.ppm"
@@ -422,7 +425,7 @@ class TestHardware(unittest.TestCase):
                                                     path, str(threshold)],
                                                    input=b"".join(x.tobytes() for x in heads))
                     np.testing.assert_array_equal(np.frombuffer(data, np.int8, codes.size), codes.ravel())
-                    if (w, h) in ((810, 1080), (640, 640)):
+                    if (w, h) in ((810, 1080), (640, 640), (1920, 1080)):
                         # A different input calibration must also remap the padding.
                         tables = bytearray((folder / "detector.bin").read_bytes())
                         tables[4:260] = bytes(v ^ 255 for v in tables[4:260])
@@ -484,7 +487,7 @@ class TestHardware(unittest.TestCase):
             (folder / "program.flint").write_bytes(self.pinned_bytes)
             count = frames(Path("samples/bus.jpg"), folder / "frames", 4)
             command = [BUILD / "runner", "mock.xclbin", "program.flint", "frames", "512", "1",
-                       "stream", "detector.bin", str(count), "4", "1"]
+                       "stream", "detector.bin", str(count), "4", "10"]
             result = subprocess.run(command, cwd=d, check=True, capture_output=True, text=True)
             self.assertIn("FLINT_VERIFY stage=stream status=pass frames=4 sources=3", result.stderr)
             self.assertEqual(result.stderr.count("FLINT_PROGRAM "), 1)
@@ -496,13 +499,17 @@ class TestHardware(unittest.TestCase):
                 ids = [int(r["id"]) for r in delivered]
                 self.assertEqual(ids, sorted(set(ids)))
                 self.assertEqual([int(r["source"]) for r in delivered], [i % count for i in ids])
-                self.assertEqual([float(r["arrival_ms"]) for r in delivered], ids)
+                self.assertEqual([float(r["arrival_ms"]) for r in delivered], [10 * i for i in ids])
                 dropped = [int(line.split()[2].split("=")[1]) for line in result.stderr.splitlines()
                            if line.startswith(f"FLINT_DROP mode={mode} ")]
                 self.assertEqual(sorted(ids + dropped), list(range(4)))
                 self.assertEqual(bool(dropped), mode == "latest")
-                self.assertIn(f"FLINT_STREAM mode={mode} period_ms=1 delivered={len(ids)} "
-                              f"dropped={len(dropped)} ", result.stderr)
+                summary = next(line for line in result.stderr.splitlines()
+                               if line.startswith(f"FLINT_STREAM mode={mode} "))
+                self.assertIn(f"period_ms=10 delivered={len(ids)} dropped={len(dropped)} ", summary)
+                # The mock kernel takes longer than the entire 30 ms arrival
+                # window. The next resize should go straight to the last frame.
+                self.assertIn(f" resizes={len(ids)} ", summary)
             (folder / "frames/1.ppm").unlink()
             failed = subprocess.run(command, cwd=d, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0)

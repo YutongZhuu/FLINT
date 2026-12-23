@@ -84,13 +84,16 @@ exactly. The stream log includes source indices, frame IDs and all drops.
 once. Set `RUNS` to limit or cycle the sequence. Without a directory the
 demo cycles the sample, its mirror and a 90° rotation for ten frames.
 
-`PERIOD_MS` defaults to 200. A positive period adds a third pass that takes
-the newest available frame and refreshes stale input once before launch.
-Zero requests frames on demand. `FLINT_STREAM` reports delivered FPS,
-arrival-to-box p50/p95, mean stage times, maximum waiting backlog and
-process CPU use (100% per core). Timing starts with staged RGB files on
-the runner and excludes SSH, setup and warmup. `FLINT_IO` lists logical
-sync sizes. Physical DDR traffic and energy require separate measurements.
+`PERIOD_MS` defaults to 200. Zero requests frames on demand. A positive
+period adds a latest-frame pass. When the fastest batch spans two or
+more periods, the CPU delays the next resize for a newer frame. This
+can leave the FPGA briefly idle. The CPU refreshes once if the prepared
+frame still waits a full period. `FLINT_STREAM` reports delivered FPS,
+arrival-to-box p50/p95, mean stage times, maximum waiting backlog,
+resizes including discarded work and process CPU use (100% per core).
+Timing starts with staged RGB files on the runner and excludes SSH,
+setup and warmup. `FLINT_IO` lists logical sync sizes. Physical DDR
+traffic and energy require separate measurements.
 
 On the [KV260 with one 200 MHz CU](https://github.com/YutongZhuu/FLINT/pull/30#issuecomment-7985521150),
 ordered replay raised unpaced throughput from 3.282 to 4.531 FPS, with
