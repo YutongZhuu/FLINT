@@ -3,7 +3,7 @@
 `make build` runs the [MLIR compiler](compiler.md) and builds the Arm XRT
 runner in `build/kv260/`. The [host tools](../scripts/npu/host.py) extract
 the input quantizer and detection tables from the same ONNX model.
-Rebuild after changing the host code. The detector uses FLNT v1 firmware.
+Rebuild after changing the host code or weights. The detector uses FLNT v1 firmware.
 
 | File | Purpose |
 | --- | --- |
@@ -12,6 +12,14 @@ Rebuild after changing the host code. The detector uses FLNT v1 firmware.
 | `detector.bin` | Calibrated RGB, probability and box-size tables plus labels |
 | `quantize.onnx`, `decode.onnx`, `reference.onnx` | Independent dense verification on the Mac |
 | `commands.txt`, `plan.json`, `traffic.csv` | Instruction listing, placement and logical requests |
+
+To reproduce the INT8 weights, use the bundled FP16 weights, the scales
+in the INT8 graph and the [COCO128 images](https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip).
+Calibration samples 16 images without labels and needs no firmware build.
+
+```sh
+.venv/bin/python -m scripts.yolo.calibrate coco128/images/train2017 build/calibrated.onnx
+```
 
 ## Run the detector
 

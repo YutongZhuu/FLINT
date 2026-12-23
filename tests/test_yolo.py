@@ -9,6 +9,7 @@ import onnxruntime as ort
 
 from native_engine import Engine
 from scripts.npu.isa import CONV_PARAMS, Command, Op
+from scripts.yolo.calibrate import fit
 from scripts.yolo.postprocess_yolo import NAMES
 
 
@@ -74,6 +75,16 @@ def replay(model, image):
 
 
 class TestYOLOLayers(unittest.TestCase):
+    def test_correlated_rounding(self):
+        # Each pair of inputs is identical. Independent rounding to zero
+        # would discard both filters, even though their sums are near ±1.
+        x = np.array([[30., 30.], [32., 32.]])
+        weights = np.array([[.49, -.49], [.49, -.49]])
+        bias = np.array([2., -3.])
+        codes, offset = fit(x, x @ weights + bias, weights, bias)
+        np.testing.assert_array_equal(codes.sum(axis=1), [1, -1])
+        np.testing.assert_array_equal(offset, [1, -2])
+
     def test_convolutions(self):
         model = onnx.load("models/yolov5n-int8.onnx")
         names = ast.literal_eval(next(p.value for p in model.metadata_props if p.key == "names"))
